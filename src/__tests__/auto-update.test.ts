@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('child_process', () => ({
+vi.mock('child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('child_process')>()),
   execSync: vi.fn(),
   execFileSync: vi.fn(),
 }));
@@ -25,16 +26,21 @@ vi.mock('fs', async () => {
     mkdirSync: vi.fn(),
     readFileSync: vi.fn(),
     writeFileSync: vi.fn(),
+    renameSync: vi.fn(),
+    readdirSync: vi.fn(),
+    rmSync: vi.fn(),
+    statSync: vi.fn(),
   };
 });
 
 import { execSync, execFileSync } from 'child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { install, isProjectScopedPlugin, checkNodeVersion, CLAUDE_CONFIG_DIR } from '../installer/index.js';
 import {
   reconcileUpdateRuntime,
   performUpdate,
+  silentAutoUpdate,
   shouldBlockStandaloneUpdateInCurrentSession,
   syncPluginCache,
   fetchLatestRelease,
@@ -47,12 +53,16 @@ const mockedExistsSync = vi.mocked(existsSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
 const mockedReadFileSync = vi.mocked(readFileSync);
 const mockedWriteFileSync = vi.mocked(writeFileSync);
+const mockedRenameSync = vi.mocked(renameSync);
+const mockedReaddirSync = vi.mocked(readdirSync);
+const mockedStatSync = vi.mocked(statSync);
 const mockedInstall = vi.mocked(install);
 const mockedIsProjectScopedPlugin = vi.mocked(isProjectScopedPlugin);
 const mockedCheckNodeVersion = vi.mocked(checkNodeVersion);
 const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
 const originalGhToken = process.env.GH_TOKEN;
 const originalGithubToken = process.env.GITHUB_TOKEN;
+const originalPluginCacheSynced = process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED;
 
 function mockPlatform(platform: NodeJS.Platform): void {
   Object.defineProperty(process, 'platform', {
@@ -66,11 +76,37 @@ describe('auto-update reconciliation', () => {
     vi.clearAllMocks();
     delete process.env.GH_TOKEN;
     delete process.env.GITHUB_TOKEN;
+    delete process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED;
     mockedCpSync.mockImplementation(() => undefined);
     mockedExistsSync.mockReturnValue(true);
     mockedIsProjectScopedPlugin.mockReturnValue(false);
+    mockedRenameSync.mockImplementation(() => undefined);
+    mockedStatSync.mockImplementation((path: Parameters<typeof statSync>[0]) => {
+      if (!mockedExistsSync(path)) {
+        throw new Error(`ENOENT: no such file or directory, stat '${String(path)}'`);
+      }
+      return { isFile: () => true } as ReturnType<typeof statSync>;
+    });
+    mockedReaddirSync.mockImplementation((path: Parameters<typeof readdirSync>[0], options?: Parameters<typeof readdirSync>[1]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/commands')) {
+        return options && typeof options === 'object' && 'withFileTypes' in options
+          ? [{ name: 'omc-setup.md', isFile: () => true, isDirectory: () => false }] as any
+          : ['omc-setup.md'] as any;
+      }
+      if (normalized.endsWith('/skills')) {
+        return options && typeof options === 'object' && 'withFileTypes' in options
+          ? [{ name: 'plan', isFile: () => false, isDirectory: () => true }] as any
+          : ['plan'] as any;
+      }
+      return [] as any;
+    });
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
-      if (String(path).includes('.omc-version.json')) {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized.includes('.omc-version.json')) {
         return JSON.stringify({
           version: '4.1.5',
           installedAt: '2026-02-09T00:00:00.000Z',
@@ -100,6 +136,11 @@ describe('auto-update reconciliation', () => {
     vi.unstubAllGlobals();
     delete process.env.OMC_UPDATE_RECONCILE;
     delete process.env.CLAUDE_PLUGIN_ROOT;
+    if (originalPluginCacheSynced === undefined) {
+      delete process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED;
+    } else {
+      process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED = originalPluginCacheSynced;
+    }
     if (originalGhToken === undefined) {
       delete process.env.GH_TOKEN;
     } else {
@@ -300,6 +341,9 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized.includes('.omc-version.json')) {
         return JSON.stringify({
           version: '4.1.5',
@@ -319,6 +363,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized.endsWith('/plugins/installed_plugins.json')) {
         return true;
       }
@@ -352,11 +399,59 @@ describe('auto-update reconciliation', () => {
     expect(consoleLogSpy).toHaveBeenCalledWith('[omc update] Synced plugin cache');
   });
 
+
+
+  it('fails reconciliation when active plugin cache repair reports validation errors', () => {
+    const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.1');
+
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({
+          plugins: {
+            'oh-my-claudecode': [{ installPath: activeRoot }],
+          },
+        });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json') || normalized === activeRoot.replace(/\\/g, '/')) {
+        return true;
+      }
+      if (normalized.endsWith('/bridge/claude-md-coordinator.cjs')) {
+        return false;
+      }
+      if (normalized.endsWith('/dist/hooks/skill-bridge.cjs')) {
+        return false;
+      }
+      return true;
+    });
+
+    const result = reconcileUpdateRuntime({ verbose: false });
+
+    expect(result.success).toBe(false);
+    expect(result.errors).toEqual(expect.arrayContaining([
+      expect.stringContaining('Plugin cache sync failed:'),
+      expect.stringContaining('bridge/claude-md-coordinator.cjs'),
+    ]));
+  });
+
   it('skips plugin cache sync silently when no active plugin roots exist', () => {
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized.endsWith('/plugins/installed_plugins.json')) {
         return false;
       }
@@ -370,6 +465,197 @@ describe('auto-update reconciliation', () => {
     expect(consoleLogSpy).not.toHaveBeenCalledWith('[omc update] Synced plugin cache');
   });
 
+
+  it('updates installed_plugins.json to the new cache version after plugin cache sync succeeds', () => {
+    const cacheRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const oldRoot = join(cacheRoot, '4.14.0');
+    const newRoot = join(cacheRoot, '4.14.1');
+    const installedPluginsPath = join(CLAUDE_CONFIG_DIR, 'plugins', 'installed_plugins.json');
+
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command === 'npm root -g') {
+        return '/usr/lib/node_modules\n';
+      }
+      return '';
+    });
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized === '/usr/lib/node_modules/oh-my-claude-sisyphus/package.json') {
+        return JSON.stringify({ version: '4.14.1' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({
+          version: 2,
+          plugins: {
+            'oh-my-claudecode@omc': [{ installPath: oldRoot, version: '4.14.0', enabled: true }],
+          },
+        });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')
+        || normalized.endsWith('/plugins/installed_plugins.json')
+        || normalized.startsWith(join(cacheRoot, '4.14.1').replace(/\\/g, '/'))
+        || normalized.startsWith('/usr/lib/node_modules/oh-my-claude-sisyphus');
+    });
+
+    const result = syncPluginCache(false);
+
+    expect(result.errors).toEqual([]);
+    expect(mockedWriteFileSync).toHaveBeenCalledWith(
+      expect.stringContaining('installed_plugins.json.tmp-'),
+      expect.stringContaining('"version": "4.14.1"'),
+    );
+    const written = String(mockedWriteFileSync.mock.calls.find(([path]) => String(path).includes('installed_plugins.json.tmp-'))?.[1]);
+    expect(written).toContain(`"installPath": "${newRoot.replace(/\\/g, '\\\\')}"`);
+    expect(mockedRenameSync).toHaveBeenCalledWith(expect.stringContaining('installed_plugins.json.tmp-'), installedPluginsPath);
+  });
+
+  it('preserves Windows-style installPath separators when rewriting installed_plugins.json', () => {
+    const cacheRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const oldWindowsRoot = 'C:\\Users\\bellman\\.claude\\plugins\\cache\\omc\\oh-my-claudecode\\4.14.0';
+    const newWindowsRoot = 'C:\\Users\\bellman\\.claude\\plugins\\cache\\omc\\oh-my-claudecode\\4.14.1';
+
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command === 'npm root -g') {
+        return 'C:\\Users\\bellman\\AppData\\Roaming\\npm\\node_modules\r\n';
+      }
+      return '';
+    });
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized === 'C:/Users/bellman/AppData/Roaming/npm/node_modules/oh-my-claude-sisyphus/package.json') {
+        return JSON.stringify({ version: '4.14.1' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({
+          version: 2,
+          plugins: {
+            'oh-my-claudecode@omc': [{ installPath: oldWindowsRoot, version: '4.14.0' }],
+          },
+        });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return normalized === cacheRoot.replace(/\\/g, '/')
+        || normalized.endsWith('/plugins/installed_plugins.json')
+        || normalized.startsWith(join(cacheRoot, '4.14.1').replace(/\\/g, '/'))
+        || normalized.startsWith('C:/Users/bellman/AppData/Roaming/npm/node_modules/oh-my-claude-sisyphus');
+    });
+
+    const result = syncPluginCache(false);
+
+    expect(result.errors).toEqual([]);
+    const written = String(mockedWriteFileSync.mock.calls.find(([path]) => String(path).includes('installed_plugins.json.tmp-'))?.[1]);
+    expect(JSON.parse(written).plugins['oh-my-claudecode@omc'][0]).toMatchObject({
+      version: '4.14.1',
+      installPath: newWindowsRoot,
+    });
+  });
+
+  it('does not rewrite installed_plugins.json when plugin cache sync reports copy errors', () => {
+    const cacheRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command === 'npm root -g') {
+        return '/usr/lib/node_modules\n';
+      }
+      return '';
+    });
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized === '/usr/lib/node_modules/oh-my-claude-sisyphus/package.json') {
+        return JSON.stringify({ version: '4.14.1' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({
+          version: 2,
+          plugins: {
+            'oh-my-claudecode@omc': [{ installPath: join(cacheRoot, '4.14.0'), version: '4.14.0' }],
+          },
+        });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')
+        || normalized.endsWith('/plugins/installed_plugins.json')
+        || normalized.startsWith(join(cacheRoot, '4.14.1').replace(/\\/g, '/'))
+        || normalized.startsWith('/usr/lib/node_modules/oh-my-claude-sisyphus');
+    });
+    mockedCpSync.mockImplementationOnce(() => {
+      throw new Error('copy failed');
+    });
+
+    const result = syncPluginCache(false);
+
+    expect(result.errors).toContain(`Failed to sync dist to ${join(cacheRoot, '4.14.1')}: copy failed`);
+    expect(mockedWriteFileSync.mock.calls.some(([path]) => String(path).includes('installed_plugins.json.tmp-'))).toBe(false);
+    expect(mockedRenameSync).not.toHaveBeenCalledWith(expect.stringContaining('installed_plugins.json.tmp-'), expect.anything());
+  });
+  it('does not rewrite installed_plugins.json when the versioned cache is missing runtime-critical files after sync', () => {
+    const cacheRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const versionedCacheRoot = join(cacheRoot, '4.14.1');
+
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command === 'npm root -g') {
+        return '/usr/lib/node_modules\n';
+      }
+      return '';
+    });
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized === '/usr/lib/node_modules/oh-my-claude-sisyphus/package.json') {
+        return JSON.stringify({ version: '4.14.1' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({
+          version: 2,
+          plugins: {
+            'oh-my-claudecode@omc': [{ installPath: join(cacheRoot, '4.14.0'), version: '4.14.0' }],
+          },
+        });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
+      if (normalized === `${versionedCacheRoot.replace(/\\/g, '/')}/bridge/claude-md-coordinator.cjs`) {
+        return false;
+      }
+      return normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')
+        || normalized.endsWith('/plugins/installed_plugins.json')
+        || normalized.startsWith('/usr/lib/node_modules/oh-my-claude-sisyphus')
+        || normalized.startsWith(versionedCacheRoot.replace(/\\/g, '/'));
+    });
+
+    const result = syncPluginCache(false);
+
+    expect(result.synced).toBe(false);
+    expect(result.errors).toContain(`${versionedCacheRoot}: Missing required plugin payload file: bridge/claude-md-coordinator.cjs`);
+    expect(mockedWriteFileSync.mock.calls.some(([path]) => String(path).includes('installed_plugins.json.tmp-'))).toBe(false);
+    expect(mockedRenameSync).not.toHaveBeenCalledWith(expect.stringContaining('installed_plugins.json.tmp-'), expect.anything());
+  });
 
   it('syncs the plugin cache directory when cache root exists', () => {
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -385,6 +671,9 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized === '/usr/lib/node_modules/oh-my-claude-sisyphus/package.json') {
         return JSON.stringify({ version: '4.9.0' });
       }
@@ -400,18 +689,32 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === cacheRoot) {
         return true;
       }
       if (normalized.startsWith('/usr/lib/node_modules/oh-my-claude-sisyphus/')) {
-        return normalized.endsWith('/dist') || normalized.endsWith('/package.json');
+        return normalized.endsWith('/dist')
+          || normalized.endsWith('/package.json')
+          || normalized.endsWith('/.claude-plugin/plugin.json')
+          || normalized.endsWith('/dist/hooks/skill-bridge.cjs')
+          || normalized.endsWith('/bridge')
+          || normalized.endsWith('/bridge/cli.cjs')
+          || normalized.endsWith('/bridge/claude-md-coordinator.cjs')
+          || normalized.endsWith('/hooks/hooks.json')
+          || normalized.endsWith('/commands')
+          || normalized.endsWith('/commands/omc-setup.md')
+          || normalized.endsWith('/skills')
+          || normalized.endsWith('/skills/plan/SKILL.md');
       }
       return true;
     });
 
     const result = syncPluginCache();
 
-    expect(result).toEqual({ synced: true, skipped: false, errors: [] });
+    expect(result).toEqual({ synced: true, skipped: false, activeRootsSynced: false, errors: [] });
     expect(mockedExecSync).toHaveBeenCalledWith('npm root -g', expect.objectContaining({
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -428,6 +731,11 @@ describe('auto-update reconciliation', () => {
       `${versionedCacheRoot}/package.json`,
       expect.objectContaining({ recursive: true, force: true }),
     );
+    expect(mockedCpSync).toHaveBeenCalledWith(
+      '/usr/lib/node_modules/oh-my-claude-sisyphus/bridge',
+      `${versionedCacheRoot}/bridge`,
+      expect.objectContaining({ recursive: true, force: true }),
+    );
     expect(consoleLogSpy).toHaveBeenCalledWith('[omc update] Plugin cache synced');
   });
 
@@ -435,6 +743,9 @@ describe('auto-update reconciliation', () => {
     const cacheRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === cacheRoot) {
         return false;
       }
@@ -443,7 +754,7 @@ describe('auto-update reconciliation', () => {
 
     const result = syncPluginCache();
 
-    expect(result).toEqual({ synced: false, skipped: true, errors: [] });
+    expect(result).toEqual({ synced: false, skipped: true, activeRootsSynced: false, errors: [] });
     expect(mockedExecSync).not.toHaveBeenCalledWith('npm root -g', expect.anything());
     expect(mockedCpSync).not.toHaveBeenCalled();
   });
@@ -462,6 +773,9 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized === '/usr/lib/node_modules/oh-my-claude-sisyphus/package.json') {
         return JSON.stringify({ version: '4.9.0' });
       }
@@ -477,11 +791,25 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === cacheRoot) {
         return true;
       }
       if (normalized.startsWith('/usr/lib/node_modules/oh-my-claude-sisyphus/')) {
-        return normalized.endsWith('/dist');
+        return normalized.endsWith('/dist')
+          || normalized.endsWith('/package.json')
+          || normalized.endsWith('/.claude-plugin/plugin.json')
+          || normalized.endsWith('/dist/hooks/skill-bridge.cjs')
+          || normalized.endsWith('/bridge')
+          || normalized.endsWith('/bridge/cli.cjs')
+          || normalized.endsWith('/bridge/claude-md-coordinator.cjs')
+          || normalized.endsWith('/hooks/hooks.json')
+          || normalized.endsWith('/commands')
+          || normalized.endsWith('/commands/omc-setup.md')
+          || normalized.endsWith('/skills')
+          || normalized.endsWith('/skills/plan/SKILL.md');
       }
       return true;
     });
@@ -496,6 +824,10 @@ describe('auto-update reconciliation', () => {
     expect(result.skipped).toBe(false);
     expect(result.errors).toEqual([
       `Failed to sync dist to ${versionedCacheRoot}: copy failed`,
+      `Failed to sync bridge to ${versionedCacheRoot}: copy failed`,
+      `Failed to sync skills to ${versionedCacheRoot}: copy failed`,
+      `Failed to sync commands to ${versionedCacheRoot}: copy failed`,
+      `Failed to sync package.json to ${versionedCacheRoot}: copy failed`,
     ]);
     expect(consoleWarnSpy).toHaveBeenCalledWith(
       `[omc update] Plugin cache sync warning: Failed to sync dist to ${versionedCacheRoot}: copy failed`,
@@ -528,6 +860,9 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized.includes('.omc-version.json')) {
         return JSON.stringify({
           version: '4.1.5',
@@ -550,6 +885,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized.endsWith('/plugins/installed_plugins.json')) {
         return true;
       }
@@ -606,6 +944,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === pluginRoot.replace(/\\/g, '/')) {
         return true;
       }
@@ -644,6 +985,9 @@ describe('auto-update reconciliation', () => {
     let claudeCodePackageCheckCount = 0;
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json') {
         claudeCodePackageCheckCount += 1;
         return claudeCodePackageCheckCount === 1 || claudeCodePackageCheckCount === 3;
@@ -659,6 +1003,9 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized === '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json') {
         return JSON.stringify({ version: '1.2.3' });
       }
@@ -719,6 +1066,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json') {
         return false;
       }
@@ -766,6 +1116,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized.endsWith('/plugins/marketplaces/omc')) {
         return false;
       }
@@ -814,6 +1167,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json') {
         return true;
       }
@@ -829,6 +1185,9 @@ describe('auto-update reconciliation', () => {
     let claudeCodeReadCount = 0;
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized === '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json') {
         claudeCodeReadCount += 1;
         if (claudeCodeReadCount === 2) {
@@ -869,6 +1228,136 @@ describe('auto-update reconciliation', () => {
     expect(mockedExecFileSync).toHaveBeenCalledWith('npm', ['install', '-g', '@anthropic-ai/claude-code@1.2.3'], expect.any(Object));
   });
 
+  it('detects native Windows Claude Code via claude --version and does not attempt npm restore', async () => {
+    mockPlatform('win32');
+    process.env.OMC_UPDATE_RECONCILE = '1';
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        tag_name: 'v4.1.5',
+        name: '4.1.5',
+        published_at: '2026-02-09T00:00:00.000Z',
+        html_url: 'https://example.com/release',
+        body: 'notes',
+        prerelease: false,
+        draft: false,
+      }),
+    }));
+
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
+      if (normalized === 'C:/Users/bellman/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/package.json') {
+        return false;
+      }
+      if (normalized.endsWith('/plugins/marketplaces/omc')) {
+        return false;
+      }
+      if (normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')) {
+        return false;
+      }
+      return true;
+    });
+
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command === 'npm root -g') {
+        return 'C:\\Users\\bellman\\AppData\\Roaming\\npm\\node_modules\r\n';
+      }
+      if (command === 'npm install -g oh-my-claude-sisyphus@latest') {
+        return '';
+      }
+      throw new Error(`Unexpected execSync command: ${command}`);
+    });
+
+    mockedExecFileSync.mockImplementation((command: string, args?: readonly string[]) => {
+      if (command === 'claude' && args?.join(' ') === '--version') {
+        return 'Claude Code 2.1.142\r\n';
+      }
+      if (command === 'where.exe' && args?.join(' ') === 'claude') {
+        return 'C:\\Program Files\\Claude Code\\claude.exe\r\n';
+      }
+      throw new Error(`Unexpected execFileSync command: ${command} ${args?.join(' ') ?? ''}`);
+    });
+
+    const result = await performUpdate({ verbose: false });
+
+    expect(result.success).toBe(true);
+    expect(mockedExecFileSync).toHaveBeenCalledWith('claude', ['--version'], expect.objectContaining({
+      shell: true,
+      windowsHide: true,
+    }));
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where.exe', ['claude'], expect.objectContaining({
+      windowsHide: true,
+    }));
+    expect(mockedExecSync).not.toHaveBeenCalledWith('npm install -g @anthropic-ai/claude-code@2.1.142', expect.any(Object));
+    expect(mockedExecFileSync).not.toHaveBeenCalledWith('npm', ['install', '-g', expect.stringContaining('@anthropic-ai/claude-code@')], expect.any(Object));
+  });
+
+  it('treats unknown Claude Code detection as non-restorable during Windows updates', async () => {
+    mockPlatform('win32');
+    process.env.OMC_UPDATE_RECONCILE = '1';
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        tag_name: 'v4.1.5',
+        name: '4.1.5',
+        published_at: '2026-02-09T00:00:00.000Z',
+        html_url: 'https://example.com/release',
+        body: 'notes',
+        prerelease: false,
+        draft: false,
+      }),
+    }));
+
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
+      if (normalized === 'C:/Users/bellman/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/package.json') {
+        return false;
+      }
+      if (normalized.endsWith('/plugins/marketplaces/omc')) {
+        return false;
+      }
+      if (normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')) {
+        return false;
+      }
+      return true;
+    });
+
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command === 'npm root -g') {
+        return 'C:\\Users\\bellman\\AppData\\Roaming\\npm\\node_modules\r\n';
+      }
+      if (command === 'npm install -g oh-my-claude-sisyphus@latest') {
+        return '';
+      }
+      throw new Error(`Unexpected execSync command: ${command}`);
+    });
+
+    mockedExecFileSync.mockImplementation((command: string, args?: readonly string[]) => {
+      if (command === 'claude' && args?.join(' ') === '--version') {
+        throw new Error('claude version unavailable');
+      }
+      throw new Error(`Unexpected execFileSync command: ${command} ${args?.join(' ') ?? ''}`);
+    });
+
+    const result = await performUpdate({ verbose: false });
+
+    expect(result.success).toBe(true);
+    expect(mockedExecFileSync).toHaveBeenCalledWith('claude', ['--version'], expect.objectContaining({
+      shell: true,
+      windowsHide: true,
+    }));
+    expect(mockedExecSync).not.toHaveBeenCalledWith('npm install -g @anthropic-ai/claude-code@latest', expect.any(Object));
+    expect(mockedExecFileSync).not.toHaveBeenCalledWith('npm', ['install', '-g', expect.stringContaining('@anthropic-ai/claude-code@')], expect.any(Object));
+  });
+
   it('uses Windows-safe npm options when restoring global Claude Code', async () => {
     mockPlatform('win32');
     process.env.OMC_UPDATE_RECONCILE = '1';
@@ -889,6 +1378,9 @@ describe('auto-update reconciliation', () => {
     let claudeCodePackageCheckCount = 0;
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === 'C:/Users/bellman/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/package.json') {
         claudeCodePackageCheckCount += 1;
         return claudeCodePackageCheckCount === 1 || claudeCodePackageCheckCount === 3;
@@ -904,6 +1396,9 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
       if (normalized === 'C:/Users/bellman/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/package.json') {
         return JSON.stringify({ version: '1.2.3' });
       }
@@ -935,6 +1430,7 @@ describe('auto-update reconciliation', () => {
     expect(result.success).toBe(true);
     expect(mockedExecSync).toHaveBeenCalledWith('npm install -g @anthropic-ai/claude-code@1.2.3', expect.objectContaining({
       windowsHide: true,
+      timeout: 600000,
     }));
     expect(mockedExecFileSync).not.toHaveBeenCalledWith('npm', ['install', '-g', '@anthropic-ai/claude-code@1.2.3'], expect.any(Object));
   });
@@ -1198,6 +1694,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized === 'C:/Users/bellman/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/package.json') {
         return false;
       }
@@ -1246,16 +1745,15 @@ describe('auto-update reconciliation', () => {
     expect(mockedExecSync).toHaveBeenCalledWith('npm install -g oh-my-claude-sisyphus@latest', expect.objectContaining({
       windowsHide: true,
     }));
-    expect(mockedExecFileSync).toHaveBeenNthCalledWith(1, 'where.exe', ['omc.cmd'], expect.objectContaining({
+    expect(mockedExecFileSync).toHaveBeenCalledWith('where.exe', ['omc.cmd'], expect.objectContaining({
       encoding: 'utf-8',
       stdio: 'pipe',
       timeout: 5000,
       windowsHide: true,
     }));
-    expect(mockedExecFileSync).toHaveBeenNthCalledWith(2, 'C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
+    expect(mockedExecFileSync).toHaveBeenCalledWith('C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
       encoding: 'utf-8',
       stdio: 'pipe',
-      timeout: 60000,
       shell: true,
       windowsHide: true,
       env: expect.objectContaining({ OMC_UPDATE_RECONCILE: '1' }),
@@ -1268,6 +1766,9 @@ describe('auto-update reconciliation', () => {
 
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return true;
+      }
       if (normalized.endsWith('/plugins/marketplaces/omc')) {
         return false;
       }
@@ -1306,12 +1807,255 @@ describe('auto-update reconciliation', () => {
     expect(result.success).toBe(false);
     expect(result.message).toBe('Updated to 4.1.6, but runtime reconciliation failed');
     expect(result.errors).toEqual(['spawnSync C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd ENOENT']);
-    expect(mockedExecFileSync).toHaveBeenNthCalledWith(2, 'C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
+    expect(mockedExecFileSync).toHaveBeenCalledWith('C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
       shell: true,
       windowsHide: true,
       env: expect.objectContaining({ OMC_UPDATE_RECONCILE: '1' }),
     }));
     expect(mockedWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  describe('update-reconcile child timeout on POSIX', () => {
+    const OMC_PATH = '/usr/local/bin/omc';
+    const TIMEOUT_MESSAGE = `spawnSync ${OMC_PATH} ETIMEDOUT`;
+
+    function arrangeReconcileChild(childDurationMs: number): void {
+      mockPlatform('linux');
+      mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+        const normalized = String(path).replace(/\\/g, '/');
+        return !normalized.endsWith('/plugins/marketplaces/omc');
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          tag_name: 'v4.1.6',
+          name: '4.1.6',
+          published_at: '2026-02-10T00:00:00.000Z',
+          html_url: 'https://example.com/release',
+          body: 'notes',
+          prerelease: false,
+          draft: false,
+        }),
+      }));
+      mockedExecSync.mockImplementation((command: string) => {
+        if (command === 'npm root -g') {
+          return '/usr/lib/node_modules\n';
+        }
+        if (command === 'npm install -g oh-my-claude-sisyphus@latest') {
+          return '';
+        }
+        if (command.startsWith('which omc')) {
+          return `${OMC_PATH}\n`;
+        }
+        throw new Error(`Unexpected execSync command: ${command}`);
+      });
+      mockedExecFileSync.mockImplementation((command: string, args?: readonly string[], options?: { timeout?: number }) => {
+        if (command === OMC_PATH && args?.[0] === 'update-reconcile') {
+          if ((options?.timeout ?? Infinity) < childDurationMs) {
+            throw Object.assign(new Error(TIMEOUT_MESSAGE), { code: 'ETIMEDOUT', signal: 'SIGTERM' });
+          }
+          return '';
+        }
+        throw new Error(`Unexpected execFileSync command: ${command}`);
+      });
+    }
+
+    it('completes the update when update-reconcile takes 99.8 s on a slow disk', async () => {
+      arrangeReconcileChild(99_816);
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(true);
+      expect(mockedWriteFileSync).toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+    });
+
+    it.each([
+      { options: {}, command: 'omc update-reconcile --verbose' },
+      { options: { clean: true }, command: 'omc update-reconcile --skip-grace-period --verbose' },
+    ])('names the recovery command when update-reconcile never finishes ($options)', async ({ options, command }) => {
+      arrangeReconcileChild(Infinity);
+
+      const result = await performUpdate({ verbose: false, ...options });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toBe(
+        'Updated to 4.1.6, but runtime reconciliation timed out after 600 seconds. '
+        + `Wait until no "omc update-reconcile" process is running, then run "${command}" to finish runtime reconciliation.`,
+      );
+      expect(result.errors).toEqual([TIMEOUT_MESSAGE]);
+      expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.anything());
+    });
+
+    it('bounds the child at 60 s when the unattended silent auto-update runs it', async () => {
+      arrangeReconcileChild(99_816);
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({ silentAutoUpdate: true })
+          : readFile(path, options)) as typeof readFileSync);
+
+      const result = await silentAutoUpdate();
+
+      expect(result?.success).toBe(false);
+      expect(result?.message).toBe(
+        'Updated to 4.1.6, but runtime reconciliation timed out after 60 seconds. '
+        + 'Wait until no "omc update-reconcile" process is running, then run "omc update-reconcile --verbose" to finish runtime reconciliation.',
+      );
+      expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+    });
+  });
+
+  describe('npm install timeout on POSIX', () => {
+    const OMC_PATH = '/usr/local/bin/omc';
+    const CLAUDE_CODE_PACKAGE_JSON = '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json';
+    const SH_TIMEOUT_MESSAGE = 'spawnSync /bin/sh ETIMEDOUT';
+    const MANUAL_STEPS = ' Please run manually:\n'
+      + '  npm install -g oh-my-claude-sisyphus@latest\n'
+      + 'Or use: /plugin install oh-my-claudecode\n'
+      + 'Error: ';
+    const NFS_HOME_INSTALL_MS = 253_546;
+
+    function timedOut(message: string): Error {
+      return Object.assign(new Error(message), { code: 'ETIMEDOUT', signal: 'SIGTERM' });
+    }
+
+    function arrangeUpdate({ installMs, restoreMs }: { installMs: number; restoreMs?: number }): void {
+      let claudeCodeInstalled = restoreMs !== undefined;
+      mockPlatform('linux');
+      mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+        const normalized = String(path).replace(/\\/g, '/');
+        if (normalized === CLAUDE_CODE_PACKAGE_JSON) {
+          return claudeCodeInstalled;
+        }
+        return !normalized.endsWith('/plugins/marketplaces/omc');
+      });
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).replace(/\\/g, '/') === CLAUDE_CODE_PACKAGE_JSON
+          ? JSON.stringify({ version: '1.2.3' })
+          : readFile(path, options)) as typeof readFileSync);
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          tag_name: 'v4.1.6',
+          name: '4.1.6',
+          published_at: '2026-02-10T00:00:00.000Z',
+          html_url: 'https://example.com/release',
+          body: 'notes',
+          prerelease: false,
+          draft: false,
+        }),
+      }));
+      mockedExecSync.mockImplementation((command: string, options?: { timeout?: number }) => {
+        if (command === 'npm root -g') {
+          return '/usr/lib/node_modules\n';
+        }
+        if (command === 'npm install -g oh-my-claude-sisyphus@latest') {
+          if ((options?.timeout || Infinity) < installMs) {
+            throw timedOut(SH_TIMEOUT_MESSAGE);
+          }
+          claudeCodeInstalled = false;
+          return '';
+        }
+        if (command.startsWith('which omc')) {
+          return `${OMC_PATH}\n`;
+        }
+        throw new Error(`Unexpected execSync command: ${command}`);
+      });
+      mockedExecFileSync.mockImplementation((command: string, args?: readonly string[], options?: { timeout?: number }) => {
+        if (command === 'npm' && args?.join(' ') === 'install -g @anthropic-ai/claude-code@1.2.3') {
+          if ((options?.timeout || Infinity) < (restoreMs ?? 0)) {
+            throw timedOut('spawnSync npm ETIMEDOUT');
+          }
+          claudeCodeInstalled = true;
+          return '';
+        }
+        if (command === 'claude') {
+          throw Object.assign(new Error('spawnSync claude ENOENT'), { code: 'ENOENT' });
+        }
+        if (command === OMC_PATH && args?.[0] === 'update-reconcile') {
+          return '';
+        }
+        throw new Error(`Unexpected execFileSync command: ${command}`);
+      });
+    }
+
+    function enableSilentAutoUpdate(): void {
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({ silentAutoUpdate: true })
+          : readFile(path, options)) as typeof readFileSync);
+    }
+
+    it('completes the update when npm install takes 253.5 s on an NFS home', async () => {
+      arrangeUpdate({ installMs: NFS_HOME_INSTALL_MS });
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(true);
+      expect(mockedWriteFileSync).toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+    });
+
+    it('completes the update when restoring global Claude Code takes 253.5 s', async () => {
+      arrangeUpdate({ installMs: 0, restoreMs: NFS_HOME_INSTALL_MS });
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(true);
+      expect(mockedExecFileSync).toHaveBeenCalledWith('npm', ['install', '-g', '@anthropic-ai/claude-code@1.2.3'], expect.any(Object));
+    });
+
+    it('names the 600 s limit when npm install never finishes', async () => {
+      arrangeUpdate({ installMs: Infinity });
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toBe(`Update failed: Auto-update via npm timed out after 600 seconds.${MANUAL_STEPS}${SH_TIMEOUT_MESSAGE}`);
+      expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.anything());
+    });
+
+    it('bounds npm install at 120 s when the unattended silent auto-update runs it', async () => {
+      arrangeUpdate({ installMs: NFS_HOME_INSTALL_MS });
+      enableSilentAutoUpdate();
+
+      const result = await silentAutoUpdate();
+
+      expect(result?.success).toBe(false);
+      expect(result?.message).toBe(`Update failed: Auto-update via npm timed out after 120 seconds.${MANUAL_STEPS}${SH_TIMEOUT_MESSAGE}`);
+    });
+
+    it('bounds the global Claude Code restore at 120 s when the unattended silent auto-update runs it', async () => {
+      arrangeUpdate({ installMs: 0, restoreMs: NFS_HOME_INSTALL_MS });
+      enableSilentAutoUpdate();
+
+      const result = await silentAutoUpdate();
+
+      expect(result?.success).toBe(false);
+      expect(result?.message).toBe('Updated to 4.1.6, but failed to restore global @anthropic-ai/claude-code');
+      expect(result?.errors).toEqual(['spawnSync npm ETIMEDOUT']);
+    });
+
+    it.each([
+      { step: 'npm install fails', failingCommand: 'npm install', error: new Error('Command failed: npm install -g oh-my-claude-sisyphus@latest') },
+      { step: 'a signal from outside stops npm install', failingCommand: 'npm install', error: Object.assign(new Error('Command failed: npm install -g oh-my-claude-sisyphus@latest'), { signal: 'SIGTERM', status: null }) },
+      { step: 'which omc times out after npm install finished', failingCommand: 'which omc', error: timedOut(SH_TIMEOUT_MESSAGE) },
+    ])('keeps the npm failure text when $step', async ({ failingCommand, error }) => {
+      arrangeUpdate({ installMs: 0 });
+      const execSyncImpl = mockedExecSync.getMockImplementation()!;
+      mockedExecSync.mockImplementation((command: string, options?: Parameters<typeof execSync>[1]) => {
+        if (command.startsWith(failingCommand)) {
+          throw error;
+        }
+        return execSyncImpl(command, options);
+      });
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toBe(`Update failed: Auto-update via npm failed.${MANUAL_STEPS}${error.message}`);
+    });
   });
 
   it('uses standalone reconciliation flags outside plugin runtime', () => {

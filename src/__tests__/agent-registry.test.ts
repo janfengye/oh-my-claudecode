@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { getAgentDefinitions } from '../agents/definitions.js';
+import { buildDefaultConfig } from '../config/loader.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,6 +26,30 @@ const MODEL_ENV_KEYS = [
   'OMC_MODEL_LOW',
   'OMC_ROUTING_FORCE_INHERIT',
 ] as const;
+
+// Claude Code's supported subagent fields are documented at:
+// https://code.claude.com/docs/en/sub-agents#frontmatter-reference
+const CLAUDE_CODE_AGENT_FRONTMATTER_FIELDS = new Set([
+  'name',
+  'description',
+  'tools',
+  'disallowedTools',
+  'model',
+  'permissionMode',
+  'maxTurns',
+  'autoCompactWindow',
+  'skills',
+  'mcpServers',
+  'hooks',
+  'memory',
+  'background',
+  'omitClaudeMd',
+  'effort',
+  'isolation',
+  'color',
+  'initialPrompt',
+  'experimental',
+]);
 
 describe('Agent Registry Validation', () => {
   let savedEnv: Record<string, string | undefined>;
@@ -49,6 +75,37 @@ describe('Agent Registry Validation', () => {
     const agentsDir = path.join(__dirname, '../../agents');
     const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
     expect(promptFiles.length).toBe(19);
+  });
+
+  test('bundled agent frontmatter uses only Claude Code-supported fields', () => {
+    const agentsDir = path.join(__dirname, '../../agents');
+    const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
+
+    for (const file of promptFiles) {
+      const content = fs.readFileSync(path.join(agentsDir, file), 'utf-8');
+      const { metadata } = parseFrontmatter(content);
+      const unsupportedFields = Object.keys(metadata).filter((key) => !CLAUDE_CODE_AGENT_FRONTMATTER_FIELDS.has(key));
+
+      expect(unsupportedFields, `${file} has unsupported Claude Code frontmatter fields`).toEqual([]);
+    }
+  });
+
+  test('agent model family is the same in agents/*.md and the registry defaults, and both carry a description', () => {
+    const agentsDir = path.join(__dirname, '../../agents');
+    const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
+    const agents = getAgentDefinitions({ config: buildDefaultConfig() });
+    const modelFamily = (model: string | undefined) => ['opus', 'sonnet', 'haiku'].find((family) => model?.includes(family));
+
+    for (const file of promptFiles) {
+      const content = fs.readFileSync(path.join(agentsDir, file), 'utf-8');
+      const { metadata } = parseFrontmatter(content);
+      const name = String(metadata.name);
+
+      expect(modelFamily(String(metadata.model)), `${name} md model family`).toBeDefined();
+      expect(modelFamily(agents[name]?.model), `${name} registry model family`).toBe(modelFamily(String(metadata.model)));
+      expect(metadata.description?.trim(), `${name} md description`).toBeTruthy();
+      expect(agents[name]?.description?.trim(), `${name} registry description`).toBeTruthy();
+    }
   });
 
   test('agent count is always 19 (no conditional agents)', () => {
@@ -146,7 +203,7 @@ describe('Agent Registry Validation', () => {
 
     expect(agents.executor?.model).toBe('kimi-k2.6:cloud');
     expect(agents.architect?.model).toBe('glm-5.1:cloud');
-    expect(agents.architect?.model).not.toBe('claude-opus-4-7');
+    expect(agents.architect?.model).not.toBe('claude-opus-4-8');
   });
 
   test('partial tier env override does not collapse all agents to inherit', () => {

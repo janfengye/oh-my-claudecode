@@ -29,6 +29,10 @@ import type {
   ContextUsageResult,
   PreemptiveCompactionConfig,
 } from './types.js';
+import {
+  recordContextPruningShadow,
+} from './jev-shadow.js';
+import type { PruningCandidate } from './jev-shadow.js';
 
 const DEBUG = process.env.PREEMPTIVE_COMPACTION_DEBUG === '1';
 const DEBUG_FILE = path.join(tmpdir(), 'preemptive-compaction-debug.log');
@@ -40,6 +44,7 @@ const DEBUG_FILE = path.join(tmpdir(), 'preemptive-compaction-debug.log');
  * context analysis. Subsequent calls within the window are skipped.
  * This is much shorter than COMPACTION_COOLDOWN_MS (which debounces warnings)
  * and specifically targets the concurrent flood scenario (issue #453).
+ * @deprecated no replacement; removal in the next major
  */
 const RAPID_FIRE_DEBOUNCE_MS = 500;
 
@@ -99,6 +104,7 @@ let cleanupIntervalStarted = false;
 
 /**
  * Estimate tokens from text content
+ * @deprecated no replacement; removal in the next major
  */
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / CHARS_PER_TOKEN);
@@ -106,6 +112,7 @@ export function estimateTokens(text: string): number {
 
 /**
  * Analyze context usage based on conversation content
+ * @deprecated no replacement; removal in the next major
  */
 export function analyzeContextUsage(
   content: string,
@@ -203,6 +210,7 @@ function recordWarning(sessionId: string): void {
  *
  * This hook monitors context usage and injects warning messages
  * when approaching the context limit.
+ * @deprecated no replacement; removal in the next major
  */
 export function createPreemptiveCompactionHook(
   config?: PreemptiveCompactionConfig
@@ -226,13 +234,14 @@ export function createPreemptiveCompactionHook(
   return {
     /**
      * PostToolUse - Check context usage after large tool outputs
+     * Returns Promise<string | null> to support active mode Jev resolution
      */
-    postToolUse: (input: {
+    postToolUse: async (input: {
       tool_name: string;
       session_id: string;
       tool_input: Record<string, unknown>;
       tool_response?: string;
-    }): string | null => {
+    }): Promise<string | null> => {
       if (!input.tool_response) {
         return null;
       }
@@ -286,6 +295,23 @@ export function createPreemptiveCompactionHook(
         return null;
       }
 
+      // Jev shadow judgment (point 5, context-pruning): await for active mode,
+      // fire-and-forget for shadow/off. In active mode, use Jev's action;
+      // otherwise use the heuristic.
+      let finalAction = usage.action;
+      const jevResult = await recordContextPruningShadow({
+        action: usage.action,
+        totalTokens: state.estimatedTokens,
+        candidates: [buildPruningCandidate(input.tool_name, input.tool_response)],
+        fetchFn: config?.jevFetchFn,
+      }).catch(() => undefined);
+      
+      // In active mode with valid answer, use Jev's action instead of heuristic
+      if (jevResult && jevResult.mode === 'active' && jevResult.source === 'jev') {
+        finalAction = jevResult.answer as 'none' | 'warn' | 'compact';
+        usage.action = finalAction;
+      }
+
       if (!shouldShowWarning(input.session_id, config)) {
         return null;
       }
@@ -331,7 +357,24 @@ export function createPreemptiveCompactionHook(
 }
 
 /**
+ * Build the metadata-only candidate summary for the Jev shadow judgment:
+ * tool name, token estimate, and a bounded first-line excerpt. The resolver
+ * bounds every string again before send/log.
+ */
+const JEV_EXCERPT_MAX_CHARS = 200;
+
+function buildPruningCandidate(toolName: string, toolResponse: string): PruningCandidate {
+  const firstLine = toolResponse.split('\n', 1)[0] ?? '';
+  return {
+    tool: toolName.toLowerCase(),
+    tokens: estimateTokens(toolResponse),
+    excerpt: firstLine.slice(0, JEV_EXCERPT_MAX_CHARS),
+  };
+}
+
+/**
  * Get estimated token usage for a session
+ * @deprecated no replacement; removal in the next major
  */
 export function getSessionTokenEstimate(sessionId: string): number {
   const state = sessionStates.get(sessionId);
@@ -340,6 +383,7 @@ export function getSessionTokenEstimate(sessionId: string): number {
 
 /**
  * Reset token estimate for a session (e.g., after compaction)
+ * @deprecated no replacement; removal in the next major
  */
 export function resetSessionTokenEstimate(sessionId: string): void {
   const state = sessionStates.get(sessionId);
@@ -353,6 +397,7 @@ export function resetSessionTokenEstimate(sessionId: string): void {
 
 /**
  * Clear the rapid-fire debounce state for a session (for testing).
+ * @deprecated no replacement; removal in the next major
  */
 export function clearRapidFireDebounce(sessionId: string): void {
   lastAnalysisTime.delete(sessionId);

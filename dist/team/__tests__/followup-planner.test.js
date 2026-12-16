@@ -47,36 +47,81 @@ describe("team/followup-planner", () => {
             expect(isApprovedExecutionFollowupShortcut("team", "team", {
                 planningComplete: false,
                 priorSkill: "ralplan",
+                ralplanTerminal: true,
+                approvedExecutionLaunchHint: true,
             })).toBe(false);
         });
         it("requires priorSkill=ralplan", () => {
             expect(isApprovedExecutionFollowupShortcut("team", "team", {
                 planningComplete: true,
                 priorSkill: "plan",
+                ralplanTerminal: true,
+                approvedExecutionLaunchHint: true,
+            })).toBe(false);
+        });
+        it("requires ralplan to be terminal so compact continuation cannot launch execution mid-plan", () => {
+            expect(isApprovedExecutionFollowupShortcut("team", "team", {
+                planningComplete: true,
+                priorSkill: "ralplan",
+                ralplanTerminal: false,
+                approvedExecutionLaunchHint: true,
+            })).toBe(false);
+        });
+        it("requires an approved launch hint before short follow-up execution", () => {
+            expect(isApprovedExecutionFollowupShortcut("team", "team", {
+                planningComplete: true,
+                priorSkill: "ralplan",
+                ralplanTerminal: true,
+                approvedExecutionLaunchHint: false,
             })).toBe(false);
         });
         it("matches approved team follow-up", () => {
             expect(isApprovedExecutionFollowupShortcut("team", "team", {
                 planningComplete: true,
                 priorSkill: "ralplan",
+                ralplanTerminal: true,
+                approvedExecutionLaunchHint: true,
             })).toBe(true);
         });
         it("matches approved ralph follow-up", () => {
             expect(isApprovedExecutionFollowupShortcut("ralph", "ralph", {
                 planningComplete: true,
                 priorSkill: "ralplan",
+                ralplanTerminal: true,
+                approvedExecutionLaunchHint: true,
             })).toBe(true);
         });
     });
     describe("resolveApprovedTeamFollowupContext", () => {
         let testDir;
         let plansDir;
+        let previousHome;
+        let previousUserProfile;
+        let previousStateDir;
         beforeEach(() => {
             testDir = mkdtempSync(join(tmpdir(), "followup-planner-test-"));
+            previousHome = process.env.HOME;
+            previousUserProfile = process.env.USERPROFILE;
+            previousStateDir = process.env.OMC_STATE_DIR;
+            process.env.HOME = testDir;
+            process.env.USERPROFILE = testDir;
+            delete process.env.OMC_STATE_DIR;
             plansDir = join(testDir, ".omc", "plans");
             mkdirSync(plansDir, { recursive: true });
         });
         afterEach(() => {
+            if (previousHome === undefined)
+                delete process.env.HOME;
+            else
+                process.env.HOME = previousHome;
+            if (previousUserProfile === undefined)
+                delete process.env.USERPROFILE;
+            else
+                process.env.USERPROFILE = previousUserProfile;
+            if (previousStateDir === undefined)
+                delete process.env.OMC_STATE_DIR;
+            else
+                process.env.OMC_STATE_DIR = previousStateDir;
             rmSync(testDir, { recursive: true, force: true });
         });
         it("returns null when no plans exist", () => {

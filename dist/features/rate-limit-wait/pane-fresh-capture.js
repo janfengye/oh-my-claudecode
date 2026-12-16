@@ -41,6 +41,10 @@ function writePaneTailState(stateDir, state) {
         // best-effort — never block alert path on write failure
     }
 }
+/** Reset saved pane cursors so a new usage profile can recapture live prompts. */
+export function resetPaneTailPositions(stateDir) {
+    writePaneTailState(stateDir, {});
+}
 /**
  * Get the current scrollback history size for a tmux pane.
  * Returns null when the pane is dead, does not exist, or tmux is unavailable.
@@ -120,4 +124,3 @@ export function getNewPaneTail(paneId, stateDir, maxLines = DEFAULT_MAX_LINES) {
     // Emit only the delta, capped at maxLines to bound payload size.
     return capturePaneLines(paneId, Math.min(newLines, maxLines));
 }
-//# sourceMappingURL=pane-fresh-capture.js.map

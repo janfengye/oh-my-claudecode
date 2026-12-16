@@ -8,17 +8,35 @@
  * - createHudWatchPane login shell wrapping
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { execFileSync, spawnSync } from 'child_process';
+import { exec, execFile, execFileSync, spawnSync } from 'child_process';
 vi.mock('child_process', async (importOriginal) => {
     const actual = await importOriginal();
     return {
         ...actual,
         execFileSync: vi.fn(),
+        exec: vi.fn(),
+        execFile: vi.fn(),
         spawnSync: vi.fn(),
     };
 });
-import { buildTmuxShellCommand, buildTmuxShellCommandWithEnv, createHudWatchPane, isClaudeAvailable, killTmuxPane, listHudWatchPaneIdsInCurrentWindow, resolveLaunchPolicy, tmuxExec, tmuxSpawn, wrapWithLoginShell, quoteShellArg, sanitizeTmuxToken, } from '../tmux-utils.js';
+import { buildTmuxShellCommand, buildTmuxShellCommandWithEnv, createHudWatchPane, isClaudeAvailable, isNativeWindowsShell, killTmuxPane, listHudWatchPaneIdsInCurrentWindow, resolveLaunchPolicy, tmuxExec, tmuxEnv, tmuxSpawn, tmuxCmdAsync, wrapWithLoginShell, quoteShellArg, sanitizeTmuxToken, } from '../tmux-utils.js';
 const mockedExecFileSync = vi.mocked(execFileSync);
+const mockedExec = vi.mocked(exec);
+const mockedExecFile = vi.mocked(execFile);
+function mockExecFileAsync(stdout = '', stderr = '') {
+    mockedExecFile.mockImplementation(((_command, _args, _options, callback) => {
+        const cb = typeof _options === 'function' ? _options : callback;
+        cb?.(null, stdout, stderr);
+        return {};
+    }));
+}
+function mockExecAsync(stdout = '', stderr = '') {
+    mockedExec.mockImplementation(((_command, _options, callback) => {
+        const cb = typeof _options === 'function' ? _options : callback;
+        cb?.(null, stdout, stderr);
+        return {};
+    }));
+}
 const mockedSpawnSync = vi.mocked(spawnSync);
 const baselinePlatform = process.platform;
 afterEach(() => {
@@ -114,16 +132,67 @@ describe('resolveLaunchPolicy', () => {
     });
 });
 describe('isClaudeAvailable', () => {
-    it('uses shell:true on win32 so npm .cmd wrappers resolve', () => {
+    it('probes claude via COMSPEC with verbatim args on win32 so npm .cmd wrappers resolve (#4154)', () => {
         const originalPlatform = process.platform;
+        const originalComspec = process.env.COMSPEC;
         Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-        mockedExecFileSync.mockReturnValue(Buffer.from('2.1.116'));
-        expect(isClaudeAvailable()).toBe(true);
-        expect(mockedExecFileSync).toHaveBeenCalledWith('claude', ['--version'], {
-            stdio: 'ignore',
-            shell: true,
-        });
-        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+        process.env.COMSPEC = 'C:\\Windows\\System32\\cmd.exe';
+        try {
+            mockedSpawnSync.mockClear();
+            mockedExecFileSync.mockClear();
+            mockedSpawnSync.mockReturnValueOnce({ status: 0 });
+            expect(isClaudeAvailable()).toBe(true);
+            expect(mockedExecFileSync).not.toHaveBeenCalled();
+            expect(mockedSpawnSync).toHaveBeenCalledWith('C:\\Windows\\System32\\cmd.exe', ['/d', '/s', '/c', 'claude --version'], { stdio: 'ignore', windowsVerbatimArguments: true });
+            mockedSpawnSync.mockReturnValueOnce({ status: 9009 });
+            expect(isClaudeAvailable()).toBe(false);
+        }
+        finally {
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            if (originalComspec === undefined)
+                delete process.env.COMSPEC;
+            else
+                process.env.COMSPEC = originalComspec;
+        }
+    });
+});
+// ---------------------------------------------------------------------------
+// tmuxEnv — psmux detached-session env stripping (issue #3265)
+// ---------------------------------------------------------------------------
+describe('tmuxEnv', () => {
+    it('strips PSMUX_SESSION so psmux does not block detached new-session -d', () => {
+        vi.stubEnv('TMUX', '/tmp/tmux-0/default,1,0');
+        vi.stubEnv('PSMUX_SESSION', 'psmux-session-1');
+        const env = tmuxEnv();
+        expect(env.TMUX).toBeUndefined();
+        expect(env.PSMUX_SESSION).toBeUndefined();
+    });
+    it('preserves unrelated env vars', () => {
+        vi.stubEnv('PSMUX_SESSION', 'psmux-session-1');
+        vi.stubEnv('CLAUDE_CONFIG_DIR', '/tmp/cfg');
+        const env = tmuxEnv();
+        expect(env.CLAUDE_CONFIG_DIR).toBe('/tmp/cfg');
+        expect(env.PSMUX_SESSION).toBeUndefined();
+    });
+    it('passes a PSMUX_SESSION-free env to execFile for detached creation (stripTmux: true)', () => {
+        vi.stubEnv('PSMUX_SESSION', 'psmux-session-1');
+        mockedExecFileSync.mockClear();
+        mockedExecFileSync.mockReturnValue('');
+        tmuxExec(['new-session', '-d', '-s', 'omc-detached'], { stripTmux: true });
+        const lastCall = mockedExecFileSync.mock.calls.at(-1);
+        expect(lastCall).toBeDefined();
+        const passedEnv = lastCall[2].env;
+        expect(passedEnv?.PSMUX_SESSION).toBeUndefined();
+    });
+    it('leaves PSMUX_SESSION intact when stripTmux is not set (in-session split path)', () => {
+        vi.stubEnv('PSMUX_SESSION', 'psmux-session-1');
+        mockedExecFileSync.mockClear();
+        mockedExecFileSync.mockReturnValue('');
+        tmuxExec(['split-window', '-h']);
+        const lastCall = mockedExecFileSync.mock.calls.at(-1);
+        expect(lastCall).toBeDefined();
+        const passedEnv = lastCall[2].env;
+        expect(passedEnv?.PSMUX_SESSION).toBe('psmux-session-1');
     });
 });
 describe('tmux command execution parity on Windows', () => {
@@ -191,6 +260,53 @@ describe('tmux command execution parity on Windows', () => {
         expect(mockedExecFileSync).toHaveBeenLastCalledWith('C:\\Windows\\System32\\cmd.exe', ['/d', '/s', '/c', '"C:\\Program Files\\psmux\\tmux.cmd" send-keys "foo(bar)"'], expect.objectContaining({ encoding: 'utf-8' }));
         Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     });
+    it('uses argv execution for tmux format args on native Windows instead of POSIX shell quoting', async () => {
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+        mockedSpawnSync.mockClear();
+        mockedExecFile.mockClear();
+        mockedExec.mockClear();
+        mockedSpawnSync.mockReturnValueOnce({
+            status: 0,
+            stdout: 'C:\\Program Files\\psmux\\tmux.cmd\r\n',
+            stderr: '',
+            pid: 0,
+            output: [],
+            signal: null,
+        });
+        mockExecFileAsync('42\n');
+        await tmuxCmdAsync(['display-message', '-p', '#{window_width}']);
+        expect(mockedExec).not.toHaveBeenCalled();
+        expect(mockedExecFile).toHaveBeenLastCalledWith('C:\\Windows\\System32\\cmd.exe', ['/d', '/s', '/c', '"C:\\Program Files\\psmux\\tmux.cmd" display-message -p #{window_width}'], expect.objectContaining({ encoding: 'utf-8' }), expect.any(Function));
+    });
+    it('keeps POSIX shell quoting for tmux format args outside native Windows', async () => {
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+        mockedExec.mockClear();
+        mockedExecFile.mockClear();
+        mockExecAsync('42\n');
+        await tmuxCmdAsync(['display-message', '-p', '#{window_width}']);
+        expect(mockedExecFile).not.toHaveBeenCalled();
+        expect(mockedExec).toHaveBeenLastCalledWith("tmux -u 'display-message' '-p' '#{window_width}'", expect.objectContaining({ encoding: 'utf-8' }), expect.any(Function));
+    });
+});
+// ---------------------------------------------------------------------------
+// isNativeWindowsShell
+// ---------------------------------------------------------------------------
+describe('isNativeWindowsShell', () => {
+    it('keeps plain MSYS tmux on the POSIX path', () => {
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        vi.stubEnv('MSYSTEM', 'MSYS');
+        vi.stubEnv('MINGW_PREFIX', '');
+        vi.stubEnv('SYSTEM', '');
+        expect(isNativeWindowsShell()).toBe(false);
+    });
+    it('does not mistake SYSTEM for an MSYS shell marker', () => {
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        vi.stubEnv('MSYSTEM', '');
+        vi.stubEnv('MINGW_PREFIX', '');
+        vi.stubEnv('SYSTEM', 'MSYS');
+        expect(isNativeWindowsShell()).toBe(true);
+    });
 });
 // ---------------------------------------------------------------------------
 // wrapWithLoginShell
@@ -221,6 +337,19 @@ describe('wrapWithLoginShell', () => {
         Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
         expect(buildTmuxShellCommandWithEnv('claude', ['--print'], { CODEX_HOME: 'C:\\Users\\me\\codex home' }))
             .toBe('set "CODEX_HOME=C:\\Users\\me\\codex home" && claude --print');
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+    });
+    it('escapes literal percent signs in native env assignments', () => {
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        expect(buildTmuxShellCommandWithEnv('claude', [], { TOKEN: 'literal%PATH%' }))
+            .toContain('set "TOKEN=literal%%PATH%%"');
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+    });
+    it.each(['line\nbreak', 'line\rbreak', `nul\0value`])('rejects unsafe native env value %j', (value) => {
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        expect(() => buildTmuxShellCommandWithEnv('claude', [], { TOKEN: value })).toThrow('Native Windows tmux command values cannot contain NUL, CR, or LF characters');
         Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     });
     it('keeps Unix login-shell wrapping on MSYS2 Windows', () => {
@@ -355,27 +484,30 @@ describe('createHudWatchPane login shell wrapping', () => {
 });
 describe('HUD pane tmux server targeting', () => {
     it('creates HUD panes against the current tmux server', () => {
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
         vi.stubEnv('TMUX', '/tmp/tmux-100/default,123,0');
         mockedExecFileSync.mockReturnValue('%12\n');
         expect(createHudWatchPane('/tmp/project', 'omc hud --watch')).toBe('%12');
         const lastCall = mockedExecFileSync.mock.calls.at(-1);
-        expect(lastCall?.[1]?.[0]).toBe('split-window');
+        expect(lastCall?.[1]?.slice(0, 2)).toEqual(['-u', 'split-window']);
         expect(lastCall?.[2]?.env?.TMUX).toBe('/tmp/tmux-100/default,123,0');
     });
     it('lists HUD panes against the current tmux server', () => {
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
         vi.stubEnv('TMUX', '/tmp/tmux-100/default,123,0');
         mockedExecFileSync.mockReturnValue('%2\tnode\tnode /tmp/omc.js hud --watch\n');
         expect(listHudWatchPaneIdsInCurrentWindow()).toEqual(['%2']);
         const lastCall = mockedExecFileSync.mock.calls.at(-1);
-        expect(lastCall?.[1]).toEqual(['list-panes', '-F', '#{pane_id}\t#{pane_current_command}\t#{pane_start_command}']);
+        expect(lastCall?.[1]).toEqual(['-u', 'list-panes', '-F', '#{pane_id}\t#{pane_current_command}\t#{pane_start_command}']);
         expect(lastCall?.[2]?.env?.TMUX).toBe('/tmp/tmux-100/default,123,0');
     });
     it('kills HUD panes against the current tmux server', () => {
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
         vi.stubEnv('TMUX', '/tmp/tmux-100/default,123,0');
         mockedExecFileSync.mockReturnValue('');
         killTmuxPane('%9');
         const lastCall = mockedExecFileSync.mock.calls.at(-1);
-        expect(lastCall?.[1]).toEqual(['kill-pane', '-t', '%9']);
+        expect(lastCall?.[1]).toEqual(['-u', 'kill-pane', '-t', '%9']);
         expect(lastCall?.[2]?.env?.TMUX).toBe('/tmp/tmux-100/default,123,0');
     });
 });

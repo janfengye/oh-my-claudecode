@@ -21,12 +21,15 @@
  *   of scope here.
  */
 
-import { describe, it, expect } from 'vitest';
+import { Ajv } from 'ajv';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { sharedMemoryWriteTool } from '../../tools/shared-memory-tools.js';
 import { buildListToolsResponse, allTools } from '../tool-registry.js';
 
 describe('standalone MCP server – ListTools E2E drift guard', () => {
-  // Call the same helper the live ListTools handler uses.
-  const { tools } = buildListToolsResponse();
+  // Call the same helper the live ListTools handler uses, with filtering disabled
+  // so the drift guard stays independent of the parent test process env.
+  const { tools } = buildListToolsResponse('');
   const names = tools.map((t) => t.name);
 
   // -------------------------------------------------------------------------
@@ -94,5 +97,102 @@ describe('standalone MCP server – ListTools E2E drift guard', () => {
   // -------------------------------------------------------------------------
   it('buildListToolsResponse returns one entry per registered tool', () => {
     expect(tools.length).toBe(allTools.length);
+  });
+});
+
+describe('standalone MCP server – OMC_DISABLE_TOOLS filtering', () => {
+  let savedEnv: string | undefined;
+
+  beforeEach(() => {
+    savedEnv = process.env.OMC_DISABLE_TOOLS;
+    delete process.env.OMC_DISABLE_TOOLS;
+  });
+
+  afterEach(() => {
+    if (savedEnv !== undefined) {
+      process.env.OMC_DISABLE_TOOLS = savedEnv;
+    } else {
+      delete process.env.OMC_DISABLE_TOOLS;
+    }
+  });
+
+  it('preserves the full ListTools surface when OMC_DISABLE_TOOLS is unset', () => {
+    const { tools } = buildListToolsResponse();
+    const names = tools.map((tool) => tool.name);
+
+    expect(tools.length).toBe(allTools.length);
+    expect(names).toContain('ast_grep_search');
+    expect(names).toContain('ast_grep_replace');
+  });
+
+  it('excludes AST tools from standalone ListTools when OMC_DISABLE_TOOLS=ast', () => {
+    process.env.OMC_DISABLE_TOOLS = 'ast';
+
+    const { tools } = buildListToolsResponse();
+    const names = tools.map((tool) => tool.name);
+
+    expect(names).not.toContain('ast_grep_search');
+    expect(names).not.toContain('ast_grep_replace');
+    expect(names).toContain('lsp_hover');
+    expect(names).toContain('python_repl');
+    expect(tools.length).toBe(allTools.length - 2);
+  });
+});
+
+describe('standalone MCP server – structured JSON tool inputs', () => {
+  const { tools } = buildListToolsResponse('');
+  const ajv = new Ajv();
+  const jsonValues = {
+    object: { review: { approved: true } },
+    array: ['draft', { approved: false }],
+    number: 0.5,
+    boolean: false,
+    null: null,
+    string: 'ready',
+  };
+
+  function validatorFor(name: string) {
+    const tool = tools.find((entry) => entry.name === name);
+    if (!tool) throw new Error(`Tool missing from ListTools: ${name}`);
+    return ajv.compile(tool.inputSchema);
+  }
+
+  it.each([
+    { name: 'project_memory_write', args: { memory: jsonValues } },
+    { name: 'state_write', args: { mode: 'ralph', state: jsonValues } },
+  ])('$name accepts mixed JSON values inside its record', ({ name, args }) => {
+    const validate = validatorFor(name);
+    expect(validate(args), ajv.errorsText(validate.errors)).toBe(true);
+  });
+
+  it.each(Object.entries(jsonValues))('shared_memory_write accepts a JSON %s value', (_, value) => {
+    const validate = validatorFor('shared_memory_write');
+    const args = { key: 'handoff', namespace: 'review', value, ttl: 30 };
+    expect(validate(args), ajv.errorsText(validate.errors)).toBe(true);
+  });
+
+  it('preserves the shared_memory_write value description', () => {
+    const tool = tools.find((entry) => entry.name === sharedMemoryWriteTool.name);
+    expect(tool?.inputSchema.properties.value).toMatchObject({
+      description: sharedMemoryWriteTool.schema.value.description,
+    });
+  });
+
+  it('allows state_write to omit custom state', () => {
+    expect(validatorFor('state_write')({ mode: 'ralph' })).toBe(true);
+  });
+
+  it.each([
+    { name: 'project_memory_write', reason: 'an array for memory', args: { memory: [] } },
+    { name: 'project_memory_write', reason: 'missing memory', args: { merge: true } },
+    { name: 'state_write', reason: 'null for state', args: { mode: 'ralph', state: null } },
+    { name: 'state_write', reason: 'an invalid mode', args: { mode: 'invalid-mode' } },
+    {
+      name: 'shared_memory_write',
+      reason: 'a non-integer TTL',
+      args: { key: 'handoff', namespace: 'review', value: 'ready', ttl: 1.5 },
+    },
+  ])('$name rejects $reason', ({ name, args }) => {
+    expect(validatorFor(name)(args)).toBe(false);
   });
 });

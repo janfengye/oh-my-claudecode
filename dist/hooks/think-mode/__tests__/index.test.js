@@ -59,6 +59,17 @@ World`);
                 // "think" should be a word boundary
                 expect(detectThinkKeyword('rethinking this')).toBe(false);
             });
+            it('should not match English keywords adjacent to accented letters', () => {
+                expect(detectThinkKeyword('déthinké')).toBe(false);
+                expect(detectUltrathinkKeyword('éultrathinké')).toBe(false);
+                expect(detectThinkKeyword('déthink')).toBe(false);
+                expect(detectUltrathinkKeyword('éultrathink')).toBe(false);
+            });
+            it('should match English keywords next to CJK text', () => {
+                expect(detectThinkKeyword('请think一下')).toBe(true);
+                expect(detectThinkKeyword('thinkして')).toBe(true);
+                expect(detectUltrathinkKeyword('请ultrathink')).toBe(true);
+            });
         });
         describe('Multilingual keywords', () => {
             it('should detect Korean "생각"', () => {
@@ -81,6 +92,12 @@ World`);
             });
             it('should detect German "denken"', () => {
                 expect(detectThinkKeyword('bitte denken Sie')).toBe(true);
+            });
+            it('should detect Vietnamese "suy nghĩ"', () => {
+                expect(detectThinkKeyword('hãy suy nghĩ về điều này')).toBe(true);
+            });
+            it('should detect Hebrew "לחשוב"', () => {
+                expect(detectThinkKeyword('אתה צריך לחשוב על זה')).toBe(true);
             });
         });
         describe('Code block exclusion', () => {
@@ -145,20 +162,20 @@ World`);
     });
     describe('switcher - getHighVariant', () => {
         describe('Claude models', () => {
-            it('should return high variant for claude-sonnet-4-6', () => {
-                expect(getHighVariant('claude-sonnet-4-6')).toBe('claude-sonnet-4-6-high');
+            it('should return high variant for claude-sonnet-5', () => {
+                expect(getHighVariant('claude-sonnet-5')).toBe('claude-sonnet-5-high');
             });
-            it('should return high variant for claude-opus-4-7', () => {
-                expect(getHighVariant('claude-opus-4-7')).toBe('claude-opus-4-7-high');
+            it('should return high variant for claude-opus-4-8', () => {
+                expect(getHighVariant('claude-opus-4-8')).toBe('claude-opus-4-8-high');
             });
             it('should return high variant for claude-3-5-sonnet', () => {
-                expect(getHighVariant('claude-3-5-sonnet')).toBe('claude-sonnet-4-6-high');
+                expect(getHighVariant('claude-3-5-sonnet')).toBe('claude-sonnet-5-high');
             });
             it('should return high variant for claude-3-opus', () => {
-                expect(getHighVariant('claude-3-opus')).toBe('claude-opus-4-7-high');
+                expect(getHighVariant('claude-3-opus')).toBe('claude-opus-4-8-high');
             });
             it('should handle version with dot notation', () => {
-                expect(getHighVariant('claude-sonnet-4.5')).toBe('claude-sonnet-4-6-high');
+                expect(getHighVariant('claude-sonnet-4.5')).toBe('claude-sonnet-5-high');
             });
         });
         describe('GPT models', () => {
@@ -196,7 +213,7 @@ World`);
         });
         describe('Prefixed models', () => {
             it('should preserve prefix in high variant', () => {
-                expect(getHighVariant('vertex_ai/claude-sonnet-4-5')).toBe('vertex_ai/claude-sonnet-4-6-high');
+                expect(getHighVariant('vertex_ai/claude-sonnet-4-5')).toBe('vertex_ai/claude-sonnet-5-high');
             });
             it('should handle openai/ prefix', () => {
                 expect(getHighVariant('openai/gpt-4')).toBe('openai/gpt-4-high');
@@ -435,7 +452,7 @@ World`);
                 };
                 const state = hook.processChatParams('test-session', input);
                 expect(state.modelSwitched).toBe(true);
-                expect(input.message.model?.modelId).toBe('claude-sonnet-4-6-high');
+                expect(input.message.model?.modelId).toBe('claude-sonnet-5-high');
             });
             it('should not switch already high variant', () => {
                 const hook = createThinkModeHook();

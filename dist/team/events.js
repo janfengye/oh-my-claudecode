@@ -13,6 +13,8 @@ import { mkdir, readFile, appendFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { TeamPaths, absPath } from './state-paths.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
+import { parseJsonLines } from '../lib/jsonl.js';
+import { countOutstandingForWorker } from './mailbox-outstanding.js';
 /**
  * Append a team event to the JSONL event log.
  * Thread-safe via atomic append (O_WRONLY|O_APPEND|O_CREAT).
@@ -38,12 +40,7 @@ export async function readTeamEvents(teamName, cwd) {
     if (!existsSync(p))
         return [];
     try {
-        const raw = await readFile(p, 'utf8');
-        return raw
-            .trim()
-            .split('\n')
-            .filter(Boolean)
-            .map((line) => JSON.parse(line));
+        return parseJsonLines(await readFile(p, 'utf8'));
     }
     catch {
         return [];
@@ -105,12 +102,15 @@ export async function emitMonitorDerivedEvents(teamName, tasks, workers, previou
             }, cwd).catch(logDerivedEventFailure);
         }
         if (prevState === 'working' && worker.status.state === 'idle') {
+            const mailboxDir = dirname(absPath(cwd, TeamPaths.mailbox(teamName, worker.name)));
+            const outstanding = await countOutstandingForWorker(mailboxDir, worker.name);
             await appendTeamEvent(teamName, {
                 type: 'worker_idle',
                 worker: worker.name,
                 reason: `state_transition:${prevState}->${worker.status.state}`,
+                undelivered_inbound_count: outstanding.undeliveredInbound,
+                undelivered_outbound_count: outstanding.undeliveredOutbound,
             }, cwd).catch(logDerivedEventFailure);
         }
     }
 }
-//# sourceMappingURL=events.js.map

@@ -12,6 +12,8 @@ export function detectSkillRuntimeAvailability(detector = isCliAvailable) {
         claude: safeDetect('claude'),
         codex: safeDetect('codex'),
         gemini: safeDetect('gemini'),
+        grok: safeDetect('grok'),
+        antigravity: safeDetect('antigravity'),
     };
 }
 function normalizeSkillName(skillName) {
@@ -64,4 +66,3 @@ export function renderSkillRuntimeGuidance(skillName, availability) {
             return '';
     }
 }
-//# sourceMappingURL=runtime-guidance.js.map

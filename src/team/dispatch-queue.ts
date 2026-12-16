@@ -1,11 +1,11 @@
 /**
  * Dispatch Queue - Low-level file-based dispatch request operations.
  *
- * Manages dispatch/requests.json with atomic read/write, dedup, and
- * directory-based locking (O_EXCL mkdir) with stale lock detection.
+ * Manages dispatch/requests.json with atomic read/write, dedup, and a
+ * process-identity file lock that is reclaimed only from a dead holder.
  *
  * State file: .omc/state/team/{name}/dispatch/requests.json
- * Lock path:  .omc/state/team/{name}/dispatch/.lock/
+ * Lock paths: .omc/state/team/{name}/dispatch/requests.lock, then dispatch/.lock/
  *
  * Mirrors OMX src/team/state/dispatch.ts behavior exactly.
  */
@@ -17,6 +17,8 @@ import { dirname, join } from 'path';
 import { TeamPaths, absPath } from './state-paths.js';
 import { atomicWriteJson, ensureDirWithMode } from './fs-utils.js';
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
+import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { currentProcessStartIdentity, isProcessIdentityDead, type OwnerEpochRecord } from './team-owner-epoch.js';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -59,15 +61,74 @@ export interface TeamDispatchRequestInput {
   last_reason?: string;
 }
 
+/**
+ * Result of reading raw dispatch evidence for the mailbox authorization guard.
+ * This intentionally does not share the compatibility normalization path.
+ */
+export type StrictDispatchReadResult =
+  | { kind: 'valid'; request: TeamDispatchRequest }
+  | { kind: 'store_missing' }
+  | { kind: 'malformed_store'; cause: 'json' | 'non_array' }
+  | { kind: 'malformed_row'; rowIndex: number; field: string }
+  | { kind: 'team_mismatch'; rowIndex: number }
+  | { kind: 'invalid_kind'; rowIndex: number }
+  | { kind: 'invalid_status'; rowIndex: number }
+  | { kind: 'duplicate_request_id'; requestId: string; rowIndexes: number[] }
+  | { kind: 'request_missing' }
+  | { kind: 'ambiguous_request'; rowIndexes: number[] };
+
+/** A checked, non-transitioning diagnostic patch for a strict pending request. */
+export type PatchPendingDispatchReasonResult =
+  | { kind: 'patched'; request: TeamDispatchRequest }
+  | { kind: 'missing' }
+  | { kind: 'not_pending'; request: TeamDispatchRequest }
+  | { kind: 'unsafe'; read: Exclude<StrictDispatchReadResult, { kind: 'valid' | 'request_missing' }> }
+  | { kind: 'write_failed' };
+
+export type DispatchStoreInvalidReason = 'unreadable' | 'json' | 'non_array';
+
+/** Thrown by writers instead of replacing a requests.json they could not parse. */
+export class DispatchStoreInvalidError extends Error {
+  constructor(readonly path: string, readonly reason: DispatchStoreInvalidReason) {
+    super(`Refusing to overwrite invalid dispatch store ${path} (${reason})`);
+    this.name = 'DispatchStoreInvalidError';
+  }
+}
+
+/** Thrown when the team's dispatch lock stays held past the acquisition deadline. */
+export class DispatchLockTimeoutError extends Error {
+  constructor(teamName: string, timeoutMs: number) {
+    super(
+      `Timed out acquiring dispatch lock for ${teamName} after ${timeoutMs}ms. ` +
+      `Set ${OMC_DISPATCH_LOCK_TIMEOUT_ENV} to increase (current: ${timeoutMs}ms, max: ${MAX_DISPATCH_LOCK_TIMEOUT_MS}ms).`,
+    );
+    this.name = 'DispatchLockTimeoutError';
+  }
+}
+
+/** Failures of the team's shared lock or store, which every other enqueue for the team would hit as well. */
+export function isTeamWideDispatchFailure(error: unknown): boolean {
+  return error instanceof DispatchLockTimeoutError || error instanceof DispatchStoreInvalidError;
+}
+
+/** Rows this version cannot normalize are carried verbatim so a rewrite never drops them. */
+type DispatchStoreEntry =
+  | { kind: 'request'; request: TeamDispatchRequest }
+  | { kind: 'unrecognized'; raw: unknown };
+
+type DispatchStoreRead =
+  | { kind: 'ok'; entries: DispatchStoreEntry[] }
+  | { kind: 'invalid'; reason: DispatchStoreInvalidReason };
+
 // ── Lock constants ─────────────────────────────────────────────────────────
 
 const OMC_DISPATCH_LOCK_TIMEOUT_ENV = 'OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS';
 const DEFAULT_DISPATCH_LOCK_TIMEOUT_MS = 15_000;
 const MIN_DISPATCH_LOCK_TIMEOUT_MS = 1_000;
 const MAX_DISPATCH_LOCK_TIMEOUT_MS = 120_000;
-const DISPATCH_LOCK_INITIAL_POLL_MS = 25;
-const DISPATCH_LOCK_MAX_POLL_MS = 500;
-const LOCK_STALE_MS = 5 * 60 * 1000;
+const LEGACY_LOCK_STALE_MS = 5 * 60 * 1000;
+const LEGACY_LOCK_INITIAL_POLL_MS = 25;
+const LEGACY_LOCK_MAX_POLL_MS = 500;
 
 // ── Validation ─────────────────────────────────────────────────────────────
 
@@ -85,6 +146,27 @@ function isDispatchStatus(value: unknown): value is TeamDispatchRequestStatus {
   return value === 'pending' || value === 'notified' || value === 'delivered' || value === 'failed';
 }
 
+function isDispatchTransportPreference(value: unknown): value is TeamDispatchTransportPreference {
+  return value === 'hook_preferred_with_fallback' || value === 'transport_direct' || value === 'prompt_stdin';
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function isStrictText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value === value.trim();
+}
+
+function isStrictTimestamp(value: unknown): value is string {
+  return isStrictText(value) && Number.isFinite(Date.parse(value));
+}
+
+function isStrictNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
+}
+
 // ── Lock ───────────────────────────────────────────────────────────────────
 
 export function resolveDispatchLockTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -99,88 +181,126 @@ async function withDispatchLock<T>(teamName: string, cwd: string, fn: () => Prom
   const root = absPath(cwd, TeamPaths.root(teamName));
   if (!existsSync(root)) throw new Error(`Team ${teamName} not found`);
 
-  const lockDir = absPath(cwd, TeamPaths.dispatchLockDir(teamName));
-  const ownerPath = join(lockDir, 'owner');
-  const ownerToken = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
   const timeoutMs = resolveDispatchLockTimeoutMs(process.env);
   const deadline = Date.now() + timeoutMs;
-  let pollMs = DISPATCH_LOCK_INITIAL_POLL_MS;
+  const timedOut = () => new DispatchLockTimeoutError(teamName, timeoutMs);
+  try {
+    return await withProcessIdentityFileLock(
+      absPath(cwd, TeamPaths.dispatchLock(teamName)),
+      () => withLegacyDispatchLockDir(absPath(cwd, TeamPaths.dispatchLegacyLockDir(teamName)), deadline, timedOut, fn),
+      timeoutMs,
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message === 'process_identity_lock_timeout') throw timedOut();
+    throw error;
+  }
+}
 
-  await mkdir(dirname(lockDir), { recursive: true });
+async function isLegacyDispatchLockReclaimable(lockDir: string): Promise<boolean> {
+  try {
+    const owner = JSON.parse(await readFile(join(lockDir, 'owner'), 'utf8')) as Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>;
+    if (isProcessIdentityDead(owner)) return true;
+  } catch {
+    // Older versions write a non-JSON token; only age can retire their directory.
+  }
+  try {
+    return Date.now() - (await stat(lockDir)).mtimeMs > LEGACY_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
 
+// Migration shim: OMC versions without requests.lock still serialize on this mkdir lock; delete once none can be running.
+async function withLegacyDispatchLockDir<T>(
+  lockDir: string,
+  deadline: number,
+  timedOut: () => Error,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const ownerPath = join(lockDir, 'owner');
+  const owner = JSON.stringify({ pid: process.pid, process_started_at: currentProcessStartIdentity(), nonce: randomUUID() });
+  let pollMs = LEGACY_LOCK_INITIAL_POLL_MS;
   while (true) {
     try {
-      await mkdir(lockDir, { recursive: false });
-      try {
-        await writeFile(ownerPath, ownerToken, 'utf8');
-      } catch (error) {
-        await rm(lockDir, { recursive: true, force: true });
-        throw error;
-      }
+      await mkdir(lockDir);
       break;
     } catch (error) {
-      const err = error as NodeJS.ErrnoException;
-      if (err.code !== 'EEXIST') throw error;
-
-      try {
-        const info = await stat(lockDir);
-        if (Date.now() - info.mtimeMs > LOCK_STALE_MS) {
-          await rm(lockDir, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        // best effort
-      }
-
-      if (Date.now() > deadline) {
-        throw new Error(
-          `Timed out acquiring dispatch lock for ${teamName} after ${timeoutMs}ms. ` +
-          `Set ${OMC_DISPATCH_LOCK_TIMEOUT_ENV} to increase (current: ${timeoutMs}ms, max: ${MAX_DISPATCH_LOCK_TIMEOUT_MS}ms).`,
-        );
-      }
-
-      const jitter = 0.5 + Math.random() * 0.5;
-      await new Promise((resolve) => setTimeout(resolve, Math.floor(pollMs * jitter)));
-      pollMs = Math.min(pollMs * 2, DISPATCH_LOCK_MAX_POLL_MS);
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
+    if (await isLegacyDispatchLockReclaimable(lockDir)) {
+      await rm(lockDir, { recursive: true, force: true });
+      continue;
+    }
+    if (Date.now() >= deadline) throw timedOut();
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    pollMs = Math.min(pollMs * 2, LEGACY_LOCK_MAX_POLL_MS);
   }
 
   try {
+    await writeFile(ownerPath, owner, 'utf8');
+  } catch (error) {
+    await rm(lockDir, { recursive: true, force: true });
+    throw error;
+  }
+  try {
     return await fn();
   } finally {
-    try {
-      const currentOwner = await readFile(ownerPath, 'utf8');
-      if (currentOwner.trim() === ownerToken) {
-        await rm(lockDir, { recursive: true, force: true });
-      }
-    } catch {
-      // best effort
+    // Release is best effort: fn() may already have committed, and a failed rm must not report it as failed.
+    if (await readFile(ownerPath, 'utf8').catch(() => null) === owner) {
+      await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 }
 
 // ── IO ─────────────────────────────────────────────────────────────────────
 
-async function readDispatchRequestsFromFile(teamName: string, cwd: string): Promise<TeamDispatchRequest[]> {
+async function readDispatchStore(teamName: string, cwd: string): Promise<DispatchStoreRead> {
   const path = absPath(cwd, TeamPaths.dispatchRequests(teamName));
+  let text: string;
   try {
-    if (!existsSync(path)) return [];
-    const raw = await readFile(path, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((entry) => normalizeDispatchRequest(teamName, entry as Partial<TeamDispatchRequest>))
-      .filter((req): req is TeamDispatchRequest => req !== null);
-  } catch {
-    return [];
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { kind: 'ok', entries: [] }
+      : { kind: 'invalid', reason: 'unreadable' };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return { kind: 'invalid', reason: 'json' };
+  }
+  if (!Array.isArray(parsed)) return { kind: 'invalid', reason: 'non_array' };
+  return {
+    kind: 'ok',
+    entries: parsed.map((raw: unknown): DispatchStoreEntry => {
+      const request = isPlainRecord(raw) ? normalizeDispatchRequest(teamName, raw as Partial<TeamDispatchRequest>) : null;
+      return request ? { kind: 'request', request } : { kind: 'unrecognized', raw };
+    }),
+  };
 }
 
-async function writeDispatchRequestsToFile(teamName: string, requests: TeamDispatchRequest[], cwd: string): Promise<void> {
+function requestsOf(entries: DispatchStoreEntry[]): TeamDispatchRequest[] {
+  return entries.flatMap((entry) => (entry.kind === 'request' ? [entry.request] : []));
+}
+
+async function readDispatchRequestsFromFile(teamName: string, cwd: string): Promise<TeamDispatchRequest[]> {
+  const store = await readDispatchStore(teamName, cwd);
+  return store.kind === 'ok' ? requestsOf(store.entries) : [];
+}
+
+async function readDispatchStoreForWrite(teamName: string, cwd: string): Promise<DispatchStoreEntry[]> {
+  const store = await readDispatchStore(teamName, cwd);
+  if (store.kind === 'invalid') {
+    throw new DispatchStoreInvalidError(absPath(cwd, TeamPaths.dispatchRequests(teamName)), store.reason);
+  }
+  return store.entries;
+}
+
+async function writeDispatchStore(teamName: string, entries: DispatchStoreEntry[], cwd: string): Promise<void> {
   const path = absPath(cwd, TeamPaths.dispatchRequests(teamName));
-  const dir = dirname(path);
-  ensureDirWithMode(dir);
-  atomicWriteJson(path, requests);
+  ensureDirWithMode(dirname(path));
+  atomicWriteJson(path, entries.map((entry) => (entry.kind === 'request' ? entry.request : entry.raw)));
 }
 
 // ── Normalization ──────────────────────────────────────────────────────────
@@ -220,6 +340,206 @@ export function normalizeDispatchRequest(
     failed_at: typeof raw.failed_at === 'string' && raw.failed_at !== '' ? raw.failed_at : undefined,
     last_reason: typeof raw.last_reason === 'string' && raw.last_reason !== '' ? raw.last_reason : undefined,
   };
+}
+
+type StrictDispatchStoreFailure = Exclude<
+  StrictDispatchReadResult,
+  { kind: 'valid' | 'duplicate_request_id' | 'request_missing' | 'ambiguous_request' }
+>;
+
+interface StrictValidatedDispatchStore {
+  kind: 'valid_store';
+  rawRows: Record<string, unknown>[];
+  requests: TeamDispatchRequest[];
+}
+
+type StrictDispatchStoreResult = StrictValidatedDispatchStore | StrictDispatchStoreFailure;
+
+type StrictDispatchLookupResult =
+  | { kind: 'valid'; request: TeamDispatchRequest; rowIndex: number }
+  | Exclude<StrictDispatchReadResult, { kind: 'valid' }>;
+
+function strictMalformedRow(rowIndex: number, field: string): StrictDispatchStoreFailure {
+  return { kind: 'malformed_row', rowIndex, field };
+}
+
+function materializeStrictDispatchRequest(raw: Record<string, unknown>): TeamDispatchRequest {
+  const request: TeamDispatchRequest = {
+    request_id: raw.request_id as string,
+    kind: raw.kind as TeamDispatchRequestKind,
+    team_name: raw.team_name as string,
+    to_worker: raw.to_worker as string,
+    trigger_message: raw.trigger_message as string,
+    transport_preference: raw.transport_preference as TeamDispatchTransportPreference,
+    fallback_allowed: raw.fallback_allowed as boolean,
+    status: raw.status as TeamDispatchRequestStatus,
+    attempt_count: raw.attempt_count as number,
+    created_at: raw.created_at as string,
+    updated_at: raw.updated_at as string,
+  };
+  if ('worker_index' in raw) request.worker_index = raw.worker_index as number;
+  if ('pane_id' in raw) request.pane_id = raw.pane_id as string;
+  if ('message_id' in raw) request.message_id = raw.message_id as string;
+  if ('inbox_correlation_key' in raw) request.inbox_correlation_key = raw.inbox_correlation_key as string;
+  if ('notified_at' in raw) request.notified_at = raw.notified_at as string;
+  if ('delivered_at' in raw) request.delivered_at = raw.delivered_at as string;
+  if ('failed_at' in raw) request.failed_at = raw.failed_at as string;
+  if ('last_reason' in raw) request.last_reason = raw.last_reason as string;
+  return request;
+}
+
+function validateStrictDispatchRow(
+  teamName: string,
+  raw: unknown,
+  rowIndex: number,
+): TeamDispatchRequest | StrictDispatchStoreFailure {
+  if (!isPlainRecord(raw)) return strictMalformedRow(rowIndex, '$');
+  if (!isStrictText(raw.request_id)) return strictMalformedRow(rowIndex, 'request_id');
+  if (typeof raw.team_name !== 'string' || raw.team_name === '') return strictMalformedRow(rowIndex, 'team_name');
+  if (raw.team_name !== teamName) return { kind: 'team_mismatch', rowIndex };
+  if (!isDispatchKind(raw.kind)) return { kind: 'invalid_kind', rowIndex };
+  if (!isStrictText(raw.to_worker)) return strictMalformedRow(rowIndex, 'to_worker');
+  if (!isStrictText(raw.trigger_message)) return strictMalformedRow(rowIndex, 'trigger_message');
+  if (!isDispatchTransportPreference(raw.transport_preference)) return strictMalformedRow(rowIndex, 'transport_preference');
+  if (typeof raw.fallback_allowed !== 'boolean') return strictMalformedRow(rowIndex, 'fallback_allowed');
+  if (!isDispatchStatus(raw.status)) return { kind: 'invalid_status', rowIndex };
+  if (!isStrictNonNegativeInteger(raw.attempt_count)) return strictMalformedRow(rowIndex, 'attempt_count');
+  if (!isStrictTimestamp(raw.created_at)) return strictMalformedRow(rowIndex, 'created_at');
+  if (!isStrictTimestamp(raw.updated_at)) return strictMalformedRow(rowIndex, 'updated_at');
+
+  if (raw.kind === 'mailbox' && !isStrictText(raw.message_id)) return strictMalformedRow(rowIndex, 'message_id');
+  if ('message_id' in raw && !isStrictText(raw.message_id)) return strictMalformedRow(rowIndex, 'message_id');
+  if ('worker_index' in raw && !isStrictNonNegativeInteger(raw.worker_index)) return strictMalformedRow(rowIndex, 'worker_index');
+  if ('pane_id' in raw && !isStrictText(raw.pane_id)) return strictMalformedRow(rowIndex, 'pane_id');
+  if ('inbox_correlation_key' in raw && !isStrictText(raw.inbox_correlation_key)) {
+    return strictMalformedRow(rowIndex, 'inbox_correlation_key');
+  }
+  if ('notified_at' in raw && !isStrictTimestamp(raw.notified_at)) return strictMalformedRow(rowIndex, 'notified_at');
+  if ('delivered_at' in raw && !isStrictTimestamp(raw.delivered_at)) return strictMalformedRow(rowIndex, 'delivered_at');
+  if ('failed_at' in raw && !isStrictTimestamp(raw.failed_at)) return strictMalformedRow(rowIndex, 'failed_at');
+  if ('last_reason' in raw && typeof raw.last_reason !== 'string') return strictMalformedRow(rowIndex, 'last_reason');
+
+  return materializeStrictDispatchRequest(raw);
+}
+
+async function readStrictDispatchStore(teamName: string, cwd: string): Promise<StrictDispatchStoreResult> {
+  const path = absPath(cwd, TeamPaths.dispatchRequests(teamName));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT'
+      ? { kind: 'store_missing' }
+      : { kind: 'malformed_store', cause: 'json' };
+  }
+  if (!Array.isArray(parsed)) return { kind: 'malformed_store', cause: 'non_array' };
+
+  const rawRows: Record<string, unknown>[] = [];
+  const requests: TeamDispatchRequest[] = [];
+  for (let rowIndex = 0; rowIndex < parsed.length; rowIndex += 1) {
+    const raw = parsed[rowIndex];
+    const validated = validateStrictDispatchRow(teamName, raw, rowIndex);
+    if (!('request_id' in validated)) return validated;
+    rawRows.push(raw as Record<string, unknown>);
+    requests.push(validated);
+  }
+  return { kind: 'valid_store', rawRows, requests };
+}
+
+function lookupStrictDispatchRequest(
+  store: StrictValidatedDispatchStore,
+  requestId: string,
+): StrictDispatchLookupResult {
+  const indexesByRequestId = new Map<string, number[]>();
+  for (const [rowIndex, request] of store.requests.entries()) {
+    const indexes = indexesByRequestId.get(request.request_id) ?? [];
+    indexes.push(rowIndex);
+    indexesByRequestId.set(request.request_id, indexes);
+  }
+
+  const requestedIndexes = indexesByRequestId.get(requestId) ?? [];
+  if (requestedIndexes.length > 1) {
+    return { kind: 'duplicate_request_id', requestId, rowIndexes: requestedIndexes };
+  }
+  const duplicateIndexes = [...indexesByRequestId.values()].filter((indexes) => indexes.length > 1).flat();
+  if (duplicateIndexes.length > 0) return { kind: 'ambiguous_request', rowIndexes: duplicateIndexes };
+  if (requestedIndexes.length === 0) return { kind: 'request_missing' };
+
+  const rowIndex = requestedIndexes[0]!;
+  const request = store.requests[rowIndex]!;
+  if (request.kind !== 'mailbox') return { kind: 'invalid_kind', rowIndex };
+  return { kind: 'valid', request, rowIndex };
+}
+
+async function readStrictDispatchRequestWithIndex(
+  teamName: string,
+  requestId: string,
+  cwd: string,
+): Promise<{ read: StrictDispatchLookupResult; store?: StrictValidatedDispatchStore }> {
+  const store = await readStrictDispatchStore(teamName, cwd);
+  if (store.kind !== 'valid_store') return { read: store };
+  return { read: lookupStrictDispatchRequest(store, requestId), store };
+}
+
+/**
+ * Reads raw dispatch evidence for the direct mailbox authorization boundary.
+ * Unlike readDispatchRequest, it neither defaults nor rewrites persisted data.
+ */
+export async function readDispatchRequestStrict(
+  teamName: string,
+  requestId: string,
+  cwd: string,
+): Promise<StrictDispatchReadResult> {
+  const { read } = await readStrictDispatchRequestWithIndex(teamName, requestId, cwd);
+  if (read.kind === 'valid') return { kind: 'valid', request: { ...read.request } };
+  return read;
+}
+
+/**
+ * Patches only a uniquely validated pending mailbox request. Invalid or
+ * ambiguous persisted stores are left byte-for-byte untouched.
+ */
+export async function patchPendingDispatchReason(
+  teamName: string,
+  requestId: string,
+  reason: string,
+  cwd: string,
+): Promise<PatchPendingDispatchReasonResult> {
+  if (!existsSync(absPath(cwd, TeamPaths.root(teamName)))) return { kind: 'missing' };
+
+  try {
+    return await withDispatchLock(teamName, cwd, async () => {
+      const { read, store } = await readStrictDispatchRequestWithIndex(teamName, requestId, cwd);
+      if (read.kind === 'store_missing' || read.kind === 'request_missing') return { kind: 'missing' };
+      if (read.kind !== 'valid') return { kind: 'unsafe', read };
+      if (!store) return { kind: 'write_failed' };
+      if (read.request.status !== 'pending') return { kind: 'not_pending', request: { ...read.request } };
+
+      const nowIso = new Date().toISOString();
+      const nextRows = store.rawRows.map((row) => ({ ...row }));
+      nextRows[read.rowIndex] = {
+        ...nextRows[read.rowIndex],
+        last_reason: reason,
+        updated_at: nowIso,
+      };
+      try {
+        atomicWriteJson(absPath(cwd, TeamPaths.dispatchRequests(teamName)), nextRows);
+      } catch {
+        return { kind: 'write_failed' };
+      }
+      return {
+        kind: 'patched',
+        request: {
+          ...read.request,
+          last_reason: reason,
+          updated_at: nowIso,
+        },
+      };
+    });
+  } catch {
+    return { kind: 'write_failed' };
+  }
 }
 
 // ── Dedup ──────────────────────────────────────────────────────────────────
@@ -263,8 +583,8 @@ export async function enqueueDispatchRequest(
   validateWorkerName(requestInput.to_worker);
 
   return await withDispatchLock(teamName, cwd, async () => {
-    const requests = await readDispatchRequestsFromFile(teamName, cwd);
-    const existing = requests.find((req) => equivalentPendingDispatch(req, requestInput));
+    const entries = await readDispatchStoreForWrite(teamName, cwd);
+    const existing = requestsOf(entries).find((req) => equivalentPendingDispatch(req, requestInput));
     if (existing) return { request: existing, deduped: true };
 
     const nowIso = new Date().toISOString();
@@ -282,8 +602,8 @@ export async function enqueueDispatchRequest(
     );
     if (!request) throw new Error('failed_to_normalize_dispatch_request');
 
-    requests.push(request);
-    await writeDispatchRequestsToFile(teamName, requests, cwd);
+    entries.push({ kind: 'request', request });
+    await writeDispatchStore(teamName, entries, cwd);
     return { request, deduped: false };
   });
 }
@@ -320,11 +640,12 @@ export async function transitionDispatchRequest(
   cwd: string,
 ): Promise<TeamDispatchRequest | null> {
   return await withDispatchLock(teamName, cwd, async () => {
-    const requests = await readDispatchRequestsFromFile(teamName, cwd);
-    const index = requests.findIndex((req) => req.request_id === requestId);
-    if (index < 0) return null;
+    const entries = await readDispatchStoreForWrite(teamName, cwd);
+    const index = entries.findIndex((entry) => entry.kind === 'request' && entry.request.request_id === requestId);
+    const entry = entries[index];
+    if (entry?.kind !== 'request') return null;
 
-    const existing = requests[index]!;
+    const existing = entry.request;
     if (existing.status !== from && existing.status !== to) return null;
     if (!canTransitionDispatchStatus(existing.status, to)) return null;
 
@@ -347,8 +668,8 @@ export async function transitionDispatchRequest(
     if (to === 'delivered') next.delivered_at = patch.delivered_at ?? nowIso;
     if (to === 'failed') next.failed_at = patch.failed_at ?? nowIso;
 
-    requests[index] = next;
-    await writeDispatchRequestsToFile(teamName, requests, cwd);
+    entries[index] = { kind: 'request', request: next };
+    await writeDispatchStore(teamName, entries, cwd);
     return next;
   });
 }

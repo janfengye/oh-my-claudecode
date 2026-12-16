@@ -9,6 +9,7 @@
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, basename } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type {
   ParsedSlashCommand,
   CommandInfo,
@@ -16,9 +17,13 @@ import type {
   CommandScope,
   ExecuteResult,
 } from './types.js';
-import { resolveLiveData } from './live-data.js';
+import {
+  hasLiveDataScriptArgumentPlaceholder,
+  introducesLiveDataDirective,
+  resolveLiveData,
+} from './live-data.js';
 import { parseFrontmatter, parseFrontmatterAliases, stripOptionalQuotes } from '../../utils/frontmatter.js';
-import { formatOmcCliInvocation, rewriteOmcCliInvocations } from '../../utils/omc-cli-rendering.js';
+import { rewriteOmcCliInvocations } from '../../utils/omc-cli-rendering.js';
 import { parseSkillPipelineMetadata, renderSkillPipelineGuidance } from '../../utils/skill-pipeline.js';
 import { renderSkillResourcesGuidance } from '../../utils/skill-resources.js';
 import { renderSkillRuntimeGuidance } from '../../features/builtin-skills/runtime-guidance.js';
@@ -187,25 +192,30 @@ function discoverSkillsFromDir(skillsDir: string): CommandInfo[] {
 
 /**
  * Discover all available commands from multiple sources
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function discoverAllCommands(): CommandInfo[] {
   const userCommandsDir = join(CLAUDE_CONFIG_DIR, 'commands');
   const projectCommandsDir = join(process.cwd(), '.claude', 'commands');
-  const projectOmcSkillsDir = join(process.cwd(), '.omc', 'skills');
+  const projectClaudeSkillsDir = join(process.cwd(), '.claude', 'skills');
+  const projectOmcSkillsDir = join(getOmcRoot(), 'skills');
   const projectAgentSkillsDir = join(process.cwd(), '.agents', 'skills');
   const userSkillsDir = join(CLAUDE_CONFIG_DIR, 'skills');
 
   const userCommands = discoverCommandsFromDir(userCommandsDir, 'user');
   const projectCommands = discoverCommandsFromDir(projectCommandsDir, 'project');
+  const projectClaudeSkills = discoverSkillsFromDir(projectClaudeSkillsDir);
   const projectOmcSkills = discoverSkillsFromDir(projectOmcSkillsDir);
   const projectAgentSkills = discoverSkillsFromDir(projectAgentSkillsDir);
   const userSkills = discoverSkillsFromDir(userSkillsDir);
   const builtinSkills = discoverSkillsFromDir(getSkillsDir());
 
-  // Priority: project commands > user commands > project OMC skills > project compatibility skills > user skills > builtin skills
+  // Priority: project commands > user commands > project Claude Code skills > project OMC skills > project compatibility skills > user skills > builtin skills
   const prioritized = [
     ...projectCommands,
     ...userCommands,
+    ...projectClaudeSkills,
     ...projectOmcSkills,
     ...projectAgentSkills,
     ...userSkills,
@@ -223,6 +233,8 @@ export function discoverAllCommands(): CommandInfo[] {
 
 /**
  * Find a specific command by name
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function findCommand(commandName: string): CommandInfo | null {
   const allCommands = discoverAllCommands();
@@ -237,7 +249,17 @@ export function findCommand(commandName: string): CommandInfo | null {
  * Resolve $ARGUMENTS placeholder in command content
  */
 function resolveArguments(content: string, args: string): string {
-  return content.replace(/\$ARGUMENTS/g, args || '(no arguments provided)');
+  return content.replace(/\$ARGUMENTS/g, () => args || '(no arguments provided)');
+}
+
+function validateLiveDataArguments(args: string): string | null {
+  for (const char of args) {
+    const code = char.charCodeAt(0);
+    if ((code < 32 && char !== '\t') || code === 127) {
+      return 'control character rejected';
+    }
+  }
+  return null;
 }
 
 function hasInvocationFlag(args: string, flag: string): boolean {
@@ -285,6 +307,23 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
   const displayArgs = isDeepInterviewAutoresearch
     ? stripInvocationFlag(args, '--autoresearch')
     : args;
+  const commandContent = cmd.content || '';
+  const hasArgumentsPlaceholder = commandContent.includes('$ARGUMENTS');
+  const hasScriptArgumentsPlaceholder = hasArgumentsPlaceholder
+    && hasLiveDataScriptArgumentPlaceholder(commandContent);
+  const argumentValidationError = hasArgumentsPlaceholder
+    ? hasScriptArgumentsPlaceholder
+      ? 'arguments are not supported in live-data script blocks'
+      : validateLiveDataArguments(displayArgs)
+    : null;
+  const resolvedContent = resolveArguments(commandContent, displayArgs);
+  const liveDataArgumentError = argumentValidationError
+    ?? (hasArgumentsPlaceholder && introducesLiveDataDirective(commandContent, resolvedContent)
+      ? 'live-data directive introduced by arguments'
+      : null);
+  const renderedArgs = liveDataArgumentError
+    ? `[blocked: ${liveDataArgumentError}]`
+    : displayArgs;
 
   sections.push(`<command-name>/${cmd.name}</command-name>\n`);
 
@@ -292,8 +331,8 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
     sections.push(`**Description**: ${cmd.metadata.description}\n`);
   }
 
-  if (displayArgs) {
-    sections.push(`**Arguments**: ${displayArgs}\n`);
+  if (renderedArgs) {
+    sections.push(`**Arguments**: ${renderedArgs}\n`);
   }
 
   if (cmd.metadata.model) {
@@ -315,8 +354,9 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
   sections.push('---\n');
 
   // Resolve arguments in content, then execute any live-data commands
-  const resolvedContent = resolveArguments(cmd.content || '', displayArgs);
-  const baseContent = resolveLiveData(resolvedContent);
+  const baseContent = liveDataArgumentError
+    ? `<live-data command="$ARGUMENTS" error="true">blocked: ${liveDataArgumentError}</live-data>`
+    : resolveLiveData(resolvedContent);
   const injectedContent = cmd.scope === 'skill'
     ? renderBundledSkillBody(cmd.metadata.name, baseContent)
     : rewriteOmcCliInvocations(baseContent);
@@ -338,10 +378,10 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
       .join('\n\n')
   );
 
-  if (displayArgs && !cmd.content?.includes('$ARGUMENTS')) {
+  if (renderedArgs && !cmd.content?.includes('$ARGUMENTS')) {
     sections.push('\n\n---\n');
     sections.push('## User Request\n');
-    sections.push(displayArgs);
+    sections.push(renderedArgs);
   }
 
   return sections.join('\n');
@@ -349,6 +389,8 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
 
 /**
  * Execute a slash command and return replacement text
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function executeSlashCommand(parsed: ParsedSlashCommand): ExecuteResult {
   const command = findCommand(parsed.command);
@@ -378,6 +420,8 @@ export function executeSlashCommand(parsed: ParsedSlashCommand): ExecuteResult {
 
 /**
  * List all available commands
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function listAvailableCommands(): Array<{
   name: string;

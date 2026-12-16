@@ -1,23 +1,126 @@
 #!/usr/bin/env node
 // OMC Post-Tool-Use-Failure Hook (Node.js)
 // Tracks tool failures for retry guidance in Stop hook
-// Writes last-tool-error.json with tool name, input preview, error, and retry count
+// Writes last-tool-error-state.json (session-scoped) or last-tool-error.json (legacy)
+// with tool name, input preview, error, and retry count
 
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, dirname, sep, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+
+hardenWindowsExeSearch();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 // Dynamic imports for shared modules
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
-const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
+const { atomicWriteFileSync, withStateFileLockAtPathSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
+const { resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+
+// ============================================================================
+// Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
+// Precedence in hook context: payload wins over env var.
+// ============================================================================
+
+/**
+ * Resolve the session id for hook context.
+ * Payload session_id takes priority; falls back to OMC_SESSION_ID env var.
+ *
+ * @param {object|null} hookPayload - Parsed stdin payload (may be null)
+ * @returns {string|undefined}
+ */
+function resolveHookSessionId(hookPayload) {
+  const payloadId =
+    hookPayload &&
+    typeof hookPayload === 'object' &&
+    typeof hookPayload.session_id === 'string' &&
+    hookPayload.session_id.trim()
+      ? hookPayload.session_id.trim()
+      : undefined;
+
+  const envId =
+    process.env.OMC_SESSION_ID && process.env.OMC_SESSION_ID.trim()
+      ? process.env.OMC_SESSION_ID.trim()
+      : undefined;
+
+  return payloadId ?? envId;
+}
+
+// ============================================================================
+// Session ID validation (mirrors src/lib/worktree-paths.ts)
+// ============================================================================
+
+const SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+/**
+ * Validate session id to prevent path traversal.
+ * Returns the id if valid, undefined otherwise.
+ *
+ * @param {string|undefined} sessionId
+ * @returns {string|undefined}
+ */
+function validateSessionId(sessionId) {
+  if (!sessionId) return undefined;
+  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) return undefined;
+  if (!SESSION_ID_REGEX.test(sessionId)) return undefined;
+  return sessionId;
+}
+
+// Use the same process-identity-aware state lock as the cleanup hook.
+// run.cjs gives 3s hooks a 2.5s inner budget; share a 1.8s monotonic deadline
+// across acquisition and release, with bounded SQLite and process-probe waits.
+const POST_TOOL_FAILURE_LOCK_ATTEMPTS = 50;
+const POST_TOOL_FAILURE_SQLITE_TIMEOUT_MS = 600;
+const POST_TOOL_FAILURE_PROCESS_PROBE_TIMEOUT_MS = 900;
+const POST_TOOL_FAILURE_TOTAL_TIMEOUT_MS = 1800;
+
+function withFileLockSync(filePath, fn) {
+  const result = withStateFileLockAtPathSync(
+    `${filePath}.lock`,
+    fn,
+    true,
+    POST_TOOL_FAILURE_LOCK_ATTEMPTS,
+    POST_TOOL_FAILURE_SQLITE_TIMEOUT_MS,
+    POST_TOOL_FAILURE_PROCESS_PROBE_TIMEOUT_MS,
+    POST_TOOL_FAILURE_TOTAL_TIMEOUT_MS,
+  );
+  return result.acquired || result.callbackRan;
+}
+
+// ============================================================================
+// State path resolution (mirrors resolveSessionStatePaths logic)
+// ============================================================================
+
+/**
+ * Resolve state file paths for a given omc root and optional session id.
+ * Session-scoped: <omcRoot>/state/sessions/<sid>/last-tool-error-state.json
+ * Legacy:         <omcRoot>/state/last-tool-error.json
+ *
+ * @param {string} omcRoot
+ * @param {string|undefined} sessionId
+ * @returns {{ statePath: string, stateDir: string }}
+ */
+function resolveErrorStatePaths(omcRoot, sessionId) {
+  if (sessionId) {
+    const sessionDir = join(omcRoot, 'state', 'sessions', sessionId);
+    return {
+      stateDir: sessionDir,
+      statePath: join(sessionDir, 'last-tool-error-state.json'),
+    };
+  }
+  const stateDir = join(omcRoot, 'state');
+  return {
+    stateDir,
+    statePath: join(stateDir, 'last-tool-error.json'),
+  };
+}
 
 // Constants
 const RETRY_WINDOW_MS = 60000; // 60 seconds
-const MAX_ERROR_LENGTH = 500;
-const MAX_INPUT_PREVIEW_LENGTH = 200;
+// Do not persist tool input or raw errors: either can contain credentials.
+const GENERIC_ERROR_CLASS = 'Tool execution failed (details omitted for privacy).';
 
 // Validate that targetPath is contained within basePath (prevent path traversal)
 function isPathContained(targetPath, basePath) {
@@ -26,12 +129,12 @@ function isPathContained(targetPath, basePath) {
   return normalizedTarget.startsWith(normalizedBase + sep) || normalizedTarget === normalizedBase;
 }
 
-// Initialize .omc directory if needed
-function initOmcDir(directory) {
+// Initialize .omc directory if needed; returns the omc root (not state subdir)
+async function initOmcDir(directory) {
   if (!directory || typeof directory !== 'string') {
     directory = process.cwd();
   }
-  const omcDir = join(directory, '.omc');
+  const omcDir = await resolveOmcStateRoot(directory);
   const stateDir = join(omcDir, 'state');
 
   if (!existsSync(omcDir)) {
@@ -41,28 +144,7 @@ function initOmcDir(directory) {
     try { mkdirSync(stateDir, { recursive: true }); } catch {}
   }
 
-  return stateDir;
-}
-
-// Truncate string to max length
-function truncate(str, maxLength) {
-  if (!str) return '';
-  const text = String(str);
-  if (text.length <= maxLength) return text;
-  return text.slice(0, maxLength) + '...';
-}
-
-// Create input preview from tool_input
-function createInputPreview(toolInput) {
-  if (!toolInput) return '';
-
-  try {
-    // If it's an object, stringify it
-    const inputStr = typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput);
-    return truncate(inputStr, MAX_INPUT_PREVIEW_LENGTH);
-  } catch {
-    return truncate(String(toolInput), MAX_INPUT_PREVIEW_LENGTH);
-  }
+  return omcDir;
 }
 
 // Read existing error state
@@ -96,24 +178,37 @@ function calculateRetryCount(existingState, toolName, currentTime) {
   return (existingState.retry_count || 1) + 1;
 }
 
-// Write error state
-function writeErrorState(stateDir, toolName, toolInputPreview, error, retryCount) {
-  const statePath = join(stateDir, 'last-tool-error.json');
+// Write error state to a pre-resolved statePath (session-scoped or legacy)
+function writeErrorState(stateDir, toolName, retryCount, statePath) {
+  const resolvedPath = statePath || join(stateDir, 'last-tool-error.json');
 
   const errorState = {
     tool_name: toolName,
-    tool_input_preview: toolInputPreview,
-    error: truncate(error, MAX_ERROR_LENGTH),
+    error: GENERIC_ERROR_CLASS,
     timestamp: new Date().toISOString(),
     retry_count: retryCount,
   };
 
   try {
-    atomicWriteFileSync(statePath, JSON.stringify(errorState, null, 2));
+    atomicWriteFileSync(resolvedPath, JSON.stringify(errorState, null, 2));
   } catch {}
 }
 
 async function main() {
+  // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
+  // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
+  // compatibility with the sibling PostToolUse hook (post-tool-verifier.mjs).
+  const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
+  if (
+    process.env.DISABLE_OMC === '1' ||
+    process.env.DISABLE_OMC === 'true' ||
+    _skipHooks.includes('post-tool-use-failure') ||
+    _skipHooks.includes('post-tool-use')
+  ) {
+    console.log(JSON.stringify({ continue: true }));
+    return;
+  }
+
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
@@ -137,20 +232,37 @@ async function main() {
       return;
     }
 
-    // Initialize .omc/state directory
-    const stateDir = initOmcDir(directory);
-    const statePath = join(stateDir, 'last-tool-error.json');
+    // Resolve session id: payload wins over env var (hook context)
+    const rawSessionId = resolveHookSessionId(data);
+    const sessionId = validateSessionId(rawSessionId);
 
-    // Read existing state and calculate retry count
-    const existingState = readErrorState(statePath);
-    const currentTime = Date.now();
-    const retryCount = calculateRetryCount(existingState, toolName, currentTime);
+    // Initialize .omc root directory
+    const omcRoot = await initOmcDir(directory);
 
-    // Create input preview
-    const inputPreview = createInputPreview(toolInput);
+    // Resolve state paths (session-scoped or legacy)
+    const { stateDir, statePath } = resolveErrorStatePaths(omcRoot, sessionId);
 
-    // Write error state
-    writeErrorState(stateDir, toolName, inputPreview, error, retryCount);
+    // Ensure session state dir exists when session-scoped
+    if (sessionId) {
+      try { mkdirSync(stateDir, { recursive: true }); } catch {}
+    }
+
+    // Hoist retryCount so it is accessible for guidance generation after the lock
+    let retryCount = 1;
+
+    // Read-compute-write under lock to prevent concurrent retryCount corruption
+    const stateWriteCompleted = withFileLockSync(statePath, () => {
+      // Read existing state and calculate retry count
+      const existingState = readErrorState(statePath);
+      const currentTime = Date.now();
+      retryCount = calculateRetryCount(existingState, toolName, currentTime);
+
+      // Write error state
+      writeErrorState(stateDir, toolName, retryCount, statePath);
+    });
+    if (!stateWriteCompleted) {
+      console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
+    }
 
     // Inject continuation guidance so the model analyzes the error instead of stopping.
     // Without this, PostToolUseFailure returns silently and the model may end its turn.

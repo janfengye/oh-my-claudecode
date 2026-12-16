@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { notepadWriteManualTool, notepadWritePriorityTool, notepadWriteWorkingTool } from '../tools/notepad-tools.js';
 import {
   initNotepad,
   readNotepad,
@@ -23,15 +25,28 @@ import {
 
 describe('Notepad Module', () => {
   let testDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousStateDir: string | undefined;
 
   beforeEach(() => {
-    // Create a unique temp directory for each test
-    testDir = join(tmpdir(), `notepad-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(testDir, { recursive: true });
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    testDir = mkdtempSync(join(tmpdir(), 'notepad-test-'));
+    process.env.HOME = testDir;
+    process.env.USERPROFILE = testDir;
+    process.env.OMC_STATE_DIR = join(testDir, 'centralized-state');
+
   });
 
   afterEach(() => {
-    // Clean up test directory
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
     if (existsSync(testDir)) {
       rmSync(testDir, { recursive: true, force: true });
     }
@@ -54,7 +69,7 @@ describe('Notepad Module', () => {
     });
 
     it('should create .omc directory if not exists', () => {
-      const omcDir = join(testDir, '.omc');
+      const omcDir = getOmcRoot(testDir);
       expect(existsSync(omcDir)).toBe(false);
 
       initNotepad(testDir);
@@ -63,7 +78,7 @@ describe('Notepad Module', () => {
     });
 
     it('should not overwrite existing notepad', () => {
-      const omcDir = join(testDir, '.omc');
+      const omcDir = getOmcRoot(testDir);
       mkdirSync(omcDir, { recursive: true });
       const notepadPath = getNotepadPath(testDir);
       const existingContent = '# Existing content\nTest data';
@@ -277,6 +292,91 @@ describe('Notepad Module', () => {
     });
   });
 
+  it.each([
+    ['LF', '\n', '\n'],
+    ['CRLF', '\r\n', '\r\n'],
+    ['mixed body', '\n', '\r\n'],
+  ])('updates and prunes a %s notepad without rewriting other sections', (_label, eol, bodyEol) => {
+    expect(initNotepad(testDir)).toBe(true);
+    expect(setPriorityContext(testDir, 'old priority').success).toBe(true);
+    expect(addWorkingMemoryEntry(testDir, 'old working')).toBe(true);
+    expect(addManualEntry(testDir, 'old manual')).toBe(true);
+
+    const path = getNotepadPath(testDir);
+    const read = () => readFileSync(path, 'utf8');
+    const custom = ['## Custom', '  personal notes  ', '<!-- keep -->', ''].join(eol);
+    const original = read()
+      .replace(/### \d{4}-\d{2}-\d{2} \d{2}:\d{2}/, '### 2000-01-01 00:00')
+      .replace(/\n/g, eol)
+      .replace('old manual', 'old manual' + bodyEol + '<!-- user edit -->') + custom;
+    writeFileSync(path, original);
+
+    expect(getPriorityContext(testDir)).toBe('old priority');
+    expect(getWorkingMemory(testDir)).toBe('### 2000-01-01 00:00' + eol + 'old working');
+    expect(getManualSection(testDir)).toContain('old manual');
+    expect(setPriorityContext(testDir, 'new priority').success).toBe(true);
+    expect(read()).toBe(original.replace('old priority', 'new priority'));
+    expect(setPriorityContext(testDir, 'new priority').success).toBe(true);
+
+    const recent = 'new working' + bodyEol + '### Findings' + eol + 'keep this';
+    expect(addWorkingMemoryEntry(testDir, recent)).toBe(true);
+    expect(addManualEntry(testDir, 'new manual')).toBe(true);
+    const updated = read();
+    expect(updated.split('new working')).toHaveLength(2);
+    expect(updated.split('new manual')).toHaveLength(2);
+    expect(updated).toContain('old manual' + bodyEol + '<!-- user edit -->');
+    expect(updated.endsWith(custom)).toBe(true);
+    expect(getWorkingMemory(testDir)).toContain('old working');
+    expect(getManualSection(testDir)).toContain('new manual');
+
+    expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 1 });
+    const pruned = read();
+    expect(pruned).not.toContain('old working');
+    expect(pruned.slice(pruned.indexOf(MANUAL_HEADER))).toBe(updated.slice(updated.indexOf(MANUAL_HEADER)));
+    expect(getPriorityContext(testDir)).toBe('new priority');
+    expect(getWorkingMemory(testDir)).toContain(eol + recent);
+    if (eol === '\r\n') expect(updated + pruned).not.toMatch(/(?<!\r)\n|\r(?!\n)/);
+  });
+
+  it('reports missing sections without writing over lookalike headings', () => {
+    initNotepad(testDir);
+    const path = getNotepadPath(testDir);
+    const original = Buffer.from('# Notepad\r\n## Custom\r\n### Priority Context\r\nUse ## Working Memory\r\n### MANUAL\r\nkeep\r\n');
+    writeFileSync(path, original);
+
+    expect(setPriorityContext(testDir, 'ignored').success).toBe(false);
+    expect(addWorkingMemoryEntry(testDir, 'ignored')).toBe(false);
+    expect(addManualEntry(testDir, 'ignored')).toBe(false);
+    expect(readFileSync(path)).toEqual(original);
+  });
+
+  it('returns tool errors when the requested headings are missing', async () => {
+    const root = validateWorkingDirectory();
+    const path = getNotepadPath(root);
+    expect(path.startsWith(testDir)).toBe(true);
+    initNotepad(root);
+    const original = Buffer.from('# Notepad\r\n## Custom\r\nkeep\r\n');
+    writeFileSync(path, original);
+
+    for (const tool of [notepadWritePriorityTool, notepadWriteWorkingTool, notepadWriteManualTool]) {
+      const result = await tool.handler({ content: 'ignored' });
+      expect(result.isError).toBe(true);
+      expect(readFileSync(path)).toEqual(original);
+    }
+  });
+
+  it('fills an empty priority section without consuming the adjacent heading', () => {
+    initNotepad(testDir);
+    const path = getNotepadPath(testDir);
+    const working = '## Working Memory\r\nkeep this\r\n';
+    writeFileSync(path, '## Priority Context\r\n' + working);
+
+    expect(getPriorityContext(testDir)).toBeNull();
+    expect(setPriorityContext(testDir, 'updated').success).toBe(true);
+    expect(getPriorityContext(testDir)).toBe('updated');
+    expect(readFileSync(path, 'utf8').endsWith(working)).toBe(true);
+  });
+
   describe('pruneOldEntries', () => {
     it('should remove entries older than N days', () => {
       initNotepad(testDir);
@@ -358,6 +458,120 @@ describe('Notepad Module', () => {
 
       expect(result.pruned).toBe(0);
       expect(result.remaining).toBe(0);
+    });
+
+    // Only a whole `### YYYY-MM-DD HH:MM` line starts an entry: `###`
+    // subheadings and `###` inside a line belong to the entry they are in.
+    describe('entry boundaries', () => {
+      const timestampDaysAgo = (days: number): string => {
+        const date = new Date();
+        date.setDate(date.getDate() - days);
+        return date.toISOString().slice(0, 16).replace('T', ' ');
+      };
+
+      const writeWorkingMemory = (text: string): void => {
+        initNotepad(testDir);
+        const notepadPath = getNotepadPath(testDir);
+        const heading = `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`;
+        writeFileSync(notepadPath, readFileSync(notepadPath, 'utf-8').replace(heading, `${heading}\n${text}`));
+      };
+
+      it('keeps ### subheadings and ### inside a line in recent entries', () => {
+        addWorkingMemoryEntry(testDir, 'Investigated the auth bug.\n### Findings\n- token expires 5 minutes early');
+        addWorkingMemoryEntry(testDir, 'Use ### for headings in the changelog');
+
+        const result = pruneOldEntries(testDir, 7);
+
+        expect(result).toEqual({ pruned: 0, remaining: 2 });
+        const memory = getWorkingMemory(testDir);
+        expect(memory).toContain('Investigated the auth bug.\n### Findings\n- token expires 5 minutes early');
+        expect(memory).toContain('Use ### for headings in the changelog');
+      });
+
+      it('drops an old entry with its subheadings and keeps the #### lines of a recent one', () => {
+        writeWorkingMemory([
+          `### ${timestampDaysAgo(10)}`,
+          'Old entry',
+          '### Old findings',
+          '- stale detail',
+          '',
+          `### ${timestampDaysAgo(0)}`,
+          'Recent entry',
+          '#### Notes',
+          '- keep me',
+        ].join('\n'));
+
+        const result = pruneOldEntries(testDir, 7);
+
+        expect(result).toEqual({ pruned: 1, remaining: 1 });
+        const memory = getWorkingMemory(testDir);
+        expect(memory).not.toContain('Old entry');
+        expect(memory).not.toContain('Old findings');
+        expect(memory).not.toContain('stale detail');
+        expect(memory).toContain('Recent entry\n#### Notes\n- keep me');
+      });
+
+      it('keeps text that comes before the first dated entry', () => {
+        writeWorkingMemory([
+          'Notes typed by hand, without a date',
+          '',
+          `### ${timestampDaysAgo(10)}`,
+          'Old entry',
+          '',
+          `### ${timestampDaysAgo(0)}`,
+          'Recent entry',
+        ].join('\n'));
+
+        const result = pruneOldEntries(testDir, 7);
+
+        expect(result).toEqual({ pruned: 1, remaining: 1 });
+        const memory = getWorkingMemory(testDir);
+        expect(memory).toContain('Notes typed by hand, without a date');
+        expect(memory).not.toContain('Old entry');
+        expect(memory).toContain('Recent entry');
+      });
+
+      it.each(['\n', '\r\n'])('keeps timestamps inside user comments with %j line endings', (eol) => {
+        const recent = [
+          '### ' + timestampDaysAgo(0), 'keep first',
+          '<!-- revision:', '### 2000-01-01 00:00', '-->', 'keep last',
+        ].join(eol);
+        initNotepad(testDir);
+        const path = getNotepadPath(testDir);
+        writeFileSync(path, [WORKING_MEMORY_HEADER, '### 2000-01-01 00:00', 'expired', recent].join(eol));
+
+        expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 1 });
+        expect(readFileSync(path, 'utf8')).toContain(recent);
+        expect(getWorkingMemory(testDir)).toContain('keep last');
+      });
+
+      it.each(['\n', '\r\n'])('prunes by visible timestamp lines and keeps inline comments with %j endings', (eol) => {
+        const heading = '### ' + timestampDaysAgo(0);
+        const first = heading + '<!-- annotation -->';
+        const second = '<!-- header -->' + heading;
+        const suffix = '### 2000-01-01 00:00<!-- annotation -->more text';
+        initNotepad(testDir);
+        const path = getNotepadPath(testDir);
+        writeFileSync(path, [
+          WORKING_MEMORY_HEADER, '### 2000-01-01 00:00', 'expired',
+          first, 'recent', second, 'also recent', suffix, 'keep this',
+        ].join(eol));
+
+        expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 2 });
+        const pruned = readFileSync(path, 'utf8');
+        expect(pruned).not.toContain('expired');
+        expect(pruned).toContain(first + eol + 'recent');
+        expect(pruned).toContain([second, 'also recent', suffix, 'keep this'].join(eol));
+      });
+
+      it('leaves a section without dated entries as it is', () => {
+        writeWorkingMemory('Notes typed by hand, without a date');
+
+        const result = pruneOldEntries(testDir, 7);
+
+        expect(result).toEqual({ pruned: 0, remaining: 0 });
+        expect(getWorkingMemory(testDir)).toBe('Notes typed by hand, without a date');
+      });
     });
   });
 
@@ -539,6 +753,85 @@ Line 3`;
 
       const result = getPriorityContext(testDir);
       expect(result).toBe(multilineContent);
+    });
+  });
+
+  // Regression coverage for issue #4040: `replaceSection` used the raw section
+  // text as a `String.prototype.replace` replacement pattern, and its boundary
+  // lookahead was not anchored to a line start.
+  describe('replaceSection integrity (issue #4040)', () => {
+    const countMatches = (content: string, pattern: RegExp): number =>
+      content.match(pattern)?.length ?? 0;
+
+    it('keeps literal $ sequences in priority context', () => {
+      setPriorityContext(testDir, "price was $1,699 and $& and $` and $' and $1");
+
+      expect(getPriorityContext(testDir)).toBe(
+        "price was $1,699 and $& and $` and $' and $1",
+      );
+    });
+
+    it('keeps literal $ sequences in working memory entries', () => {
+      addWorkingMemoryEntry(testDir, 'price was $1,699 today');
+
+      const content = readFileSync(getNotepadPath(testDir), 'utf-8');
+      expect(content).toContain('price was $1,699 today');
+      expect(countMatches(content, /## Working Memory/g)).toBe(1);
+    });
+
+    it('does not grow the file when an entry contains $-prefixed patterns', () => {
+      addWorkingMemoryEntry(testDir, 'seed entry');
+      const notepadPath = getNotepadPath(testDir);
+      const before = readFileSync(notepadPath, 'utf-8').length;
+
+      addWorkingMemoryEntry(testDir, "a$'b");
+
+      const after = readFileSync(notepadPath, 'utf-8').length;
+      // The entry plus its `### ` timestamp heading is well under 200 bytes; the
+      // pre-fix bug roughly doubled the whole file.
+      expect(after - before).toBeLessThan(200);
+    });
+
+    it('leaves no stale duplicated section after repeated writes', () => {
+      addWorkingMemoryEntry(testDir, 'plain entry one');
+      addWorkingMemoryEntry(testDir, 'plain entry two');
+      addWorkingMemoryEntry(testDir, 'plain entry three');
+
+      const content = readFileSync(getNotepadPath(testDir), 'utf-8');
+      expect(countMatches(content, /## Working Memory/g)).toBe(1);
+      expect(countMatches(content, /plain entry one/g)).toBe(1);
+      // No `### ` entry heading may be demoted to `## `.
+      expect(countMatches(content, /^## 20/gm)).toBe(0);
+    });
+
+    it('leaves no stale duplicated MANUAL section after repeated writes', () => {
+      addManualEntry(testDir, 'manual one');
+      addManualEntry(testDir, 'manual two');
+      addManualEntry(testDir, 'manual three');
+
+      const content = readFileSync(getNotepadPath(testDir), 'utf-8');
+      expect(countMatches(content, /## MANUAL/g)).toBe(1);
+      expect(countMatches(content, /manual one/g)).toBe(1);
+    });
+
+    it('keeps every section heading exactly once across mixed writes', () => {
+      setPriorityContext(testDir, 'priority one');
+      addWorkingMemoryEntry(testDir, 'working one');
+      addManualEntry(testDir, 'manual one');
+      setPriorityContext(testDir, 'priority two');
+      addWorkingMemoryEntry(testDir, 'working two');
+      addManualEntry(testDir, 'manual two');
+
+      const content = readFileSync(getNotepadPath(testDir), 'utf-8');
+      expect(countMatches(content, /^## Priority Context$/gm)).toBe(1);
+      expect(countMatches(content, /^## Working Memory$/gm)).toBe(1);
+      expect(countMatches(content, /^## MANUAL$/gm)).toBe(1);
+
+      expect(getPriorityContext(testDir)).toBe('priority two');
+      expect(getWorkingMemory(testDir)).toContain('working one');
+      expect(getWorkingMemory(testDir)).toContain('working two');
+      expect(getManualSection(testDir)).toContain('manual one');
+      expect(getManualSection(testDir)).toContain('manual two');
     });
   });
 });

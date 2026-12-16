@@ -43,9 +43,12 @@ Config, manifest, worker identity, and status surfaces should expose the same lo
 - OMC must check the leader workspace before provisioning worktrees. If the leader repo is dirty, startup should refuse worktree provisioning rather than copying an unsafe base state.
 - Existing compatible clean worker worktrees may be reused.
 - Dirty worker worktrees must be preserved and surfaced as warnings/events. Cleanup must not force-remove dirty worker edits.
+- Worker worktrees and branches holding commits made after their starting commit that no non-worker branch, tag, or remote has are preserved the same way (`worktree_unmerged`). Merge or discard the commits, then retry shutdown.
 - Branch/path mismatches should fail instead of reusing the wrong workspace.
 - Rollback may remove newly created clean worktrees and runtime-created branches when safe; reused worktrees are preserved.
-- `orphan-cleanup` is a destructive escape hatch that may delete worktree recovery metadata and root `AGENTS.md` backups. When that evidence exists, callers must pass `acknowledge_lost_worktree_recovery: true` only after manually preserving or intentionally discarding the affected worker worktrees/backups.
+- `orphan-cleanup` requires the same instance, provider, pane, and worktree cleanup evidence as normal shutdown. Neither force nor `acknowledge_lost_worktree_recovery` permits deleting unknown ownership records or worktree recovery backups.
+
+`omc team shutdown --force` skips the task-status gate and graceful waits. It does not bypass instance ownership checks or worker/provider cleanup verification. If cleanup cannot be verified, shutdown returns a non-cleaned result and preserves the worktrees and team state. CLI errors include the outcome and reason/detail; preserved outcomes include affected worker names. Some failures also emit details on stderr. Resolve the worker/provider state and retry shutdown, or have an operator or janitor inspect and clean up the retained paths.
 
 ## CLI and status expectations
 

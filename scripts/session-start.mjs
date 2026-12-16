@@ -6,12 +6,22 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync } from 'fs';
-import { spawn } from 'child_process';
-import { join, dirname, basename } from 'path';
+import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync, statSync } from 'fs';
+import { fork, spawn } from 'child_process';
+import { performance } from 'node:perf_hooks';
+import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
+import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
+import { loadContextText } from './lib/context-text-loader.mjs';
+import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+
+// Detached update-cache refresh: argv flag and the child's overall deadline.
+const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
+const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -47,6 +57,468 @@ function readJsonFile(path) {
   } catch {
     return null;
   }
+}
+
+const TOOL_FAILURE_TEMP_FILE_PATTERN = /^\.last-tool-error(?:-state)?\.json\.tmp\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const TOOL_FAILURE_TEMP_MIN_AGE_MS = 60_000;
+const SANITIZED_TOOL_FAILURE_ERROR = 'Tool execution failed (details omitted for privacy).';
+
+function unlinkRegularFile(path) {
+  try {
+    if (lstatSync(path).isFile()) unlinkSync(path);
+  } catch {
+    // Legacy-state cleanup is best-effort and must not affect SessionStart.
+  }
+}
+
+function isSanitizedToolFailureState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return false;
+  const keys = Object.keys(state).sort();
+  return keys.length === 4
+    && keys[0] === 'error'
+    && keys[1] === 'retry_count'
+    && keys[2] === 'timestamp'
+    && keys[3] === 'tool_name'
+    && typeof state.tool_name === 'string'
+    && state.tool_name.length > 0
+    && state.error === SANITIZED_TOOL_FAILURE_ERROR
+    && typeof state.timestamp === 'string'
+    && Number.isFinite(Date.parse(state.timestamp))
+    && Number.isInteger(state.retry_count);
+}
+
+function purgeLegacyToolFailureFile(path) {
+  let content;
+  try {
+    if (!lstatSync(path).isFile()) return;
+    content = readFileSync(path, 'utf-8');
+  } catch {
+    return;
+  }
+
+  let state;
+  try {
+    state = JSON.parse(content);
+  } catch {
+    unlinkRegularFile(path);
+    return;
+  }
+  if (!isSanitizedToolFailureState(state)) unlinkRegularFile(path);
+}
+
+function purgeToolFailureTemps(directory) {
+  let entries;
+  try {
+    if (!lstatSync(directory).isDirectory()) return;
+    entries = readdirSync(directory);
+  } catch {
+    return;
+  }
+
+  for (const name of entries) {
+    if (!TOOL_FAILURE_TEMP_FILE_PATTERN.test(name)) continue;
+    const path = join(directory, name);
+    try {
+      const stats = lstatSync(path);
+      if (!stats.isFile()) continue;
+      let state;
+      try { state = JSON.parse(readFileSync(path, 'utf-8')); } catch {}
+      if (isSanitizedToolFailureState(state) && Date.now() - stats.mtimeMs < TOOL_FAILURE_TEMP_MIN_AGE_MS) continue;
+      unlinkRegularFile(path);
+    } catch {
+      // A concurrent or inaccessible temp file must not affect SessionStart.
+    }
+  }
+}
+
+const POST_TOOL_FAILURE_LOCK_WAIT_MS = 2500;
+const POST_TOOL_FAILURE_SQLITE_BUSY_WAIT_MS = 100;
+const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
+const SESSION_START_HOOK_TIMEOUT_MS = 5000;
+const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
+const SESSION_START_OUTPUT_RESERVE_MS = 750;
+const ABSORBED_STEP_BUDGET_MS = 1000;
+const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
+const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
+const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
+const STABILIZE_TOOL_FAILURE_CLEANUP_FLAG = '--stabilize-legacy-tool-failure-state';
+const TOOL_FAILURE_CLEANUP_STABILIZATION_MS = 30_000;
+const TOOL_FAILURE_CLEANUP_RESCAN_MS = 250;
+const TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS = 5000;
+const TOOL_FAILURE_CLEANUP_LIFETIME_WINDOWS = 10;
+const TOOL_FAILURE_CLEANUP_MIN_LIFETIME_MS = 60_000;
+let postToolFailureStateLockModule;
+
+function postToolFailureLockWaitMs() {
+  if (process.env.NODE_ENV === 'test') {
+    const testWaitMs = Number(process.env.OMC_TEST_TOOL_FAILURE_LOCK_WAIT_MS);
+    if (Number.isFinite(testWaitMs) && testWaitMs > 0) return Math.min(testWaitMs, POST_TOOL_FAILURE_LOCK_WAIT_MS);
+  }
+  return POST_TOOL_FAILURE_LOCK_WAIT_MS;
+}
+
+async function loadPostToolFailureStateLock() {
+  if (!postToolFailureStateLockModule) {
+    postToolFailureStateLockModule = await import(pathToFileURL(join(__dirname, 'lib', 'state-lock.mjs')).href);
+  }
+  return postToolFailureStateLockModule;
+}
+
+async function waitForPostToolFailureLock(canonicalPath, deadline) {
+  const { acquireStateFileLockAtPathSync, getStateFileLockFailureKind } = await loadPostToolFailureStateLock();
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { lock: null, timedOut: true };
+    const lock = acquireStateFileLockAtPathSync(
+      `${canonicalPath}.lock`, 1, true, false,
+      Math.min(POST_TOOL_FAILURE_SQLITE_BUSY_WAIT_MS, remaining),
+      Math.min(POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS, remaining),
+    );
+    if (lock) return { lock, timedOut: false };
+    if (getStateFileLockFailureKind() !== 'contention') return { lock: null, timedOut: false };
+    const remainingAfterAttempt = deadline - Date.now();
+    if (remainingAfterAttempt > 0) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(POST_TOOL_FAILURE_LOCK_RETRY_MS, remainingAfterAttempt)));
+    }
+  }
+  return { lock: null, timedOut: true };
+}
+
+function releasePostToolFailureLock(lock) {
+  return postToolFailureStateLockModule.releaseStateFileLockSync(lock);
+}
+
+function hasToolFailureArtifacts(directory, canonicalFilename) {
+  try {
+    if (!lstatSync(directory).isDirectory()) return false;
+    const lockFilename = `${canonicalFilename}.lock`;
+    const names = readdirSync(directory);
+    if (names.some(name => name === lockFilename || TOOL_FAILURE_TEMP_FILE_PATTERN.test(name))) return true;
+    return names.includes(canonicalFilename)
+      && !isSanitizedToolFailureState(readJsonFile(join(directory, canonicalFilename)));
+  } catch {
+    return false;
+  }
+}
+
+async function purgeToolFailureStateDirectory(directory, canonicalFilename, deadline, lifetimeDeadline = Infinity) {
+  if (!hasToolFailureArtifacts(directory, canonicalFilename)) return false;
+  const canonicalPath = join(directory, canonicalFilename);
+  let postToolFailureLock;
+  let lockWait;
+  try {
+    lockWait = await waitForPostToolFailureLock(canonicalPath, deadline);
+  } catch {
+    return false;
+  }
+  postToolFailureLock = lockWait.lock;
+  if (!postToolFailureLock) return lockWait.timedOut;
+  let releaseFailed = false;
+  let pastLifetime = false;
+  try {
+    // The lock can be granted after the helper's lifetime ended: leave the artifacts.
+    pastLifetime = Date.now() >= lifetimeDeadline;
+    if (!pastLifetime) {
+      purgeLegacyToolFailureFile(canonicalPath);
+      purgeToolFailureTemps(directory);
+    }
+  } finally {
+    releaseFailed = !releasePostToolFailureLock(postToolFailureLock);
+  }
+  return releaseFailed || pastLifetime;
+}
+
+function deferLegacyToolFailureCleanup(omcRoot, waitMs = POST_TOOL_FAILURE_DEFERRED_WAIT_MS) {
+  try {
+    const child = spawn(process.execPath, [__filename, DEFERRED_TOOL_FAILURE_CLEANUP_FLAG, omcRoot, String(waitMs)], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Deferred cleanup is best-effort and must not delay SessionStart output.
+  }
+}
+
+function toolFailureCleanupStabilizationMs() {
+  if (process.env.NODE_ENV === 'test') {
+    const testWindow = Number(process.env.OMC_TEST_TOOL_FAILURE_STABILIZATION_MS);
+    if (Number.isFinite(testWindow) && testWindow > 0) return Math.min(testWindow, 5000);
+  }
+  return TOOL_FAILURE_CLEANUP_STABILIZATION_MS;
+}
+
+// Hard lifetime of the detached stabilization helper. Sessions on another plugin
+// version can stay open for days, so waiting for them to exit is unbounded. The
+// purge is idempotent and every SessionStart purges again and starts a new
+// helper, so the helper may stop waiting. A caller-supplied cap can only shorten
+// the derived default.
+function toolFailureCleanupMaxLifetimeMs(stabilizationMs, requestedMs) {
+  const defaultMs = Math.max(
+    stabilizationMs * TOOL_FAILURE_CLEANUP_LIFETIME_WINDOWS,
+    TOOL_FAILURE_CLEANUP_MIN_LIFETIME_MS,
+  );
+  return Number.isFinite(requestedMs) && requestedMs > 0 ? Math.min(requestedMs, defaultMs) : defaultMs;
+}
+
+function shouldStabilizeToolFailureCleanup() {
+  if (process.env.NODE_ENV === 'test') {
+    return Number(process.env.OMC_TEST_TOOL_FAILURE_STABILIZATION_MS) > 0;
+  }
+  return true;
+}
+
+function deferToolFailureCleanupStabilization(omcRoot) {
+  if (!shouldStabilizeToolFailureCleanup() || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, STABILIZE_TOOL_FAILURE_CLEANUP_FLAG, omcRoot, String(toolFailureCleanupStabilizationMs())], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Stabilization is best-effort and must not delay SessionStart output.
+  }
+}
+
+function legacyToolFailureArtifactSnapshot(omcRoot) {
+  const stateDir = join(omcRoot, 'state');
+  const directories = [[stateDir, 'last-tool-error.json']];
+  try {
+    const sessionsDir = join(stateDir, 'sessions');
+    if (lstatSync(sessionsDir).isDirectory()) {
+      for (const sessionId of readdirSync(sessionsDir)) {
+        directories.push([join(sessionsDir, sessionId), 'last-tool-error-state.json']);
+      }
+    }
+  } catch {
+    // The root-level record can still be inspected when sessions are unavailable.
+  }
+
+  const artifacts = [];
+  for (const [directory, canonicalFilename] of directories) {
+    let names;
+    try {
+      if (!lstatSync(directory).isDirectory()) continue;
+      names = readdirSync(directory);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const isCanonical = name === canonicalFilename;
+      const isLock = name === `${canonicalFilename}.lock`;
+      const isTemp = TOOL_FAILURE_TEMP_FILE_PATTERN.test(name);
+      if (!isCanonical && !isLock && !isTemp) continue;
+      try {
+        const path = join(directory, name);
+        const stat = lstatSync(path);
+        if (!stat.isFile()) continue;
+        if (!isLock && isSanitizedToolFailureState(readJsonFile(path))) continue;
+        artifacts.push(`${directory}\0${name}\0${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`);
+      } catch {
+        // Ignore artifacts concurrently removed or replaced.
+      }
+    }
+  }
+  return artifacts.sort().join('\n');
+}
+
+// The identity probe may not outlive `lifetimeDeadline`. A probe that times out or
+// has no time left identifies nothing, so every registry record is kept and its
+// root counts as occupied.
+function hasActiveOlderPluginRoot(lifetimeDeadline = Infinity) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot) return false;
+  try {
+    const currentRoot = pathIdentity(pluginRoot);
+    const pluginVersionsDirectory = dirname(currentRoot);
+    const { roots, unavailable } = readOccupiedPluginRoots(configDir, {
+      probeTimeoutMs: Math.max(0, lifetimeDeadline - Date.now()),
+    });
+    if (unavailable) return true;
+    return [...roots].some(root => root !== currentRoot && dirname(root) === pluginVersionsDirectory);
+  } catch {
+    return false;
+  }
+}
+
+function resolveSessionPluginOccupancy(deadline) {
+  if (!process.env.CLAUDE_PLUGIN_ROOT) return null;
+  const configuredOwnerPid = Number(process.env.OMC_SESSION_OWNER_PID);
+  const ownerPid = Number.isSafeInteger(configuredOwnerPid) && configuredOwnerPid > 1 ? configuredOwnerPid : process.ppid;
+  const probeTimeoutMs = Math.max(
+    0,
+    Math.min(
+      SESSION_START_OCCUPANCY_PROBE_MAX_MS,
+      deadline - Date.now() - SESSION_START_OUTPUT_RESERVE_MS,
+    ),
+  );
+  const occupancy = readOccupiedPluginRoots(configDir, { includePids: [ownerPid], probeTimeoutMs });
+  publishCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, configDir, ownerPid, occupancy.identities.get(ownerPid) ?? null);
+  return occupancy;
+}
+
+async function waitForTestArtifactScanRelease(scan) {
+  if (process.env.NODE_ENV !== 'test') return;
+  const scanPrefix = `OMC_TEST_TOOL_FAILURE_${scan}_SCAN`;
+  const readyPath = process.env[`${scanPrefix}_READY_PATH`];
+  const releasePath = process.env[`${scanPrefix}_RELEASE_PATH`];
+  if (!readyPath || !releasePath) return;
+  try {
+    writeFileSync(readyPath, 'ready');
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(releasePath) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } catch {
+    // Test-only synchronization must not affect cleanup behavior.
+  }
+}
+
+function signalTestDeferredToolFailureCleanupReady() {
+  if (process.env.NODE_ENV !== 'test') return;
+  const readyPath = process.env.OMC_TEST_TOOL_FAILURE_DEFERRED_CLEANUP_READY_PATH;
+  if (!readyPath) return;
+  try {
+    writeFileSync(readyPath, 'ready');
+  } catch {
+    // Test-only synchronization must not affect cleanup behavior.
+  }
+}
+
+async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLifetimeMs = toolFailureCleanupMaxLifetimeMs(stabilizationMs)) {
+  const stateDir = join(omcRoot, 'state');
+  const lifetimeDeadline = Date.now() + maxLifetimeMs;
+  let olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+  let quietUntil = Date.now() + stabilizationMs;
+  let nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+  while (true) {
+    const now = Date.now();
+    if (now >= lifetimeDeadline) return;
+    try {
+      if (!lstatSync(stateDir).isDirectory()) return;
+      break;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return;
+    }
+
+    if (now >= nextPluginRootCheck) {
+      olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+      nextPluginRootCheck = now + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+    }
+    if (now >= quietUntil && !olderPluginActive) {
+      olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+      nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+      if (!olderPluginActive) return;
+    }
+    const remainingQuietMs = quietUntil - Date.now();
+    const pollDelayMs = remainingQuietMs > 0
+      ? Math.min(TOOL_FAILURE_CLEANUP_RESCAN_MS, remainingQuietMs)
+      : TOOL_FAILURE_CLEANUP_RESCAN_MS;
+    await new Promise(resolve => setTimeout(resolve, pollDelayMs));
+  }
+
+  const stateLock = await loadPostToolFailureStateLock();
+  // The state directory can appear at or after the deadline: bound the lock wait by the remaining lifetime.
+  const workerLock = stateLock.acquireStateFileLockAtPathSync(
+    join(stateDir, '.legacy-tool-failure-cleanup-worker.lock'), 300, true, false,
+    undefined, undefined, Math.max(0, lifetimeDeadline - Date.now()),
+  );
+  if (!workerLock) return;
+
+  try {
+    // The lock can be granted at the deadline: release it without doing any work.
+    if (Date.now() >= lifetimeDeadline) return;
+    quietUntil = Date.now() + stabilizationMs;
+    let artifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
+    await waitForTestArtifactScanRelease('INITIAL');
+    olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+    nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+    while (true) {
+      const now = Date.now();
+      if (now >= lifetimeDeadline) return;
+      if (now >= nextPluginRootCheck) {
+        olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+        nextPluginRootCheck = now + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+      }
+      const currentArtifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
+      if (currentArtifactSnapshot !== artifactSnapshot) {
+        artifactSnapshot = currentArtifactSnapshot;
+        quietUntil = now + stabilizationMs;
+      }
+      if (currentArtifactSnapshot) {
+        const cleanupPending = await purgeLegacyToolFailureState(omcRoot, POST_TOOL_FAILURE_LOCK_WAIT_MS, false, lifetimeDeadline);
+        if (cleanupPending) quietUntil = Date.now() + stabilizationMs;
+      }
+      if (Date.now() >= quietUntil && !olderPluginActive) {
+        olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+        nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+        if (!olderPluginActive) {
+          await waitForTestArtifactScanRelease('FINAL');
+          const finalArtifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
+          if (finalArtifactSnapshot !== artifactSnapshot) {
+            artifactSnapshot = finalArtifactSnapshot;
+            quietUntil = Date.now() + stabilizationMs;
+            if (finalArtifactSnapshot) {
+              const cleanupPending = await purgeLegacyToolFailureState(omcRoot, POST_TOOL_FAILURE_LOCK_WAIT_MS, false, lifetimeDeadline);
+              if (cleanupPending) quietUntil = Date.now() + stabilizationMs;
+            }
+            continue;
+          }
+          break;
+        }
+      }
+      const remainingQuietMs = quietUntil - Date.now();
+      const pollDelayMs = remainingQuietMs > 0
+        ? Math.min(TOOL_FAILURE_CLEANUP_RESCAN_MS, remainingQuietMs)
+        : TOOL_FAILURE_CLEANUP_RESCAN_MS;
+      await new Promise(resolve => setTimeout(resolve, pollDelayMs));
+    }
+  } finally {
+    stateLock.releaseStateFileLockSync(workerLock);
+  }
+}
+
+async function purgeLegacyToolFailureState(omcRoot, waitMs = postToolFailureLockWaitMs(), deferOnTimeout = true, lifetimeDeadline = Infinity) {
+  const deadline = Math.min(Date.now() + waitMs, lifetimeDeadline);
+  const stateDir = join(omcRoot, 'state');
+  try {
+    if (!lstatSync(stateDir).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+
+  const directories = [[stateDir, 'last-tool-error.json']];
+  const sessionsDir = join(stateDir, 'sessions');
+  let sessions;
+  try {
+    sessions = lstatSync(sessionsDir).isDirectory() ? readdirSync(sessionsDir) : [];
+  } catch {
+    sessions = [];
+  }
+
+  for (const sessionId of sessions) {
+    const sessionDir = join(sessionsDir, sessionId);
+    try {
+      if (lstatSync(sessionDir).isDirectory()) directories.push([sessionDir, 'last-tool-error-state.json']);
+    } catch {
+      // Skip inaccessible or replaced session directories.
+    }
+  }
+
+  const cleanupPending = (await Promise.all(
+    directories.map(([directory, filename]) => purgeToolFailureStateDirectory(directory, filename, deadline, lifetimeDeadline)),
+  )).some(Boolean);
+  if (cleanupPending && deferOnTimeout && !shouldStabilizeToolFailureCleanup()) {
+    deferLegacyToolFailureCleanup(omcRoot, POST_TOOL_FAILURE_DEFERRED_WAIT_MS);
+  }
+  return cleanupPending;
 }
 
 const WORKFLOW_SLOT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -223,6 +695,10 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   }
 }
 
+function projectMemoryFrameEnabled() {
+  return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
+}
+
 function getRuntimeBaseDir() {
   return process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
 }
@@ -232,22 +708,21 @@ async function loadProjectMemoryModules() {
     const runtimeBase = getRuntimeBaseDir();
     const [
       projectMemoryStorage,
-      projectMemoryDetector,
       projectMemoryFormatter,
       rulesFinder,
     ] = await Promise.all([
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'storage.js')).href),
-      import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'detector.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'formatter.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'finder.js')).href),
     ]);
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      saveProjectMemory: projectMemoryStorage.saveProjectMemory,
-      shouldRescan: projectMemoryStorage.shouldRescan,
-      detectProjectEnvironment: projectMemoryDetector.detectProjectEnvironment,
-      formatContextSummary: projectMemoryFormatter.formatContextSummary,
+      // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
+      // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
+      formatContextSummary: (projectMemoryFrameEnabled()
+        ? projectMemoryFormatter.formatContextSummaryWithFrame
+        : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
     };
   } catch {
@@ -287,6 +762,25 @@ function dispatchSessionStartNotificationInBackground(pluginRoot, payload) {
   }
 }
 
+function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
+  const workerModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'worker.js')).href;
+  const childSource = `import(${JSON.stringify(workerModuleUrl)})\n`
+    + `  .then(({ reconcileSessionEndJobs }) => reconcileSessionEndJobs?.(${JSON.stringify(directory)}))\n`
+    + `  .catch(() => {});`;
+
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.unref();
+  } catch {
+    // Reconciliation is best-effort and must not delay SessionStart.
+  }
+}
+
 function hasProjectMemoryContent(memory) {
   return Boolean(
     memory &&
@@ -304,12 +798,9 @@ function hasProjectMemoryContent(memory) {
 
 async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
-    detectProjectEnvironment,
     findProjectRoot,
     formatContextSummary,
     loadProjectMemory,
-    saveProjectMemory,
-    shouldRescan,
   } = projectMemoryModules;
 
   const projectRoot = findProjectRoot?.(directory);
@@ -317,41 +808,71 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
-  let memory = await loadProjectMemory?.(projectRoot);
-
-  if ((!memory || shouldRescan?.(memory)) && detectProjectEnvironment && saveProjectMemory) {
-    const existing = memory;
-    memory = await detectProjectEnvironment(projectRoot);
-
-    if (existing) {
-      memory.customNotes = existing.customNotes;
-      memory.userDirectives = existing.userDirectives;
-    }
-
-    await saveProjectMemory(projectRoot, memory);
-  }
+  // The rescan before this step saves the memory; this only reads it.
+  const memory = await loadProjectMemory?.(projectRoot);
 
   if (!hasProjectMemoryContent(memory)) {
     return '';
   }
 
-  return formatContextSummary(memory)?.trim() || '';
+  // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
+  // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
+  const summary = contextText ? await formatContextSummary(memory, undefined, contextText) : await formatContextSummary(memory);
+  return summary?.trim() || '';
 }
 
-// Semantic version comparison (for cache cleanup sorting)
+// Semantic version comparison (for cache cleanup sorting and update checks)
+function parseSemver(version) {
+  if (typeof version !== 'string') return null;
+  const match = version.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!match) return null;
+  return {
+    core: match.slice(1, 4).map(Number),
+    prerelease: match[4]?.split('.') ?? [],
+  };
+}
+
 function semverCompare(a, b) {
-  const pa = a.replace(/^v/, '').split('.').map(s => parseInt(s, 10) || 0);
-  const pb = b.replace(/^v/, '').split('.').map(s => parseInt(s, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const na = pa[i] || 0;
-    const nb = pb[i] || 0;
-    if (na !== nb) return na - nb;
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  }
+  if (pa.prerelease.length === 0 || pb.prerelease.length === 0) {
+    return pb.prerelease.length - pa.prerelease.length;
+  }
+  for (let i = 0; i < Math.max(pa.prerelease.length, pb.prerelease.length); i++) {
+    const aPart = pa.prerelease[i];
+    const bPart = pb.prerelease[i];
+    if (aPart === undefined) return -1;
+    if (bPart === undefined) return 1;
+    if (aPart === bPart) continue;
+    const aNumeric = /^\d+$/.test(aPart);
+    const bNumeric = /^\d+$/.test(bPart);
+    if (aNumeric && bNumeric) return Number(aPart) - Number(bPart);
+    if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+    return aPart.localeCompare(bPart);
   }
   return 0;
 }
 
-const SESSION_START_CONTEXT_BUDGET = 6000;
-const SESSION_START_OMISSION_NOTICE = '[Additional SessionStart context omitted to preserve the 6000-character aggregate budget.]';
+const DEFAULT_SESSION_START_CONTEXT_BUDGET = 6000;
+
+// Aggregate character budget shared by everything SessionStart injects.
+// Override with OMC_SESSION_START_CONTEXT_BUDGET (positive integer). Any other
+// value falls back to the default so a bad setting can never blank the context.
+function resolveSessionStartContextBudget() {
+  const raw = (process.env.OMC_SESSION_START_CONTEXT_BUDGET || '').trim();
+  if (!raw) return DEFAULT_SESSION_START_CONTEXT_BUDGET;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SESSION_START_CONTEXT_BUDGET;
+}
+
+function sessionStartOmissionNotice(budget) {
+  return `[Additional SessionStart context omitted to preserve the ${budget}-character aggregate budget.]`;
+}
+
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
@@ -371,12 +892,48 @@ const SESSION_END_MODE_STATE_FILES = [
 import { MODEL_ROUTING_OVERRIDE_MESSAGE } from './lib/model-routing-override-message.mjs';
 export { MODEL_ROUTING_OVERRIDE_MESSAGE };
 
-function isTruthyProviderFlag(value) {
-  return value === '1' || value === 'true';
+/**
+ * Validate that a candidate cwd is a real OMC workspace anchor.
+ * Returns the candidate unchanged if it is non-empty AND contains a
+ * `.omc-workspace` marker OR a `.git` directory.
+ * Otherwise emits a one-line warning to stderr and returns null,
+ * signalling the caller to skip all state mutations.
+ */
+function validateCwd(candidate) {
+  if (!candidate || typeof candidate !== 'string') {
+    process.stderr.write(
+      `[OMC] session-start: refusing to use cwd '${candidate}' as workspace anchor (no .omc-workspace or .git marker)\n`
+    );
+    return null;
+  }
+  // cwd is commonly a subdirectory of the repo/workspace root, so walk up
+  // looking for a `.omc-workspace` marker or `.git` dir. Stop before scanning
+  // $HOME (or above) so a stray marker/repo in $HOME cannot validate an
+  // unrelated directory. Returns the original candidate so downstream root
+  // resolution (getOmcRoot/resolveOmcStateRoot) can anchor it.
+  let home = null;
+  try { home = homedir(); } catch { home = null; }
+  let cursor = candidate;
+  while (true) {
+    if (home && cursor === home) break;
+    if (existsSync(join(cursor, '.omc-workspace')) || existsSync(join(cursor, '.git'))) {
+      return candidate;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  process.stderr.write(
+    `[OMC] session-start: refusing to use cwd '${candidate}' as workspace anchor (no .omc-workspace or .git marker)\n`
+  );
+  return null;
 }
 
+// isTruthyProviderFlag is imported from ./lib/provider-env-helpers.mjs
+
+// The first non-blank of CLAUDE_MODEL and ANTHROPIC_MODEL, trimmed ('' when neither is set).
 function getSessionModelId() {
-  return process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
+  return [process.env.CLAUDE_MODEL, process.env.ANTHROPIC_MODEL].map((v) => (v || '').trim()).find(Boolean) || '';
 }
 
 function isBedrockSession() {
@@ -384,7 +941,7 @@ function isBedrockSession() {
   const modelId = getSessionModelId();
   return Boolean(
     modelId && (
-      /^((us|eu|ap|global)\.anthropic\.|anthropic\.claude)/i.test(modelId) ||
+      /^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId) ||
       (
         /^arn:aws(-[^:]+)?:bedrock:/i.test(modelId) &&
         /:(inference-profile|application-inference-profile)\//i.test(modelId) &&
@@ -438,6 +995,40 @@ function compactBudgetedText(text, maxChars) {
   return `${text.slice(0, maxChars - notice.length).trimEnd()}${notice}`;
 }
 
+// Same cut as compactBudgetedText, by whole lines: a line that holds a path or a command stays whole or goes whole, and the
+// closing tag (with the lines after it) of an envelope stays, so the envelope is never left open. Returns null when not even
+// the first line fits, and the caller then writes the omission notice instead of a part of the section.
+function compactBudgetedLines(text, maxChars) {
+  const notice = '...[truncated to preserve SessionStart context budget]';
+  const lines = text.split('\n');
+  const closeIndex = lines.findLastIndex((line) => /^<\/[A-Za-z][\w-]*>$/.test(line));
+  const tailStart = closeIndex > 0 && closeIndex >= lines.length - 4 ? closeIndex : lines.length;
+  const tail = lines.slice(tailStart).map((line) => `\n${line}`).join('');
+  const room = maxChars - notice.length - 1 - tail.length;
+  const kept = [];
+  let length = 0;
+  for (const line of lines.slice(0, tailStart)) {
+    const next = length + (kept.length > 0 ? 1 : 0) + line.length;
+    if (next > room) break;
+    length = next;
+    kept.push(line);
+  }
+  while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
+  if (kept.length === 0) return null;
+  return `${kept.join('\n')}\n${notice}${tail}`;
+}
+
+function formatUpdateNoticeForUser(updateInfo, options = {}) {
+  const latestVersion = updateInfo?.latestVersion || 'latest';
+  const currentVersion = updateInfo?.currentVersion || 'unknown';
+  const action = updateInfo?.source === 'marketplace'
+    ? 'To update the plugin channel, run: /plugin marketplace update omc && /omc-setup'
+    : (options.autoUpgradePrompt === false
+      ? 'To update later, run: omc update'
+      : 'Run /update to upgrade now, or use /plugin install oh-my-claudecode');
+  return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
+}
+
 function buildSessionStartAdditionalContext(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
 
@@ -445,7 +1036,6 @@ function buildSessionStartAdditionalContext(messages) {
   const priorityOrder = [
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
-    /\[ULTRAWORK MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
@@ -461,18 +1051,20 @@ function buildSessionStartAdditionalContext(messages) {
   const ordered = [...prioritized.sort((a, b) => a.score - b.score || a.index - b.index), ...remaining]
     .map((entry) => entry.message);
 
+  const budget = resolveSessionStartContextBudget();
   let used = 0;
   const selected = [];
   for (const message of ordered) {
     const separator = selected.length > 0 ? 1 : 0;
-    if (used + separator + message.length > SESSION_START_CONTEXT_BUDGET) {
-      const remainingBudget = SESSION_START_CONTEXT_BUDGET - used - separator;
+    if (used + separator + message.length > budget) {
+      const remainingBudget = budget - used - separator;
       if (remainingBudget > 0) {
-        selected.push(
-          remainingBudget > 120
-            ? compactBudgetedText(message, remainingBudget)
-            : compactBudgetedText(SESSION_START_OMISSION_NOTICE, remainingBudget),
-        );
+        // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
+        // otherwise by characters, as it always was.
+        const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
+        if (remainingBudget <= 120) selected.push(omission());
+        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? omission());
+        else selected.push(compactBudgetedText(message, remainingBudget));
       }
       break;
     }
@@ -489,12 +1081,133 @@ function extractOmcVersion(content) {
   return match ? match[1] : null;
 }
 
+function getPluginCacheBase() {
+  return join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+}
+
+function isPathInsideOrEqual(parent, child) {
+  const relativePath = relative(resolve(parent), resolve(child));
+  return relativePath === '' || (relativePath && !relativePath.startsWith('..') && !isAbsolute(relativePath));
+}
+
+function isManagedPluginCacheRoot(pluginRoot) {
+  const normalizedRoot = pluginRoot.replace(/[\\/]+$/, '');
+  const cacheBase = getPluginCacheBase();
+  if (isPathInsideOrEqual(cacheBase, normalizedRoot)) return true;
+
+  // A stale root can come from an older config-dir location; the canonical
+  // cache path shape still proves it is an OMC managed cache version.
+  const unixRoot = normalizedRoot.replace(/\\/g, '/');
+  return /\/plugins\/cache\/omc\/oh-my-claudecode\/\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(unixRoot);
+}
+
+function getLatestPluginCacheVersion() {
+  try {
+    const cacheBase = getPluginCacheBase();
+    if (!existsSync(cacheBase)) return null;
+    const versions = readdirSync(cacheBase)
+      .filter(v => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(v))
+      .filter(v => readJsonFile(join(cacheBase, v, 'package.json'))?.version === v)
+      .sort(semverCompare)
+      .reverse();
+    return versions[0] || null;
+  } catch { return null; }
+}
+
+function getMarketplaceCloneVersion() {
+  try {
+    const marketplaceRoot = join(configDir, 'plugins', 'marketplaces', 'omc');
+    if (!existsSync(marketplaceRoot)) return null;
+
+    const marketplaceManifest = readJsonFile(join(marketplaceRoot, '.claude-plugin', 'marketplace.json'));
+    const pluginEntry = Array.isArray(marketplaceManifest?.plugins)
+      ? marketplaceManifest.plugins.find(plugin => plugin?.name === 'oh-my-claudecode')
+      : null;
+    const version = typeof pluginEntry?.version === 'string' ? pluginEntry.version.trim() : '';
+    return parseSemver(version) ? version : null;
+  } catch { return null; }
+}
+
+function readUpdateCheckCache() {
+  try {
+    const cached = JSON.parse(readFileSync(getUpdateCheckCachePath(), 'utf-8'));
+    return cached && typeof cached === 'object' && !Array.isArray(cached) ? cached : {};
+  } catch { return {}; }
+}
+
+// Merge into the existing cache so unrelated fields (e.g. the Claude Code
+// version tracked below) survive an OMC-only refresh.
+function mergeUpdateCheckCache(fields) {
+  const cachePath = getUpdateCheckCachePath();
+  const cacheDir = dirname(cachePath);
+  const lockPath = `${cachePath}.lock`;
+  const deadline = Date.now() + 1000;
+  let locked = false;
+
+  try {
+    mkdirSync(cacheDir, { recursive: true });
+    while (!locked && Date.now() < deadline) {
+      try {
+        mkdirSync(lockPath);
+        locked = true;
+      } catch {
+        // mkdir is exclusive across processes. The critical section is only
+        // synchronous filesystem work, so a short bounded wait is sufficient.
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > 10_000) {
+            rmSync(lockPath, { recursive: true, force: true });
+          }
+        } catch {}
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } catch {}
+      }
+    }
+    if (!locked) return;
+
+    const temporaryPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(temporaryPath, JSON.stringify({ ...readUpdateCheckCache(), ...fields }));
+    try {
+      renameSync(temporaryPath, cachePath);
+    } catch {
+      // Windows cannot replace an existing file with rename. The lock keeps
+      // other writers out; readers already tolerate a missing cache briefly.
+      try { unlinkSync(cachePath); } catch {}
+      renameSync(temporaryPath, cachePath);
+    }
+  } catch {
+    // Cache refresh is best-effort and must never affect session startup.
+  } finally {
+    if (locked) {
+      try { rmSync(lockPath, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+function writeUpdateCheckCache(latestVersion, currentVersion, updateAvailable, source) {
+  mergeUpdateCheckCache({
+    timestamp: Date.now(),
+    latestVersion,
+    currentVersion,
+    updateAvailable,
+    source,
+  });
+}
+
+function getPluginUpdateChannelVersion() {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot || !isManagedPluginCacheRoot(pluginRoot)) return { managed: false, version: null };
+  return { managed: true, version: getMarketplaceCloneVersion() };
+}
+
 // Get plugin version from CLAUDE_PLUGIN_ROOT
 function getPluginVersion() {
   try {
     const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
     if (!pluginRoot) return null;
     const pkg = readJsonFile(join(pluginRoot, 'package.json'));
+    const latestCacheVersion = isManagedPluginCacheRoot(pluginRoot) ? getLatestPluginCacheVersion() : null;
+    if (latestCacheVersion && (!pkg?.version || semverCompare(latestCacheVersion, pkg.version) > 0)) {
+      return latestCacheVersion;
+    }
     return pkg?.version || null;
   } catch { return null; }
 }
@@ -511,11 +1224,39 @@ function getNpmVersion() {
 // Get CLAUDE.md version
 function getClaudeMdVersion() {
   try {
+    // claudeMdEnabled=false: the user owns CLAUDE.md, so its OMC version is never drift.
+    if (readJsonFile(join(configDir, '.omc-config.json'))?.claudeMdEnabled === false) return null;
     const claudeMdPath = join(configDir, 'CLAUDE.md');
     if (!existsSync(claudeMdPath)) return null;  // File doesn't exist
     const content = readFileSync(claudeMdPath, 'utf-8');
-    const version = extractOmcVersion(content);
-    return version || 'unknown';  // File exists but no marker = 'unknown'
+    let version = extractOmcVersion(content);
+    // OMC text carries an OMC marker or opens with a heading of an OMC guide that has none (src/installer/legacy-claude-md-corpus.ts).
+    // Any other CLAUDE.md is the user's own: no version to compare, so no drift.
+    const omcOwned = text => /omc:(start|end|version)/i.test(text) || /^# (oh-my-claudecode - Intelligent Multi-Agent Orchestration|OMC Multi-Agent System|Sisyphus Multi-Agent System)\r?$/m.test(text);
+    let ownedByOmc = omcOwned(content);
+    if (!version) {
+      // The file-split layout keeps the marker in a companion file, found as the doctor finds it: the CLAUDE-*.md files that CLAUDE.md
+      // references (every name that ends at white space, a closing parenthesis or the end of the text, in order), otherwise CLAUDE-omc.md and then every other
+      // CLAUDE-*.md in name order; the first marker decides.
+      const referenced = content.match(/CLAUDE-[^\s)]*[.]md(?![^\s)])/g) || [];
+      let names = referenced;
+      if (!referenced.length) {
+        names = ['CLAUDE-omc.md'];
+        try { names.push(...readdirSync(configDir).filter(name => /^CLAUDE-.*[.]md(?![^])/i.test(name)).sort()); } catch { /* no directory listing */ }
+      }
+      for (const name of new Set(names)) {
+        try {
+          // Only a regular file is opened: reading a FIFO or a device would wait for a writer and hold the whole hook.
+          const companionPath = join(configDir, name);
+          if (!statSync(companionPath).isFile()) continue;
+          const text = readFileSync(companionPath, 'utf-8');
+          version = extractOmcVersion(text);
+          ownedByOmc = ownedByOmc || omcOwned(text);
+        } catch { /* not there, or not readable */ }
+        if (version) break;
+      }
+    }
+    return version || (ownedByOmc ? 'unknown' : null);  // OMC text without a version marker = 'unknown'
   } catch { return null; }
 }
 
@@ -524,13 +1265,16 @@ function detectVersionDrift() {
   const pluginVersion = getPluginVersion();
   const npmVersion = getNpmVersion();
   const claudeMdVersion = getClaudeMdVersion();
+  const marketplaceChannel = getPluginUpdateChannelVersion();
 
   // Need at least plugin version to detect drift
   if (!pluginVersion) return null;
 
   const drift = [];
 
-  if (npmVersion && npmVersion !== pluginVersion) {
+  // Managed plugin installs are intentionally governed by the marketplace clone,
+  // so a newer npm CLI/cache version is not proof that the plugin channel can act.
+  if (!marketplaceChannel.managed && npmVersion && npmVersion !== pluginVersion) {
     drift.push({ component: 'npm package (omc CLI)', current: npmVersion, expected: pluginVersion });
   }
 
@@ -550,7 +1294,13 @@ function detectVersionDrift() {
 
   if (drift.length === 0) return null;
 
-  return { pluginVersion, npmVersion, claudeMdVersion, drift };
+  return {
+    pluginVersion,
+    npmVersion,
+    claudeMdVersion,
+    drift,
+    source: marketplaceChannel.managed ? 'marketplace' : 'npm',
+  };
 }
 
 // Check if we should notify (once per unique drift combination)
@@ -578,9 +1328,32 @@ function shouldNotifyDrift(driftInfo) {
   return true;
 }
 
-// Check npm registry for available update (with 24h cache)
+// Check the actionable update channel for the active install (with 24h npm cache).
+// Plugin marketplace installs update from the marketplace clone (usually origin/main),
+// not from the npm package. Keep those channels separate so HUD/session notices do
+// not advertise npm-only releases that `/plugin marketplace update` cannot install.
+// Registry base override. Only honoured when set; tests point it at a closed
+// port to exercise the offline/timeout paths without touching the network.
+function registryLatestUrl(packageName) {
+  const base = process.env.OMC_UPDATE_REGISTRY_BASE;
+  const root = base ? base.replace(/\/+$/, '') : 'https://registry.npmjs.org';
+  return `${root}/${packageName}/latest`;
+}
+
 async function checkNpmUpdate(currentVersion) {
-  const cacheFile = join(configDir, '.omc', 'update-check.json');
+  const marketplaceChannel = getPluginUpdateChannelVersion();
+  if (marketplaceChannel.managed) {
+    const marketplaceVersion = marketplaceChannel.version;
+    if (!marketplaceVersion) {
+      writeUpdateCheckCache(currentVersion, currentVersion, false, 'marketplace-unavailable');
+      return null;
+    }
+    const updateAvailable = semverCompare(marketplaceVersion, currentVersion) > 0;
+    writeUpdateCheckCache(marketplaceVersion, currentVersion, updateAvailable, 'marketplace');
+    return updateAvailable ? { currentVersion, latestVersion: marketplaceVersion, source: 'marketplace' } : null;
+  }
+
+  const cacheFile = getUpdateCheckCachePath();
   const CACHE_DURATION = 24 * 60 * 60 * 1000;
   const now = Date.now();
 
@@ -588,9 +1361,9 @@ async function checkNpmUpdate(currentVersion) {
   try {
     if (existsSync(cacheFile)) {
       const cached = JSON.parse(readFileSync(cacheFile, 'utf-8'));
-      if (cached.timestamp && (now - cached.timestamp) < CACHE_DURATION) {
+      if (cached.timestamp && (now - cached.timestamp) < CACHE_DURATION && (!cached.source || cached.source === 'npm')) {
         return (cached.updateAvailable && semverCompare(cached.latestVersion, currentVersion) > 0)
-          ? { currentVersion, latestVersion: cached.latestVersion }
+          ? { currentVersion, latestVersion: cached.latestVersion, source: 'npm' }
           : null;
       }
     }
@@ -600,7 +1373,7 @@ async function checkNpmUpdate(currentVersion) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 2000);
   try {
-    const response = await fetch('https://registry.npmjs.org/oh-my-claude-sisyphus/latest', {
+    const response = await fetch(registryLatestUrl('oh-my-claude-sisyphus'), {
       signal: controller.signal
     });
     if (!response.ok) return null;
@@ -609,15 +1382,83 @@ async function checkNpmUpdate(currentVersion) {
     const latestVersion = data.version;
     const updateAvailable = semverCompare(latestVersion, currentVersion) > 0;
 
-    // Update cache
-    try {
-      const dir = join(configDir, '.omc');
-      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      writeFileSync(cacheFile, JSON.stringify({ timestamp: now, latestVersion, currentVersion, updateAvailable }));
-    } catch {}
+    writeUpdateCheckCache(latestVersion, currentVersion, updateAvailable, 'npm');
 
-    return updateAvailable ? { currentVersion, latestVersion } : null;
+    return updateAvailable ? { currentVersion, latestVersion, source: 'npm' } : null;
   } catch { return null; } finally { clearTimeout(timeoutId); }
+}
+
+// Refresh the cached latest Claude Code version (same 24h window and 2s timeout
+// as the OMC check). Stored alongside the OMC fields so the HUD reads one file;
+// the field is simply absent on caches written before this check existed.
+async function checkClaudeCodeUpdate() {
+  const CACHE_DURATION = 24 * 60 * 60 * 1000;
+  const cached = readUpdateCheckCache();
+  if (cached.claudeCodeCheckedAt && (Date.now() - cached.claudeCodeCheckedAt) < CACHE_DURATION) return;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2000);
+  try {
+    const response = await fetch(registryLatestUrl('@anthropic-ai/claude-code'), {
+      signal: controller.signal
+    });
+    if (!response.ok) return;
+
+    const data = await response.json();
+    if (!data?.version) return;
+    mergeUpdateCheckCache({ claudeCodeLatestVersion: data.version, claudeCodeCheckedAt: Date.now() });
+  } catch {} finally { clearTimeout(timeoutId); }
+}
+
+// Refresh update caches and return a user-facing OMC update notice, if any.
+// Independent of the workspace, so it also runs for non-workspace cwds (#3942).
+async function runUpdateChecks() {
+  // Concurrent: each fetch aborts after 2s, and SessionStart hooks have a 5s
+  // budget, so running them in sequence would risk a cold-cache timeout.
+  const [notice] = await Promise.all([
+    (async () => {
+      try {
+        const pluginVersion = getPluginVersion();
+        if (!pluginVersion) return null;
+        const updateInfo = await checkNpmUpdate(pluginVersion);
+        if (!updateInfo) return null;
+        const omcConfig = readJsonFile(join(configDir, '.omc-config.json')) || {};
+        return formatUpdateNoticeForUser(updateInfo, { autoUpgradePrompt: omcConfig.autoUpgradePrompt !== false });
+      } catch { return null; }
+    })(),
+    checkClaudeCodeUpdate().catch(() => {}),
+  ]);
+  return notice;
+}
+
+// Refresh the update caches in a detached child so a slow or unreachable
+// registry cannot delay the SessionStart response (the hook budget is 5s).
+function refreshUpdateCacheInBackground() {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, REFRESH_UPDATE_CACHE_FLAG], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    // spawn reports most failures (EMFILE, EPERM, ENOMEM) via an async 'error'
+    // event, not a throw; swallow it so the hook never exits non-zero after answering.
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Cache refresh is best-effort and must never affect hook output.
+  }
+}
+
+// Detached child entrypoint: refresh the caches, then exit. The deadline keeps
+// the child from lingering if a fetch never settles.
+async function refreshUpdateCacheAndExit() {
+  const deadline = setTimeout(() => process.exit(0), REFRESH_UPDATE_CACHE_DEADLINE_MS);
+  deadline.unref();
+  try { await runUpdateChecks(); } catch {}
+  clearTimeout(deadline);
+  process.exit(0);
 }
 
 // Check if HUD is properly installed (with retry for race conditions)
@@ -704,21 +1545,268 @@ async function checkHudInstallation(retryCount = 0) {
   return { installed: true };
 }
 
-// Main
-async function main() {
+/**
+ * Jev compaction bookkeeping (scripts/lib/jev-compaction-state.mjs). Loaded only when OMC_JEV
+ * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
+ * Returns {context?, systemMessage?}.
+ */
+async function jevCompactionAfterSessionStart(data, logDirOf) {
+  if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
   try {
+    const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
+    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined }) || {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
+ * Printed once per session here; per-prompt hooks and the HUD do not print it.
+ * Returns the notice text or null; any failure leaves session start unchanged.
+ */
+async function jevRetiredIntentAtSessionStart() {
+  try {
+    const { retiredIntentNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-shadow.mjs')).href);
+    return retiredIntentNotice(process.env);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
+ * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
+ * too short for Jev. Any failure leaves session start unchanged.
+ */
+async function jevDeliveryGuardAtSessionStart(data) {
+  if (!['1', 'true'].includes(String(process.env.OMC_JEV_GUARD ?? '').trim().toLowerCase())) return null;
+  try {
+    const { startSession } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-delivery-guard.mjs')).href);
+    return startSession(data);
+  } catch {
+    return null;
+  }
+}
+
+// Main
+// Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the context read from state files, notepad and project memory is
+// cleaned only when the switch is on. main() loads the module; with the switch off the text passes unchanged.
+let contextText = null;
+const cleanBlock = (text) => (contextText ? contextText.cleanTextBlock(text) : text);
+const cleanHost = (text, max) => (contextText ? contextText.cleanHostText(text, max) : text);
+// The messages for the user (systemMessage): the parts are cleaned one by one, because the context carries envelopes whose tags a
+// block-wide cleaning would neutralize, and the joined text is bounded.
+const boundMessages = (text) => (contextText ? contextText.capText(text, contextText.HOOK_OUTPUT_MAX_CHARS) : text);
+
+// Runs one advisory step absorbed from a standalone SessionStart hook. The step gets its own budget, and it is skipped when
+// the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
+// adds no text; the messages already built still go out.
+const SESSION_START_INNER_MS = resolveInnerTimeoutMs({
+  event: 'SessionStart',
+  timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
+});
+
+async function runAbsorbedStep(step, options) {
+  // Include Node startup and module loading in the runner's child budget.
+  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
+    return null;
+  }
+  // A synchronous state read can block even worker-thread shutdown. Keep it
+  // outside this process, with no inherited hook pipes and no wait for reap.
+  const child = fork(new URL('./lib/session-advisory.mjs', import.meta.url), {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    windowsHide: true,
+    execArgv: [],
+  });
+  let timer;
+  try {
+    return await new Promise((resolve) => {
+      timer = setTimeout(resolve, ABSORBED_STEP_BUDGET_MS, null);
+      child.once('message', resolve);
+      child.once('exit', () => resolve(null));
+      child.on('error', () => resolve(null));
+      child.send({ step, options, deadline: Date.now() + ABSORBED_STEP_BUDGET_MS });
+    });
+  } finally {
+    clearTimeout(timer);
+    // Rescans and wiki updates may hold file locks. Stop waiting without
+    // interrupting an atomic save or the lock helper's finally block.
+    if (step === 'rescan' || step === 'wiki') {
+      if (child.connected) child.disconnect();
+    } else {
+      child.kill('SIGKILL');
+    }
+    child.channel?.unref();
+    child.unref();
+  }
+}
+
+// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
+async function absorbedAdvisoryMessages(location, sessionId) {
+  const results = await Promise.allSettled([
+    runAbsorbedStep('stale', { ...location, sessionId }),
+    runAbsorbedStep('reconcile', location),
+  ]);
+  return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
+}
+
+// Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
+// summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
+// it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
+// off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
+async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
+  const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+  await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
+  const [wiki, summary] = await Promise.all([
+    settledStep(runAbsorbedStep('wiki', { data })),
+    projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+  ]);
+  return [wiki, summary, ...(await runs)].filter(Boolean);
+}
+
+function settledStep(step) {
+  return step.catch(() => null);
+}
+
+async function projectMemorySummaryMessage(directory, projectMemoryModules) {
+  try {
+    const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
+    if (!summary) return null;
+    return `<project-memory-context>
+
+[PROJECT MEMORY]
+
+${cleanBlock(summary)}
+
+</project-memory-context>
+
+---
+`;
+  } catch {
+    // Project memory is additive only; never break session start.
+    return null;
+  }
+}
+
+async function main() {
+  const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
+  try {
+    contextText = await loadContextText();
     const input = await readStdin();
     let data = {};
     try { data = JSON.parse(input); } catch {}
 
-    const directory = data.cwd || data.directory || process.cwd();
+    const rawDirectory = data.cwd || data.directory || process.cwd();
+    const directory = validateCwd(rawDirectory);
+    if (directory === null) {
+      // No workspace here, but the registry update checks do not need one, so
+      // the HUD update cache still refreshes for users who launch Claude Code
+      // outside a repo. It runs detached: this path must answer immediately and
+      // must not touch workspace state. Only the home-scoped or configured
+      // non-git fallback can be touched here.
+      const unscopedOmcRoot = process.env.OMC_STATE_DIR
+        ? resolve(process.env.OMC_STATE_DIR, 'non-git')
+        : join(homedir(), '.omc');
+      try {
+        resolveSessionPluginOccupancy(sessionStartDeadline);
+        await purgeLegacyToolFailureState(unscopedOmcRoot);
+        deferToolFailureCleanupStabilization(unscopedOmcRoot);
+      } catch {
+        // Legacy-state cleanup is best-effort on the no-workspace fast path.
+      }
+      refreshUpdateCacheInBackground();
+      // Jev compaction needs no workspace: a session outside a repository compacts too.
+      const compaction = await jevCompactionAfterSessionStart(data, () => join(
+        process.env.OMC_STATE_DIR ? resolve(process.env.OMC_STATE_DIR, 'non-git') : join(homedir(), '.omc'),
+        'state',
+        'jev',
+      ));
+      const guardMessage = await jevDeliveryGuardAtSessionStart(data);
+      const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
+      // validateCwd stops before HOME, which can itself be a checkout. Resolve
+      // read-only advisory roots inside the workers, without redirecting cleanup.
+      const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      const additionalContext = buildSessionStartAdditionalContext([
+        compaction.context ? cleanBlock(compaction.context) : '',
+        ...advisories,
+      ].filter(Boolean));
+      if (additionalContext || noWorkspaceMessage) {
+        console.log(JSON.stringify({
+          continue: true,
+          ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
+          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+        }));
+        return;
+      }
+      console.log(JSON.stringify({ continue: true }));
+      return;
+    }
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
-    const messages = [];
+    await purgeLegacyToolFailureState(omcRoot);
+    deferToolFailureCleanupStabilization(omcRoot);
+    let messages = [];
+    const userMessages = [];
+    let pendingRestore = null;
+    let pendingRestoreMessage = null;
+
+    // Restore the newest PreCompact checkpoint after compaction (issue #3730).
+    // Only fires when Claude Code signals the session resumed from compaction
+    // (source === 'compact'); never on startup, resume, or clear.
+    if (data.source === 'compact' && sessionId) {
+      try {
+        const { preparePreCompactCheckpointRestore, claimPreCompactCheckpointRestore } = await import(
+          pathToFileURL(join(__dirname, 'lib', 'precompact-restore.mjs')).href
+        );
+        const prepared = preparePreCompactCheckpointRestore(omcRoot, sessionId, contextText ?? undefined);
+        if (prepared) {
+          pendingRestore = { ...prepared, preparePreCompactCheckpointRestore, claimPreCompactCheckpointRestore };
+          pendingRestoreMessage = `<session-restore>\n\n${cleanBlock(prepared.text)}\n\n</session-restore>\n\n---\n`;
+          messages.push(pendingRestoreMessage);
+        }
+      } catch {
+        // Restore is advisory: never break session start on a checkpoint error.
+      }
+    }
+
+    // Jev compaction (opt-in point `compaction`): move the hooks module's records to
+    // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
+    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));
+    if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
+    if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
+    const guardMessage = await jevDeliveryGuardAtSessionStart(data);
+    if (guardMessage) userMessages.push(cleanBlock(guardMessage));
+    const retiredIntent = await jevRetiredIntentAtSessionStart();
+    if (retiredIntent) userMessages.push(retiredIntent);
+
+    // Fire sibling-retrofit warning once per session (lifted off getOmcRoot hot path)
+    try {
+      const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+      if (pluginRoot) {
+        const { findWorkspaceRoot, warnSiblingRetrofit } = await import(
+          pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
+        );
+        const anchor = findWorkspaceRoot(directory);
+        if (anchor) warnSiblingRetrofit(anchor, sessionId || undefined);
+      }
+    } catch { /* non-fatal — dist unavailable or no workspace anchor */ }
     const projectMemoryModules = await loadProjectMemoryModules();
 
+    // Issue #3995: single occupancy resolution per session start; assigned in
+    // the plugin-root branch below, consumed by the stale-cache GC scan below.
+    let occupancyResolution = null;
     writeSessionStartedMarker(omcRoot, directory, sessionId);
+    if (process.env.CLAUDE_PLUGIN_ROOT) {
+      // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
+      // The win32 batched identity host (the only PowerShell spawn on this
+      // path) runs a single time; its identities map feeds the owner publish
+      // below and the stale-cache GC scan further down. `includePids` covers
+      // the configured owner even before its own record exists.
+      occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
+    }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
+    reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
 
     // Check for version drift between components
     const driftInfo = detectVersionDrift();
@@ -727,21 +1815,16 @@ async function main() {
       for (const d of driftInfo.drift) {
         driftMsg += `${d.component}: ${d.current} (expected ${d.expected})\n`;
       }
-      driftMsg += `\nRun 'omc update' to sync all components.`;
+      driftMsg += driftInfo.source === 'marketplace'
+        ? `\nRun '/plugin marketplace update omc && /omc-setup' to sync plugin-managed components.`
+        : `\nRun 'omc update' to sync all components.`;
 
-      messages.push(`<session-restore>\n\n${driftMsg}\n\n</session-restore>\n\n---\n`);
+      messages.push(`<session-restore>\n\n${cleanBlock(driftMsg)}\n\n</session-restore>\n\n---\n`);
     }
 
-    // Check npm registry for available update (with 24h cache)
-    try {
-      const pluginVersion = getPluginVersion();
-      if (pluginVersion) {
-        const updateInfo = await checkNpmUpdate(pluginVersion);
-        if (updateInfo) {
-          messages.push(`<session-restore>\n\n[OMC UPDATE AVAILABLE]\n\nA new version of oh-my-claudecode is available: v${updateInfo.latestVersion} (current: v${updateInfo.currentVersion})\n\nTo update, run: omc update\n(This syncs plugin, npm package, and CLAUDE.md together)\n\n</session-restore>\n\n---\n`);
-        }
-      }
-    } catch {}
+    // Check npm registry for available updates (with 24h cache)
+    const updateNotice = await runUpdateChecks();
+    if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
@@ -754,47 +1837,26 @@ async function main() {
       } catch {}
     }
 
-    // Check HUD installation (one-time setup guidance)
+    // Check HUD installation. The reminder is shown once per cause: the marker holds the cause it was shown for, and
+    // a working HUD clears it, so a later breakage is reported again. It is recorded only after the output carries it.
     const hudCheck = await checkHudInstallation();
-    if (!hudCheck.installed) {
-      messages.push(`<system-reminder>
+    const hudReminderMarker = join(configDir, '.omc', 'hud-setup-reminded');
+    let hudReminder = null;
+    if (hudCheck.installed) {
+      try { rmSync(hudReminderMarker, { force: true }); } catch { /* the next session clears it */ }
+    } else {
+      let remindedFor = null;
+      try { remindedFor = readFileSync(hudReminderMarker, 'utf-8'); } catch { /* no reminder shown yet */ }
+      if (remindedFor !== hudCheck.reason) {
+        hudReminder = `<system-reminder>
 [OMC] HUD not configured (${hudCheck.reason}). Run /hud setup then restart Claude Code.
-</system-reminder>`);
+</system-reminder>`;
+        messages.push(hudReminder);
+      }
     }
 
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
-    }
-
-    // Check for ultrawork state - only restore if session matches (issue #311)
-    // Session-scoped ONLY when session_id exists — no legacy fallback
-    let ultraworkState = null;
-    if (sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
-      // Session-scoped ONLY — no legacy fallback
-      ultraworkState = readJsonFile(join(omcRoot, 'state', 'sessions', sessionId, 'ultrawork-state.json'));
-      // Validate session identity
-      if (ultraworkState && ultraworkState.session_id && ultraworkState.session_id !== sessionId) {
-        ultraworkState = null;
-      }
-    } else {
-      // No session_id — legacy behavior for backward compat
-      ultraworkState = readJsonFile(join(omcRoot, 'state', 'ultrawork-state.json'));
-    }
-
-    if (shouldRestoreModeState(omcRoot, 'ultrawork', ultraworkState, sessionId)) {
-      messages.push(`<session-restore>
-
-[ULTRAWORK MODE RESTORED]
-
-You have an active ultrawork session from ${ultraworkState.started_at}.
-Original task: ${ultraworkState.original_prompt}
-
-Treat this as prior-session context only. Prioritize the user's newest request, and resume ultrawork only if the user explicitly asks to continue it.
-
-</session-restore>
-
----
-`);
     }
 
     // Check for ralph loop state
@@ -820,8 +1882,8 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 [RALPH LOOP RESTORED]
 
 You have an active ralph-loop session.
-Original task: ${ralphState.prompt || 'Task in progress'}
-Iteration: ${ralphState.iteration || 1}/${ralphState.max_iterations || 10}
+Original task: ${cleanHost(ralphState.prompt || 'Task in progress', 500)}
+Iteration: ${cleanHost(ralphState.iteration || 1, 20)}/${cleanHost(ralphState.max_iterations || 10, 20)}
 
 Treat this as prior-session context only. Prioritize the user's newest request, and resume the ralph loop only if the user explicitly asks to continue it.
 
@@ -866,32 +1928,14 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
 
-    if (projectMemoryModules) {
-      try {
-        const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
-        if (summary) {
-          messages.push(`<project-memory-context>
-
-[PROJECT MEMORY]
-
-${summary}
-
-</project-memory-context>
-
----
-`);
-        }
-      } catch {
-        // Project memory is additive only; never break session start.
-      }
-    }
-
     // Check for notepad Priority Context
     const notepadPath = join(omcRoot, 'notepad.md');
     if (existsSync(notepadPath)) {
       try {
         const notepadContent = readFileSync(notepadPath, 'utf-8');
-        const priorityMatch = notepadContent.match(/## Priority Context\n([\s\S]*?)(?=## |$)/);
+        // The section ends at the next line that starts with `## `: `###`
+        // subheadings and `##` inside a line are part of the Priority Context.
+        const priorityMatch = notepadContent.match(/^## Priority Context\r?\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
         if (priorityMatch && priorityMatch[1].trim()) {
           const priorityContext = priorityMatch[1].trim();
           // Only inject if there's actual content (not just the placeholder comment)
@@ -899,7 +1943,7 @@ ${summary}
           if (cleanContent) {
             messages.push(`<notepad-context>
 [NOTEPAD - Priority Context]
-${cleanContent}
+${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 </notepad-context>`);
           }
         }
@@ -914,16 +1958,43 @@ ${cleanContent}
     // plugin update whose CLAUDE_PLUGIN_ROOT still points to the old version.
     try {
       const cacheBase = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+      // Issue #3995: reuse the occupancy resolution hoisted above the owner
+      // publish (same-process identities map, no second win32 host). The GC
+      // still re-scans the registry files for records published after that
+      // resolution, and conservatively keeps records whose pid has no
+      // precomputed identity.
+      const occupancy = readOccupiedPluginRoots(configDir, { identities: occupancyResolution?.identities ?? [] });
       let versions = [];
+      // Newest entry that is a real directory. Symlink entries stay in
+      // `versions` so they can be re-pointed, but never serve as a link target:
+      // a dangling or downgrade symlink as the target would close a cycle.
+      let latest = null;
       if (existsSync(cacheBase)) {
         versions = readdirSync(cacheBase)
-          .filter(v => /^\d+\.\d+\.\d+/.test(v))
+          .filter(v => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(v))
+          .filter(v => {
+            const versionPath = join(cacheBase, v);
+            try {
+              if (lstatSync(versionPath).isSymbolicLink()) return true;
+            } catch {
+              return false;
+            }
+            return readJsonFile(join(versionPath, 'package.json'))?.version === v;
+          })
           .sort(semverCompare)
           .reverse();
 
-        if (versions.length > 2) {
-          const latest = versions[0];
-          const toSymlink = versions.slice(2);
+        latest = versions.find(v => {
+          try {
+            return !lstatSync(join(cacheBase, v)).isSymbolicLink();
+          } catch {
+            return false;
+          }
+        }) ?? null;
+
+        // Every change below (a link repointed, a directory replaced by a link) is held back while the registry cannot say which version another host still reads.
+        if (latest && versions.length > 2 && !occupancy.unavailable) {
+          const toSymlink = versions.slice(2).filter(v => v !== latest);
           for (const version of toSymlink) {
             try {
               const versionPath = join(cacheBase, version);
@@ -955,6 +2026,7 @@ ${cleanContent}
                   }
                 }
               } else if (stat.isDirectory()) {
+                if (occupancy.roots.has(pathIdentity(versionPath))) continue;
                 // Directory → symlink: cannot be atomic, but run.cjs now
                 // handles missing targets gracefully (issue #1007).
                 rmSync(versionPath, { recursive: true, force: true });
@@ -982,8 +2054,7 @@ ${cleanContent}
       const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT?.replace(/[\/\\]+$/, ''); // strip trailing separators
       if (pluginRoot && !existsSync(pluginRoot)) {
         const pluginRootVersion = basename(pluginRoot);
-        if (/^\d+\.\d+\.\d+/.test(pluginRootVersion) && versions.length > 0) {
-          const latest = versions[0];
+        if (/^\d+\.\d+\.\d+/.test(pluginRootVersion) && latest) {
           const stalePath = pluginRoot;
           const isWin = process.platform === 'win32';
           // Always use absolute path to avoid symlink target resolution issues
@@ -1039,14 +2110,92 @@ ${cleanContent}
       // Notification module not available, skip silently
     }
 
-    if (messages.length > 0) {
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'SessionStart',
-          additionalContext: buildSessionStartAdditionalContext(messages)
+    let additionalContext = '';
+    if (pendingRestore && pendingRestoreMessage) {
+      additionalContext = buildSessionStartAdditionalContext(messages);
+      if (additionalContext.includes(pendingRestoreMessage)) {
+        let markerStatus = null;
+        const waitCell = new Int32Array(new SharedArrayBuffer(4));
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const status = pendingRestore.claimPreCompactCheckpointRestore(
+            omcRoot,
+            sessionId,
+            pendingRestore.path,
+            pendingRestore.created_at,
+            pendingRestore.mtime_ms,
+            pendingRestore.checkpoint_sha256,
+          );
+          if (status === 'written') {
+            markerStatus = status;
+            break;
+          }
+          if (status !== 'contended') break;
+          Atomics.wait(waitCell, 0, 0, 10);
+          const refreshed = pendingRestore.preparePreCompactCheckpointRestore(omcRoot, sessionId, contextText ?? undefined);
+          if (!refreshed) break;
+          const refreshedMessage = `<session-restore>\n\n${cleanBlock(refreshed.text)}\n\n</session-restore>\n\n---\n`;
+          const refreshedMessages = messages.map((message) => (
+            message === pendingRestoreMessage ? refreshedMessage : message
+          ));
+          const refreshedContext = buildSessionStartAdditionalContext(refreshedMessages);
+          if (!refreshedContext.includes(refreshedMessage)) break;
+          pendingRestore = {
+            ...refreshed,
+            preparePreCompactCheckpointRestore: pendingRestore.preparePreCompactCheckpointRestore,
+            claimPreCompactCheckpointRestore: pendingRestore.claimPreCompactCheckpointRestore,
+          };
+          pendingRestoreMessage = refreshedMessage;
+          messages = refreshedMessages;
+          additionalContext = refreshedContext;
         }
-      }));
+        if (!markerStatus) {
+          messages = messages.filter((message) => message !== pendingRestoreMessage);
+          additionalContext = buildSessionStartAdditionalContext(messages);
+        }
+      } else {
+        // The complete restore sentinel did not fit the aggregate budget;
+        // do not commit a replay marker for context that was not delivered.
+        messages = messages.filter((message) => message !== pendingRestoreMessage);
+        additionalContext = buildSessionStartAdditionalContext(messages);
+      }
+    } else if (messages.length > 0) {
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
+    // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
+    // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
+    // context, restore included, still fits, so a slow or failing step drops only its own text.
+    const advisories = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    if (advisories.length > 0) {
+      const withAdvisories = [...messages, ...advisories];
+      const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
+      const restoreAbsent = !pendingRestoreMessage || !messages.includes(pendingRestoreMessage);
+      if (restoreAbsent || withAdvisoriesContext.includes(pendingRestoreMessage)) {
+        messages = withAdvisories;
+        additionalContext = withAdvisoriesContext;
+      }
+    }
+
+    if (messages.length > 0 || userMessages.length > 0) {
+      const output = {
+        continue: true,
+      };
+      if (userMessages.length > 0) {
+        output.systemMessage = boundMessages(userMessages.join('\n'));
+      }
+      if (messages.length > 0) {
+        output.hookSpecificOutput = {
+          hookEventName: 'SessionStart',
+          additionalContext,
+        };
+      }
+      console.log(JSON.stringify(output));
+      if (hudReminder && additionalContext.includes(hudReminder)) {
+        try {
+          mkdirSync(dirname(hudReminderMarker), { recursive: true });
+          writeFileSync(hudReminderMarker, hudCheck.reason);
+        } catch { /* the reminder repeats next session */ }
+      }
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
@@ -1055,4 +2204,33 @@ ${cleanContent}
   }
 }
 
-main();
+if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
+  refreshUpdateCacheAndExit();
+} else if (process.argv[2] === DEFERRED_TOOL_FAILURE_CLEANUP_FLAG) {
+  const omcRoot = process.argv[3];
+  if (!omcRoot) {
+    process.exit(0);
+  }
+  signalTestDeferredToolFailureCleanupReady();
+  const requestedWaitMs = Number(process.argv[4]);
+  const waitMs = Number.isFinite(requestedWaitMs) && requestedWaitMs > 0
+    ? Math.min(requestedWaitMs, POST_TOOL_FAILURE_DEFERRED_WAIT_MS)
+    : POST_TOOL_FAILURE_DEFERRED_WAIT_MS;
+  purgeLegacyToolFailureState(omcRoot, waitMs)
+    .catch(() => {})
+    .finally(() => process.exit(0));
+} else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
+  const omcRoot = process.argv[3];
+  if (!omcRoot) {
+    process.exit(0);
+  }
+  const requestedWindow = Number(process.argv[4]);
+  const stabilizationMs = Number.isFinite(requestedWindow) && requestedWindow > 0
+    ? Math.min(requestedWindow, TOOL_FAILURE_CLEANUP_STABILIZATION_MS)
+    : TOOL_FAILURE_CLEANUP_STABILIZATION_MS;
+  stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, toolFailureCleanupMaxLifetimeMs(stabilizationMs, Number(process.argv[5])))
+    .catch(() => {})
+    .finally(() => process.exit(0));
+} else {
+  main();
+}

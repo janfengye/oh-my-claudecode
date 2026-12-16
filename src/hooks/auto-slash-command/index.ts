@@ -3,7 +3,7 @@
  *
  * Detects and expands slash commands in user prompts.
  * Complements Claude Code's native slash command system by adding:
- * - Skill-based commands from ~/.claude/skills/
+ * - Skill-based commands from ~/.claude/skills/ and .claude/skills/
  * - Project-level commands from .claude/commands/
  * - Template expansion with $ARGUMENTS placeholder
  *
@@ -51,6 +51,8 @@ const sessionProcessedCommands = new Set<string>();
 
 /**
  * Create auto slash command hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createAutoSlashCommandHook() {
   return {
@@ -146,6 +148,8 @@ export function createAutoSlashCommandHook() {
 
 /**
  * Process a prompt for slash command expansion (simple utility function)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processSlashCommand(prompt: string): AutoSlashCommandResult {
   const hook = createAutoSlashCommandHook();

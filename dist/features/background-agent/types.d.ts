@@ -7,10 +7,14 @@
  */
 /**
  * Status of a background task
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export type BackgroundTaskStatus = 'queued' | 'pending' | 'running' | 'completed' | 'error' | 'cancelled';
 /**
  * Progress tracking for a background task
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface TaskProgress {
     /** Number of tool calls made */
@@ -26,6 +30,8 @@ export interface TaskProgress {
 }
 /**
  * A background task being managed
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface BackgroundTask {
     /** Unique task identifier */
@@ -61,6 +67,8 @@ export interface BackgroundTask {
 }
 /**
  * Input for launching a new background task
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface LaunchInput {
     /** Short description of the task */
@@ -76,6 +84,8 @@ export interface LaunchInput {
 }
 /**
  * Input for resuming a background task
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface ResumeInput {
     /** Session ID to resume */
@@ -86,26 +96,9 @@ export interface ResumeInput {
     parentSessionId: string;
 }
 /**
- * Context for resuming a background task
- */
-export interface ResumeContext {
-    /** Session ID of the task */
-    sessionId: string;
-    /** Original prompt for the task */
-    previousPrompt: string;
-    /** Number of tool calls made so far */
-    toolCallCount: number;
-    /** Last tool used (if any) */
-    lastToolUsed?: string;
-    /** Summary of last output (truncated) */
-    lastOutputSummary?: string;
-    /** When the task started */
-    startedAt: Date;
-    /** When the task was last active */
-    lastActivityAt: Date;
-}
-/**
  * Configuration for background task concurrency
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface BackgroundTaskConfig {
     /** Default concurrency limit (0 = unlimited) */
@@ -125,4 +118,3 @@ export interface BackgroundTaskConfig {
     /** Callback when stale session detected */
     onStaleSession?: (task: BackgroundTask) => void;
 }
-//# sourceMappingURL=types.d.ts.map

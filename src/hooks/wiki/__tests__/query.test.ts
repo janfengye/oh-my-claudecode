@@ -37,14 +37,24 @@ function makePage(filename: string, opts: {
 
 describe('Wiki Query', () => {
   let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
 
   beforeEach(async () => {
-    tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-query-test-'));
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-query-test-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
     ensureWikiDir(tempDir);
   });
 
   afterEach(async () => {
     await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
   });
 
   it('should return empty for empty wiki', () => {
@@ -79,6 +89,24 @@ describe('Wiki Query', () => {
     const results = queryWiki(tempDir, 'anything', { tags: ['security'] });
     expect(results.length).toBeGreaterThanOrEqual(1);
     expect(results[0].page.filename).toBe('tagged.md');
+  });
+
+  it('requires any requested tag before ranking and limiting keyword matches', () => {
+    writePage(tempDir, makePage('login.md', { title: 'Login', tags: ['auth-ui'] }));
+    writePage(tempDir, makePage('session.md', { tags: ['Auth'], content: 'Login sessions' }));
+    writePage(tempDir, makePage('keys.md', { tags: ['security'] }));
+
+    const tags = ['security', 'auth'];
+    const results = queryWiki(tempDir, 'login', { tags });
+    expect(results.map(r => r.page.filename)).toEqual(['session.md', 'keys.md']);
+    expect(queryWiki(tempDir, 'login', { tags, limit: 1 })[0].page.filename).toBe('session.md');
+  });
+
+  it('distinguishes an empty tag filter from one with no matches', () => {
+    writePage(tempDir, makePage('login.md', { title: 'Login' }));
+
+    expect(queryWiki(tempDir, 'login', { tags: ['auth'] })).toEqual([]);
+    expect(queryWiki(tempDir, 'login', { tags: [] })).toEqual(queryWiki(tempDir, 'login'));
   });
 
   it('should filter by category', () => {

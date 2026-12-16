@@ -10,13 +10,15 @@
  * - Configurable update notifications
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
-import { join, dirname } from 'path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs';
+import { join, dirname, resolve } from 'path';
 import { execSync, execFileSync } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
+import { compareVersions as compareSemver } from '../utils/semver-compare.js';
 import {
   install as installOmc,
   HOOKS_DIR,
+  getInstalledOmcPluginRoots,
   isProjectScopedPlugin,
   isRunningAsPlugin,
   copyPluginSyncPayload,
@@ -39,10 +41,18 @@ const CLAUDE_CODE_NPM_PACKAGE = '@anthropic-ai/claude-code';
 interface GlobalClaudeCodeInstall {
   status: 'present' | 'absent' | 'unknown';
   version?: string;
+  installMethod?: 'npm' | 'native' | 'manual';
+  binaryPath?: string;
   error?: string;
 }
 
-function npmExecOptions(verbose: boolean = false): {
+const UPDATE_RECONCILE_TIMEOUT_MS = 600000;
+const NPM_INSTALL_TIMEOUT_MS = 600000;
+// The unattended path runs inside the SessionStart hook process, which stays alive until the synchronous child exits.
+const UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS = 60000;
+const UNATTENDED_NPM_INSTALL_TIMEOUT_MS = 120000;
+
+function npmExecOptions(verbose: boolean, timeoutMs: number): {
   encoding: 'utf-8';
   stdio: 'inherit' | 'pipe';
   timeout: number;
@@ -51,7 +61,7 @@ function npmExecOptions(verbose: boolean = false): {
   return {
     encoding: 'utf-8',
     stdio: verbose ? 'inherit' : 'pipe',
-    timeout: 120000,
+    timeout: timeoutMs,
     ...(process.platform === 'win32' ? { windowsHide: true } : {}),
   };
 }
@@ -62,31 +72,116 @@ function assertSafeNpmPackageSpec(packageSpec: string): void {
   }
 }
 
-function npmInstallGlobalPackage(packageSpec: string, verbose: boolean = false): void {
+function npmInstallGlobalPackage(packageSpec: string, verbose: boolean, timeoutMs: number): void {
   assertSafeNpmPackageSpec(packageSpec);
   if (process.platform === 'win32') {
-    execSync(`npm install -g ${packageSpec}`, npmExecOptions(verbose));
+    execSync(`npm install -g ${packageSpec}`, npmExecOptions(verbose, timeoutMs));
     return;
   }
 
-  execFileSync('npm', ['install', '-g', packageSpec], npmExecOptions(verbose));
+  execFileSync('npm', ['install', '-g', packageSpec], npmExecOptions(verbose, timeoutMs));
+}
+
+function parseClaudeCodeVersion(output: string): string | undefined {
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  return trimmed.match(/\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/)?.[1];
+}
+
+function getFirstResolvedBinaryPath(output: string, binaryName: string): string {
+  const resolved = output
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(Boolean);
+
+  if (!resolved) {
+    throw new Error(`Unable to resolve ${binaryName} binary path`);
+  }
+
+  return resolved;
+}
+
+function resolveClaudeBinaryPath(): string | undefined {
+  try {
+    if (process.platform === 'win32') {
+      return getFirstResolvedBinaryPath(execFileSync('where.exe', ['claude'], {
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        timeout: 5000,
+        windowsHide: true,
+      }), 'claude');
+    }
+
+    return getFirstResolvedBinaryPath(execSync('command -v claude 2>/dev/null || which claude 2>/dev/null', {
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      timeout: 5000,
+    }), 'claude');
+  } catch {
+    return undefined;
+  }
+}
+
+function detectClaudeCodeFromBinary(npmRoot?: string): GlobalClaudeCodeInstall {
+  try {
+    const versionOutput = String(execFileSync('claude', ['--version'], {
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      timeout: 10000,
+      ...(process.platform === 'win32' ? { shell: true, windowsHide: true } : {}),
+    }) ?? '');
+    const binaryPath = resolveClaudeBinaryPath();
+    const version = parseClaudeCodeVersion(versionOutput);
+    if (!version && !binaryPath) {
+      return { status: 'unknown', error: 'claude --version returned no parseable version and binary path could not be resolved' };
+    }
+
+    const normalizedBinaryPath = binaryPath?.replace(/\\/g, '/').toLowerCase();
+    const normalizedNpmRoot = npmRoot?.replace(/\\/g, '/').toLowerCase();
+    const isNpmBinary = Boolean(
+      normalizedBinaryPath &&
+      normalizedNpmRoot &&
+      normalizedBinaryPath.startsWith(normalizedNpmRoot.replace(/\/node_modules$/, '')),
+    );
+
+    return {
+      status: 'present',
+      version,
+      installMethod: isNpmBinary ? 'npm' : process.platform === 'win32' ? 'native' : 'manual',
+      binaryPath,
+    };
+  } catch (error) {
+    return {
+      status: 'unknown',
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 function detectGlobalClaudeCodeInstall(): GlobalClaudeCodeInstall {
+  let npmRoot: string | undefined;
+
   try {
-    const npmRoot = String(execSync('npm root -g', {
+    npmRoot = String(execSync('npm root -g', {
       encoding: 'utf-8',
       stdio: 'pipe',
       timeout: 10000,
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     }) ?? '').trim();
     if (!npmRoot) {
-      return { status: 'unknown', error: 'npm root -g returned an empty path' };
+      const binaryInstall = detectClaudeCodeFromBinary();
+      return binaryInstall.status === 'present'
+        ? binaryInstall
+        : { status: 'unknown', error: 'npm root -g returned an empty path' };
     }
 
     const packageJsonPath = join(npmRoot, '@anthropic-ai', 'claude-code', 'package.json');
     if (!existsSync(packageJsonPath)) {
-      return { status: 'absent' };
+      const binaryInstall = detectClaudeCodeFromBinary(npmRoot);
+      return binaryInstall.status === 'present' ? binaryInstall : { status: 'absent' };
     }
 
     const packageJson = JSON.parse(String(readFileSync(packageJsonPath, 'utf-8') ?? '')) as {
@@ -97,8 +192,14 @@ function detectGlobalClaudeCodeInstall(): GlobalClaudeCodeInstall {
       version: typeof packageJson.version === 'string' && packageJson.version.trim()
         ? packageJson.version.trim()
         : undefined,
+      installMethod: 'npm',
     };
   } catch (error) {
+    const binaryInstall = detectClaudeCodeFromBinary(npmRoot);
+    if (binaryInstall.status === 'present') {
+      return binaryInstall;
+    }
+
     return {
       status: 'unknown',
       error: error instanceof Error ? error.message : String(error),
@@ -108,9 +209,10 @@ function detectGlobalClaudeCodeInstall(): GlobalClaudeCodeInstall {
 
 function restoreGlobalClaudeCodeIfNeeded(
   beforeUpdate: GlobalClaudeCodeInstall,
-  verbose: boolean = false,
+  verbose: boolean,
+  npmTimeoutMs: number,
 ): { restored: boolean } {
-  if (beforeUpdate.status !== 'present') {
+  if (beforeUpdate.status !== 'present' || beforeUpdate.installMethod !== 'npm') {
     return { restored: false };
   }
 
@@ -125,7 +227,7 @@ function restoreGlobalClaudeCodeIfNeeded(
     console.log(`[omc update] Restoring global ${packageSpec} after npm update...`);
   }
 
-  npmInstallGlobalPackage(packageSpec, verbose);
+  npmInstallGlobalPackage(packageSpec, verbose, npmTimeoutMs);
 
   const afterRestore = detectGlobalClaudeCodeInstall();
   if (afterRestore.status !== 'present') {
@@ -152,8 +254,8 @@ function syncMarketplaceClone(verbose: boolean = false): { ok: boolean; message:
   }
 
   const stdio = verbose ? 'inherit' : 'pipe';
-  const execOpts = { encoding: 'utf-8' as const, stdio: stdio as any, timeout: 60000 };
-  const queryExecOpts = { encoding: 'utf-8' as const, stdio: 'pipe' as const, timeout: 60000 };
+  const execOpts = { encoding: 'utf-8' as const, stdio: stdio as any, timeout: 60000, windowsHide: true };
+  const queryExecOpts = { encoding: 'utf-8' as const, stdio: 'pipe' as const, timeout: 60000, windowsHide: true };
 
   try {
     execFileSync('git', ['-C', marketplacePath, 'fetch', '--all', '--prune'], execOpts);
@@ -232,6 +334,112 @@ function syncMarketplaceClone(verbose: boolean = false): { ok: boolean; message:
   return { ok: true, message: 'Marketplace clone updated' };
 }
 
+function replaceLastPathSegmentPreservingSeparators(pathValue: string, nextSegment: string): string {
+  const trimmed = pathValue.trim();
+  if (!trimmed) {
+    return trimmed;
+  }
+
+  const trailingSeparator = /[\\/]$/.test(trimmed) ? trimmed.slice(-1) : '';
+  const withoutTrailingSeparator = trailingSeparator ? trimmed.slice(0, -1) : trimmed;
+  const lastSeparatorIndex = Math.max(withoutTrailingSeparator.lastIndexOf('/'), withoutTrailingSeparator.lastIndexOf('\\'));
+
+  if (lastSeparatorIndex < 0) {
+    return `${nextSegment}${trailingSeparator}`;
+  }
+
+  return `${withoutTrailingSeparator.slice(0, lastSeparatorIndex + 1)}${nextSegment}${trailingSeparator}`;
+}
+
+function deriveUpdatedPluginInstallPath(
+  existingInstallPath: string | undefined,
+  fallbackInstallPath: string,
+  newVersion: string,
+): string {
+  if (existingInstallPath?.trim()) {
+    const normalized = existingInstallPath.replace(/\\/g, '/').toLowerCase();
+    if (normalized.includes('/plugins/cache/') && normalized.includes('/oh-my-claudecode/')) {
+      return replaceLastPathSegmentPreservingSeparators(existingInstallPath, newVersion);
+    }
+  }
+
+  return fallbackInstallPath;
+}
+
+function writeJsonAtomically(path: string, value: unknown): void {
+  const tempPath = `${path}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`);
+    renameSync(tempPath, path);
+  } catch (error) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort cleanup only; preserve the original registry on failure.
+    }
+    throw error;
+  }
+}
+
+function syncInstalledPluginRegistryVersion(
+  newVersion: string,
+  fallbackInstallPath: string,
+): { updated: boolean; errors: string[] } {
+  const installedPluginsPath = join(getClaudeConfigDir(), 'plugins', 'installed_plugins.json');
+  if (!existsSync(installedPluginsPath)) {
+    return { updated: false, errors: [] };
+  }
+
+  try {
+    const rawText = readFileSync(installedPluginsPath, 'utf-8');
+    if (!rawText.trim()) {
+      return { updated: false, errors: [] };
+    }
+
+    const raw = JSON.parse(rawText) as unknown;
+    if (!raw || typeof raw !== 'object') {
+      return { updated: false, errors: ['installed_plugins.json has unexpected top-level structure'] };
+    }
+
+    const root = raw as Record<string, unknown>;
+    const pluginsValue = root.plugins && typeof root.plugins === 'object' ? root.plugins : root;
+    const plugins = pluginsValue as Record<string, unknown>;
+    let updated = false;
+
+    for (const [pluginId, entriesValue] of Object.entries(plugins)) {
+      const normalizedPluginId = pluginId.toLowerCase();
+      const isOmcPlugin = normalizedPluginId === 'oh-my-claudecode@omc'
+        || normalizedPluginId === 'oh-my-claudecode';
+      if (!isOmcPlugin || !Array.isArray(entriesValue)) {
+        continue;
+      }
+
+      for (const entry of entriesValue) {
+        if (!entry || typeof entry !== 'object') {
+          continue;
+        }
+        const pluginEntry = entry as Record<string, unknown>;
+        const existingInstallPath = typeof pluginEntry.installPath === 'string' ? pluginEntry.installPath : undefined;
+        pluginEntry.version = newVersion;
+        pluginEntry.installPath = deriveUpdatedPluginInstallPath(existingInstallPath, fallbackInstallPath, newVersion);
+        updated = true;
+      }
+    }
+
+    if (!updated) {
+      return { updated: false, errors: [] };
+    }
+
+    writeJsonAtomically(installedPluginsPath, raw);
+    return { updated: true, errors: [] };
+  } catch (error) {
+    return {
+      updated: false,
+      errors: [`Failed to update installed_plugins.json: ${error instanceof Error ? error.message : error}`],
+    };
+  }
+}
+
 function syncActivePluginCache(): { synced: boolean; errors: string[] } {
   const result = syncInstalledPluginPayload();
 
@@ -260,10 +468,10 @@ export function shouldBlockStandaloneUpdateInCurrentSession(): boolean {
   return false;
 }
 
-export function syncPluginCache(verbose: boolean = false): { synced: boolean; skipped: boolean; errors: string[] } {
+export function syncPluginCache(verbose: boolean = false): { synced: boolean; skipped: boolean; activeRootsSynced: boolean; errors: string[] } {
   const pluginCacheRoot = join(getClaudeConfigDir(), 'plugins', 'cache', 'omc', 'oh-my-claudecode');
   if (!existsSync(pluginCacheRoot)) {
-    return { synced: false, skipped: true, errors: [] };
+    return { synced: false, skipped: true, activeRootsSynced: false, errors: [] };
   }
 
   try {
@@ -291,6 +499,7 @@ export function syncPluginCache(verbose: boolean = false): { synced: boolean; sk
     mkdirSync(versionedPluginCacheRoot, { recursive: true });
 
     const result = copyPluginSyncPayload(sourceRoot, [versionedPluginCacheRoot]);
+    let activeRootsSynced = false;
 
     if (result.errors.length > 0) {
       for (const error of result.errors) {
@@ -298,11 +507,27 @@ export function syncPluginCache(verbose: boolean = false): { synced: boolean; sk
       }
     }
 
+    if (result.synced && result.errors.length === 0) {
+      // Keep Claude Code's plugin registry update after a successful cache copy.
+      // If copying fails, installed_plugins.json is left untouched so sessions do
+      // not point at a partially refreshed version directory.
+      const registryResult = syncInstalledPluginRegistryVersion(version, versionedPluginCacheRoot);
+      result.errors.push(...registryResult.errors);
+      if (registryResult.updated && result.errors.length === 0) {
+        const activeRoots = getInstalledOmcPluginRoots();
+        activeRootsSynced = activeRoots.length > 0
+          && activeRoots.every(root => resolve(root) === resolve(versionedPluginCacheRoot));
+      }
+      if (registryResult.updated && verbose) {
+        console.log('[omc update] Updated Claude plugin registry');
+      }
+    }
+
     if (result.synced) {
       console.log('[omc update] Plugin cache synced');
     }
 
-    return { ...result, skipped: false };
+    return { ...result, skipped: false, activeRootsSynced };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (verbose) {
@@ -310,7 +535,7 @@ export function syncPluginCache(verbose: boolean = false): { synced: boolean; sk
     } else {
       console.warn('[omc update] Plugin cache sync warning:', message);
     }
-    return { synced: false, skipped: false, errors: [message] };
+    return { synced: false, skipped: false, activeRootsSynced: false, errors: [message] };
   }
 }
 
@@ -367,6 +592,8 @@ export interface StopCallbackSlackConfig {
 
 /**
  * Stop hook callbacks configuration
+ *
+ * @deprecated Use `notifications` instead. Removal in the next major.
  */
 export interface StopHookCallbacksConfig {
   file?: StopCallbackFileConfig;
@@ -398,7 +625,13 @@ export interface OMCConfig {
   setupCompleted?: string;
   /** Version of setup wizard that was completed */
   setupVersion?: string;
-  /** Stop hook callback configuration (legacy, use notifications instead) */
+  /** Whether installer-detected legacy migration is pending */
+  pendingLegacyMigration?: boolean;
+  /**
+   * Stop hook callback configuration (legacy, use notifications instead)
+   *
+   * @deprecated Use `notifications` instead. Removal in the next major.
+   */
   stopHookCallbacks?: StopHookCallbacksConfig;
   /** Multi-platform lifecycle notification configuration */
   notifications?: NotificationConfig;
@@ -406,6 +639,9 @@ export interface OMCConfig {
   notificationProfiles?: Record<string, NotificationConfig>;
   /** Whether HUD statusline is enabled (default: true). Set to false to skip HUD installation. */
   hudEnabled?: boolean;
+  /** Whether OMC may write/merge the global ~/.claude/CLAUDE.md on install, update and setup (default: true).
+   *  Set to false to leave the global CLAUDE.md untouched. */
+  claudeMdEnabled?: boolean;
   /** Whether to prompt for upgrade at session start when a new version is available (default: true).
    *  Set to false to show a passive notification instead of an interactive prompt. */
   autoUpgradePrompt?: boolean;
@@ -434,10 +670,12 @@ export function getOMCConfig(): OMCConfig {
       taskToolConfig: config.taskToolConfig,
       setupCompleted: config.setupCompleted,
       setupVersion: config.setupVersion,
+      pendingLegacyMigration: config.pendingLegacyMigration,
       stopHookCallbacks: config.stopHookCallbacks,
       notifications: config.notifications,
       notificationProfiles: config.notificationProfiles,
       hudEnabled: config.hudEnabled,
+      claudeMdEnabled: config.claudeMdEnabled,
       autoUpgradePrompt: config.autoUpgradePrompt,
       nodeBinary: config.nodeBinary,
     };
@@ -708,24 +946,7 @@ export async function fetchLatestRelease(): Promise<ReleaseInfo> {
  * Returns: -1 if a < b, 0 if a == b, 1 if a > b
  */
 export function compareVersions(a: string, b: string): number {
-  // Remove 'v' prefix if present
-  const cleanA = a.replace(/^v/, '');
-  const cleanB = b.replace(/^v/, '');
-
-  const partsA = cleanA.split('.').map(n => parseInt(n, 10) || 0);
-  const partsB = cleanB.split('.').map(n => parseInt(n, 10) || 0);
-
-  const maxLength = Math.max(partsA.length, partsB.length);
-
-  for (let i = 0; i < maxLength; i++) {
-    const numA = partsA[i] || 0;
-    const numB = partsB[i] || 0;
-
-    if (numA < numB) return -1;
-    if (numA > numB) return 1;
-  }
-
-  return 0;
+  return compareSemver(a, b);
 }
 
 /**
@@ -758,8 +979,14 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
  * This is safe to run repeatedly and refreshes local runtime artifacts that may
  * lag behind an updated package or plugin cache.
  */
-export function reconcileUpdateRuntime(options?: { verbose?: boolean; skipGracePeriod?: boolean }): UpdateReconcileResult {
+export function reconcileUpdateRuntime(options?: {
+  verbose?: boolean;
+  skipGracePeriod?: boolean;
+  pluginCacheAlreadySynced?: boolean;
+}): UpdateReconcileResult {
   const errors: string[] = [];
+  const pluginCacheAlreadySynced = options?.pluginCacheAlreadySynced
+    ?? (process.env.OMC_UPDATE_RECONCILE === '1' && process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED === '1');
 
   const projectScopedPlugin = isProjectScopedPlugin();
   // Plugin installs execute hooks from <pluginRoot>/hooks/hooks.json. Re-running
@@ -790,6 +1017,7 @@ export function reconcileUpdateRuntime(options?: { verbose?: boolean; skipGraceP
       skipClaudeCheck: true,
       forceHooks: shouldRefreshPluginHooks,
       refreshHooksInPlugin: shouldRefreshPluginHooks,
+      ...(pluginCacheAlreadySynced ? { skipPluginPayloadSync: true } : {}),
     });
 
     if (!installResult.success) {
@@ -800,17 +1028,23 @@ export function reconcileUpdateRuntime(options?: { verbose?: boolean; skipGraceP
     errors.push(`Failed to refresh installer artifacts: ${message}`);
   }
 
-  try {
-    const pluginSyncResult = syncActivePluginCache();
-    if (pluginSyncResult.errors.length > 0 && options?.verbose) {
-      for (const err of pluginSyncResult.errors) {
-        console.warn(`[omc] Plugin cache sync warning: ${err}`);
+  if (!pluginCacheAlreadySynced) {
+    try {
+      const pluginSyncResult = syncActivePluginCache();
+      if (pluginSyncResult.errors.length > 0) {
+        errors.push(...pluginSyncResult.errors.map(err => `Plugin cache sync failed: ${err}`));
+        if (options?.verbose) {
+          for (const err of pluginSyncResult.errors) {
+            console.warn(`[omc] Plugin cache sync error: ${err}`);
+          }
+        }
       }
-    }
-  } catch (error) {
-    if (options?.verbose) {
+    } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[omc] Plugin cache sync warning: ${message}`);
+      errors.push(`Plugin cache sync failed: ${message}`);
+      if (options?.verbose) {
+        console.warn(`[omc] Plugin cache sync error: ${message}`);
+      }
     }
   }
 
@@ -820,10 +1054,20 @@ export function reconcileUpdateRuntime(options?: { verbose?: boolean; skipGraceP
     if (purgeResult.removed > 0 && options?.verbose) {
       console.log(`[omc] Purged ${purgeResult.removed} stale plugin cache version(s)`);
     }
-    if (purgeResult.errors.length > 0 && options?.verbose) {
-      for (const err of purgeResult.errors) {
-        console.warn(`[omc] Cache purge warning: ${err}`);
-      }
+    if (purgeResult.restored > 0 && options?.verbose) {
+      console.log(`[omc] Restored ${purgeResult.restored} plugin cache version(s) from an interrupted relink`);
+    }
+    // Always surface purge errors and skipped backups, even without --verbose.
+    // Both leave a version path that live sessions resolve through, so a silent
+    // line here reads as a successful update while hooks are broken: a skipped
+    // backup keeps the pinned path unusable for as long as its owner runs, and
+    // forever if that pid was recycled by an unrelated process.
+    // Kept non-fatal — reconciliation must not fail on best-effort cleanup.
+    for (const skipped of purgeResult.skippedPaths) {
+      console.warn(`[omc] Cache purge warning: left a backup to its running owner: ${skipped}`);
+    }
+    for (const err of purgeResult.errors) {
+      console.warn(`[omc] Cache purge warning: ${err}`);
     }
   } catch {
     // Cache purge is best-effort; never block reconciliation
@@ -843,19 +1087,6 @@ export function reconcileUpdateRuntime(options?: { verbose?: boolean; skipGraceP
   };
 }
 
-function getFirstResolvedBinaryPath(output: string): string {
-  const resolved = output
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .find(Boolean);
-
-  if (!resolved) {
-    throw new Error('Unable to resolve omc binary path for update reconciliation');
-  }
-
-  return resolved;
-}
-
 function resolveOmcBinaryPath(): string {
   if (process.platform === 'win32') {
     return getFirstResolvedBinaryPath(execFileSync('where.exe', ['omc.cmd'], {
@@ -863,14 +1094,14 @@ function resolveOmcBinaryPath(): string {
       stdio: 'pipe',
       timeout: 5000,
       windowsHide: true,
-    }));
+    }), 'omc');
   }
 
   return getFirstResolvedBinaryPath(execSync('which omc 2>/dev/null || where omc 2>NUL', {
     encoding: 'utf-8',
     stdio: 'pipe',
     timeout: 5000,
-  }));
+  }), 'omc');
 }
 
 /**
@@ -881,6 +1112,7 @@ export async function performUpdate(options?: {
   verbose?: boolean;
   standalone?: boolean;
   clean?: boolean;
+  unattended?: boolean;
 }): Promise<UpdateResult> {
   const installed = getInstalledVersion();
   const previousVersion = installed?.version ?? null;
@@ -901,13 +1133,16 @@ export async function performUpdate(options?: {
     const release = await fetchLatestRelease();
     const newVersion = release.tag_name.replace(/^v/, '');
     const claudeCodeBeforeUpdate = detectGlobalClaudeCodeInstall();
+    const npmTimeoutMs = options?.unattended ? UNATTENDED_NPM_INSTALL_TIMEOUT_MS : NPM_INSTALL_TIMEOUT_MS;
+    let npmInstallFinished = false;
 
     // Use npm for updates on all platforms (install.sh was removed)
     try {
-      execSync('npm install -g oh-my-claude-sisyphus@latest', npmExecOptions(options?.verbose ?? false));
+      execSync('npm install -g oh-my-claude-sisyphus@latest', npmExecOptions(options?.verbose ?? false, npmTimeoutMs));
+      npmInstallFinished = true;
 
       try {
-        restoreGlobalClaudeCodeIfNeeded(claudeCodeBeforeUpdate, options?.verbose ?? false);
+        restoreGlobalClaudeCodeIfNeeded(claudeCodeBeforeUpdate, options?.verbose ?? false, npmTimeoutMs);
       } catch (restoreError) {
         return {
           success: false,
@@ -924,7 +1159,13 @@ export async function performUpdate(options?: {
         console.warn(`[omc update] ${marketplaceSync.message}`);
       }
 
-      syncPluginCache(options?.verbose ?? false);
+      const pluginCacheSync = syncPluginCache(options?.verbose ?? false);
+      if (pluginCacheSync.errors.length > 0 && options?.verbose) {
+        for (const error of pluginCacheSync.errors) {
+          console.warn(`[omc update] Plugin cache sync warning: ${error}`);
+        }
+      }
+      const pluginCacheAlreadySynced = pluginCacheSync.activeRootsSynced && pluginCacheSync.errors.length === 0;
 
       // CRITICAL FIX: After npm updates the global package, the current process
       // still has OLD code loaded in memory. We must re-exec to run reconciliation
@@ -937,20 +1178,31 @@ export async function performUpdate(options?: {
         const omcPath = resolveOmcBinaryPath();
 
         // Re-exec with reconcile subcommand
+        const reconcileArgs = ['update-reconcile', ...(options?.clean ? ['--skip-grace-period'] : [])];
+        const reconcileTimeoutMs = options?.unattended
+          ? UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS
+          : UPDATE_RECONCILE_TIMEOUT_MS;
         try {
-          execFileSync(omcPath, ['update-reconcile', ...(options?.clean ? ['--skip-grace-period'] : [])], {
+          execFileSync(omcPath, reconcileArgs, {
             encoding: 'utf-8',
             stdio: options?.verbose ? 'inherit' : 'pipe',
-            timeout: 60000,
-            env: { ...process.env, OMC_UPDATE_RECONCILE: '1' },
+            timeout: reconcileTimeoutMs,
+            env: {
+              ...process.env,
+              OMC_UPDATE_RECONCILE: '1',
+              OMC_UPDATE_PLUGIN_CACHE_SYNCED: pluginCacheAlreadySynced ? '1' : '0',
+            },
             ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
           });
         } catch (reconcileError) {
+          const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
           return {
             success: false,
             previousVersion,
             newVersion,
-            message: `Updated to ${newVersion}, but runtime reconciliation failed`,
+            message: timedOut
+              ? `Updated to ${newVersion}, but runtime reconciliation timed out after ${reconcileTimeoutMs / 1000} seconds. Wait until no "omc update-reconcile" process is running, then run "${['omc', ...reconcileArgs, '--verbose'].join(' ')}" to finish runtime reconciliation.`
+              : `Updated to ${newVersion}, but runtime reconciliation failed`,
             errors: [reconcileError instanceof Error ? reconcileError.message : String(reconcileError)],
           };
         }
@@ -971,7 +1223,11 @@ export async function performUpdate(options?: {
         };
       } else {
         // We're in the re-exec'd process - run reconciliation directly
-        const reconcileResult = reconcileUpdateRuntime({ verbose: options?.verbose, skipGracePeriod: options?.clean });
+        const reconcileResult = reconcileUpdateRuntime({
+          verbose: options?.verbose,
+          skipGracePeriod: options?.clean,
+          pluginCacheAlreadySynced,
+        });
         if (!reconcileResult.success) {
           return {
             success: false,
@@ -989,8 +1245,11 @@ export async function performUpdate(options?: {
         };
       }
     } catch (npmError) {
+      const headline = !npmInstallFinished && (npmError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT'
+        ? `Auto-update via npm timed out after ${npmTimeoutMs / 1000} seconds.`
+        : 'Auto-update via npm failed.';
       throw new Error(
-        'Auto-update via npm failed. Please run manually:\n' +
+        `${headline} Please run manually:\n` +
         '  npm install -g oh-my-claude-sisyphus@latest\n' +
         'Or use: /plugin install oh-my-claudecode\n' +
         `Error: ${npmError instanceof Error ? npmError.message : npmError}`
@@ -1123,6 +1382,8 @@ export async function interactiveUpdate(): Promise<void> {
 
 /**
  * Silent auto-update configuration
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface SilentUpdateConfig {
   /** Minimum hours between update checks (default: 24) */
@@ -1206,6 +1467,8 @@ function silentLog(message: string, logFile?: string): void {
  *
  * @param config - Silent update configuration
  * @returns Promise resolving to update result or null if skipped
+ *
+ * @deprecated Use `omc update` for manual updates; removal in the next major.
  */
 export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise<UpdateResult | null> {
   const {
@@ -1266,7 +1529,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     // Perform the update silently
     const result = await performUpdate({
       skipConfirmation: true,
-      verbose: false
+      verbose: false,
+      unattended: true
     });
 
     if (result.success) {
@@ -1300,6 +1564,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
 /**
  * Check if there's a pending restart after a silent update
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function hasPendingUpdateRestart(): boolean {
   const state = getSilentUpdateState();
@@ -1308,6 +1574,8 @@ export function hasPendingUpdateRestart(): boolean {
 
 /**
  * Clear the pending restart flag (call after notifying user or restart)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function clearPendingUpdateRestart(): void {
   const state = getSilentUpdateState();
@@ -1317,6 +1585,8 @@ export function clearPendingUpdateRestart(): void {
 
 /**
  * Get the version that was silently updated to (if pending restart)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getPendingUpdateVersion(): string | null {
   const state = getSilentUpdateState();
@@ -1331,6 +1601,8 @@ export function getPendingUpdateVersion(): string | null {
  * It runs the update check completely in the background without blocking.
  *
  * @param config - Silent update configuration
+ *
+ * @deprecated Use `omc update` for manual updates; removal in the next major.
  */
 export function initSilentAutoUpdate(config: SilentUpdateConfig = {}): void {
   // Run update check in background without blocking

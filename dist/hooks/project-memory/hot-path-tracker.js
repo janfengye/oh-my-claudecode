@@ -4,36 +4,49 @@
  */
 import path from "path";
 const MAX_HOT_PATHS = 50;
+// Counts halve per idle day, so a file hammered weeks ago cannot outrank today's work forever.
+const ACCESS_HALF_LIFE_MS = 24 * 60 * 60 * 1000;
 /**
  * Track file or directory access
  */
 export function trackAccess(hotPaths, filePath, projectRoot, type) {
-    const relativePath = path.isAbsolute(filePath)
-        ? path.relative(projectRoot, filePath)
-        : filePath;
+    // path.relative() returns the platform separator (backslashes on Windows).
+    // Store hot paths with forward slashes so the persisted data, the rendered
+    // output, and the scope-affinity comparison are identical on every OS
+    // (a no-op on POSIX, where paths already use forward slashes).
+    const relativePath = (path.isAbsolute(filePath) ? path.relative(projectRoot, filePath) : filePath).replace(/\\/g, "/");
+    const normalizedHotPaths = ensureHotPathList(hotPaths);
+    const now = Date.now();
     if (relativePath.startsWith("..") || shouldIgnorePath(relativePath)) {
-        return hotPaths;
+        return normalizedHotPaths;
     }
-    const existing = hotPaths.find((hp) => hp.path === relativePath);
+    const existing = normalizedHotPaths.find((hp) => hp.path === relativePath);
     if (existing) {
-        existing.accessCount++;
-        existing.lastAccessed = Date.now();
+        // Fold idle decay into the stored count, so one touch cannot revive a count built weeks ago.
+        existing.accessCount = weightedAccessCount(existing, now) + 1;
+        existing.lastAccessed = now;
+        return normalizedHotPaths;
     }
-    else {
-        hotPaths.push({
-            path: relativePath,
-            accessCount: 1,
-            lastAccessed: Date.now(),
-            type,
-        });
+    // Evict the least recently touched before adding, so files of the current work can build up counts.
+    // On a tie the earliest added goes, so a new file never evicts the one added just before it.
+    while (normalizedHotPaths.length >= MAX_HOT_PATHS) {
+        const oldest = normalizedHotPaths.reduce((min, hp, i) => (hp.lastAccessed < normalizedHotPaths[min].lastAccessed ? i : min), 0);
+        normalizedHotPaths.splice(oldest, 1);
     }
-    hotPaths.sort((a, b) => b.accessCount - a.accessCount);
-    if (hotPaths.length > MAX_HOT_PATHS) {
-        hotPaths.splice(MAX_HOT_PATHS);
-    }
-    return hotPaths;
+    normalizedHotPaths.push({
+        path: relativePath,
+        accessCount: 1,
+        lastAccessed: now,
+        type,
+    });
+    return normalizedHotPaths;
+}
+function ensureHotPathList(hotPaths) {
+    return Array.isArray(hotPaths) ? hotPaths : [];
 }
 function shouldIgnorePath(relativePath) {
+    // Match whole path segments, so `.github/` and `src/distance.ts` are not taken for `.git` and `dist`.
+    const segments = relativePath.split(/[\\/]/);
     const ignorePatterns = [
         "node_modules",
         ".git",
@@ -46,7 +59,7 @@ function shouldIgnorePath(relativePath) {
         "coverage",
         ".DS_Store",
     ];
-    return ignorePatterns.some((pattern) => relativePath.includes(pattern));
+    return ignorePatterns.some((pattern) => segments.includes(pattern));
 }
 /**
  * Get top hot paths for display
@@ -54,10 +67,11 @@ function shouldIgnorePath(relativePath) {
 export function getTopHotPaths(hotPaths, limit = 10, context) {
     const now = context?.now ?? Date.now();
     const scopePath = normalizeScopePath(context?.workingDirectory);
-    return [...hotPaths]
+    return ensureHotPathList(hotPaths)
         .filter((hp) => !shouldIgnorePath(hp.path))
         .sort((a, b) => scoreHotPath(b, scopePath, now) - scoreHotPath(a, scopePath, now))
-        .slice(0, limit);
+        .slice(0, limit)
+        .map((hp) => ({ ...hp, accessCount: weightedAccessCount(hp, now) }));
 }
 /**
  * Decay old hot paths (reduce access count over time)
@@ -65,7 +79,7 @@ export function getTopHotPaths(hotPaths, limit = 10, context) {
 export function decayHotPaths(hotPaths) {
     const now = Date.now();
     const dayInMs = 24 * 60 * 60 * 1000;
-    return hotPaths
+    return ensureHotPathList(hotPaths)
         .map((hp) => {
         const age = now - hp.lastAccessed;
         if (age > dayInMs * 7) {
@@ -78,10 +92,14 @@ export function decayHotPaths(hotPaths) {
     })
         .filter((hp) => hp.accessCount > 0);
 }
+function weightedAccessCount(hotPath, now) {
+    const idleMs = Math.max(0, now - hotPath.lastAccessed);
+    return hotPath.accessCount * 0.5 ** (idleMs / ACCESS_HALF_LIFE_MS);
+}
 function scoreHotPath(hotPath, scopePath, now) {
     const ageMs = Math.max(0, now - hotPath.lastAccessed);
     const recencyScore = Math.max(0, 120 - Math.floor(ageMs / (60 * 60 * 1000)));
-    const accessScore = hotPath.accessCount * 10;
+    const accessScore = weightedAccessCount(hotPath, now) * 10;
     const typeBonus = hotPath.type === "file" ? 6 : 3;
     const scopeBonus = getScopeAffinityScore(hotPath.path, scopePath);
     return accessScore + recencyScore + typeBonus + scopeBonus;
@@ -90,16 +108,21 @@ function getScopeAffinityScore(hotPath, scopePath) {
     if (!scopePath || scopePath === "." || scopePath.length === 0) {
         return 0;
     }
-    if (hotPath === scopePath) {
+    // hotPath is stored from path.relative(), which uses the platform separator
+    // (backslashes on Windows), while scopePath is already normalized to forward
+    // slashes by normalizeScopePath(). Normalize the separators so the comparisons
+    // below match on every OS (a no-op on POSIX).
+    const normalizedHotPath = hotPath.replace(/\\/g, "/");
+    if (normalizedHotPath === scopePath) {
         return 400;
     }
-    if (hotPath.startsWith(`${scopePath}/`)) {
+    if (normalizedHotPath.startsWith(`${scopePath}/`)) {
         return 320;
     }
-    if (scopePath.startsWith(`${hotPath}/`)) {
+    if (scopePath.startsWith(`${normalizedHotPath}/`)) {
         return 220;
     }
-    const hotSegments = hotPath.split("/");
+    const hotSegments = normalizedHotPath.split("/");
     const scopeSegments = scopePath.split("/");
     let sharedSegments = 0;
     while (sharedSegments < hotSegments.length &&
@@ -122,4 +145,3 @@ function normalizeScopePath(workingDirectory) {
     }
     return normalized;
 }
-//# sourceMappingURL=hot-path-tracker.js.map

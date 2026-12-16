@@ -138,7 +138,7 @@ describe('Installer Constants', () => {
         'debugger.md': 'sonnet',
         'verifier.md': 'sonnet',
         'test-engineer.md': 'sonnet',
-        'security-reviewer.md': 'opus',
+        'security-reviewer.md': 'sonnet',
         'git-master.md': 'sonnet',
       };
 
@@ -183,7 +183,12 @@ describe('Installer Constants', () => {
 
       for (const file of files) {
         const content = readFileSync(join(commandsDir, file), 'utf-8');
-        expect(content, `${file} should dispatch to a bundled skill`).toContain('SKILL.md');
+        if (file === 'compact.md') {
+          expect(content, 'compact.md should avoid unsupported Skill compact invocation').not.toContain('Skill("compact")');
+          expect(content, 'compact.md should provide a manual native /compact handoff').toContain('bare Claude Code command');
+        } else {
+          expect(content, `${file} should dispatch to a bundled skill`).toContain('SKILL.md');
+        }
         expect(content, `${file} should pass through user arguments`).toContain('$ARGUMENTS');
       }
     });
@@ -278,14 +283,20 @@ describe('Installer Constants', () => {
       expect(CLAUDE_MD_CONTENT).toContain('haiku');
       expect(CLAUDE_MD_CONTENT).toContain('sonnet');
       expect(CLAUDE_MD_CONTENT).toContain('opus');
+      // fable is a documented tier alias (issue #3738) and the session-model
+      // delegation contract must stay discoverable in the shipped file
+      expect(CLAUDE_MD_CONTENT).toContain('fable');
+      expect(CLAUDE_MD_CONTENT).toContain('session model');
+      expect(CLAUDE_MD_CONTENT).toContain('agents.<name>.model');
     });
 
     it('should document magic keywords and compatibility commands', () => {
       // Keywords are now in skill trigger columns
       // Check for key keywords in the skill tables
+      // ralph and ulw were retired in 5.0.0; canonical triggers remain documented.
       const keywords = [
-        'ralph',
-        'ulw',
+        'autopilot',
+        'ralplan',
         'plan',
       ];
 
@@ -462,7 +473,7 @@ describe('Installer Constants', () => {
     });
 
     it('should have read-only agents not include Edit/Write tools', () => {
-      const readOnlyAgents = ['architect.md', 'critic.md', 'analyst.md'];
+      const readOnlyAgents = ['architect.md', 'critic.md', 'analyst.md', 'verifier.md'];
 
       for (const agent of readOnlyAgents) {
         const content = AGENT_DEFINITIONS[agent];
@@ -642,14 +653,14 @@ describe('Installer Constants', () => {
   });
 
   describe('Hook Scripts Installation (#2185 regression)', () => {
-    it('should have all required lib files in templates/hooks/lib', () => {
-      const templatesLibDir = join(getPackageDir(), 'templates', 'hooks', 'lib');
-      expect(existsSync(templatesLibDir)).toBe(true);
+    it('should have all required shared lib files in scripts/lib', () => {
+      const scriptsLibDir = join(getPackageDir(), 'scripts', 'lib');
+      expect(existsSync(scriptsLibDir)).toBe(true);
 
-      const libFiles = readdirSync(templatesLibDir);
+      const libFiles = readdirSync(scriptsLibDir);
 
       // Required lib files that must be present
-      const requiredFiles = ['stdin.mjs', 'atomic-write.mjs', 'config-dir.mjs'];
+      const requiredFiles = ['stdin.mjs', 'atomic-write.mjs', 'config-dir.mjs', 'state-root.mjs', 'model-routing-override-message.mjs', 'bounded-git-timeout.mjs', 'utf8-bom.mjs'];
       for (const file of requiredFiles) {
         expect(libFiles).toContain(file);
       }

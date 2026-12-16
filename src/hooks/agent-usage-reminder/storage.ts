@@ -14,13 +14,14 @@ import {
   unlinkSync,
 } from 'fs';
 import { join } from 'path';
-import { AGENT_USAGE_REMINDER_STORAGE } from './constants.js';
+import { getAgentUsageReminderStoragePath } from './constants.js';
 import type { AgentUsageState } from './types.js';
 
 function getStoragePath(sessionID: string): string {
-  return join(AGENT_USAGE_REMINDER_STORAGE, `${sessionID}.json`);
+  return join(getAgentUsageReminderStoragePath(), `${sessionID}.json`);
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function loadAgentUsageState(sessionID: string): AgentUsageState | null {
   const filePath = getStoragePath(sessionID);
   if (!existsSync(filePath)) return null;
@@ -33,15 +34,18 @@ export function loadAgentUsageState(sessionID: string): AgentUsageState | null {
   }
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function saveAgentUsageState(state: AgentUsageState): void {
-  if (!existsSync(AGENT_USAGE_REMINDER_STORAGE)) {
-    mkdirSync(AGENT_USAGE_REMINDER_STORAGE, { recursive: true });
+  const storagePath = getAgentUsageReminderStoragePath();
+  if (!existsSync(storagePath)) {
+    mkdirSync(storagePath, { recursive: true });
   }
 
   const filePath = getStoragePath(state.sessionID);
   writeFileSync(filePath, JSON.stringify(state, null, 2));
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function clearAgentUsageState(sessionID: string): void {
   const filePath = getStoragePath(sessionID);
   if (existsSync(filePath)) {

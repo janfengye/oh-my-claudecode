@@ -9,6 +9,8 @@ export interface WorkerBootstrapParams {
         description: string;
     }>;
     bootstrapInstructions?: string;
+    /** Whether the runtime assigned this worker a reviewer-style verdict role. */
+    reviewerRole?: boolean;
     cwd: string;
     /**
      * Worker-facing root used in instructions. The default is the leader cwd
@@ -21,6 +23,20 @@ export interface WorkerBootstrapParams {
 export declare function generateTriggerMessage(teamName: string, workerName: string, teamStateRoot?: string): string;
 export declare function generatePromptModeStartupPrompt(teamName: string, workerName: string, teamStateRoot?: string, cliOutputContract?: string): string;
 export declare function generateMailboxTriggerMessage(teamName: string, workerName: string, count?: number, teamStateRoot?: string): string;
+export interface RecoveryContinuationInstruction {
+    teamName: string;
+    workerName: string;
+    taskId: string;
+    claimToken: string;
+    taskVersion: number;
+    sequence: number;
+    resumePayload: unknown;
+}
+/** Render owner-adopted continuation data only after the activation gate opens. */
+export declare function renderRecoveryContinuationInstruction(instruction: RecoveryContinuationInstruction): string;
+/** Exit sentence shared by the worker overlay and the initial task inbox. */
+export declare function renderWorkerExitContract(agentType: CliAgentType, reviewerRole?: boolean): string;
+export declare function renderCursorWorkerGuidance(reviewerRole?: boolean): string;
 /**
  * Generate the worker overlay markdown.
  * This is injected as AGENTS.md content for the worker agent.
@@ -50,4 +66,3 @@ export declare function ensureWorkerStateDir(teamName: string, workerName: strin
  * This is separate from the project AGENTS.md — it will be passed to the worker via inbox.
  */
 export declare function writeWorkerOverlay(params: WorkerBootstrapParams): Promise<string>;
-//# sourceMappingURL=worker-bootstrap.d.ts.map

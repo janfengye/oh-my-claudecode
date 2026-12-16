@@ -1,8 +1,9 @@
 /**
  * Schema Conversion Tests
  *
- * Tests the zodToJsonSchema and zodTypeToJsonSchema functions
- * used in src/tools/index.ts and src/mcp/standalone-server.ts.
+ * Tests zodToJsonSchema (src/tools/zod-json-schema.ts) as reached through
+ * toSdkToolFormat in src/tools/index.ts. The standalone MCP ListTools payload
+ * (src/mcp/tool-registry.ts) uses the same converter.
  *
  * Verifies conversion of: string, number, boolean, optional, defaults,
  * enums, objects, arrays, nested objects, and edge cases.
@@ -189,6 +190,36 @@ describe('zodToJsonSchema - Descriptions', () => {
     const prop = result.properties.mode as Record<string, unknown>;
     expect(prop.description).toBe('Access mode');
   });
+
+  it('should keep the description when .optional() wraps it', () => {
+    // `.optional().describe()` stores the description on the wrapper; dropping
+    // it would strip parameter docs from every optional tool argument.
+    const result = convertSchema({
+      executionLabel: z.string().optional().describe('Human-readable label'),
+    });
+
+    const prop = result.properties.executionLabel as Record<string, unknown>;
+    expect(prop).toEqual({ type: 'string', description: 'Human-readable label' });
+    expect(result.required).not.toContain('executionLabel');
+  });
+
+  it('should keep the description when .default() wraps it', () => {
+    const result = convertSchema({
+      timeout: z.number().positive().default(30).describe('Timeout in seconds'),
+    });
+
+    const prop = result.properties.timeout as Record<string, unknown>;
+    expect(prop).toEqual({ type: 'number', default: 30, description: 'Timeout in seconds' });
+  });
+
+  it('should keep an inner description when the wrapper has none', () => {
+    const result = convertSchema({
+      label: z.string().describe('Inner description').optional(),
+    });
+
+    const prop = result.properties.label as Record<string, unknown>;
+    expect(prop.description).toBe('Inner description');
+  });
 });
 
 // ============================================================================
@@ -308,7 +339,7 @@ describe('createZodSchema', () => {
 
 describe('zodToJsonSchema - Documented Gaps', () => {
   it('should fall back to string type for unsupported Zod types', () => {
-    // z.any(), z.unknown(), z.union() etc. are not explicitly handled
+    // z.any(), z.union() etc. are not explicitly handled
     // The fallback is { type: 'string' }
     const result = convertSchema({
       // z.any() is not one of the handled types
@@ -318,5 +349,20 @@ describe('zodToJsonSchema - Documented Gaps', () => {
     const prop = result.properties.data as Record<string, unknown>;
     // Fallback: unknown types become string
     expect(prop.type).toBe('string');
+  });
+
+  it('should emit an open schema for z.unknown() instead of a string fallback', () => {
+    const result = convertSchema({ data: z.unknown() });
+
+    expect(result.properties.data).toEqual({});
+  });
+
+  it('should emit an object schema with additionalProperties for z.record()', () => {
+    const result = convertSchema({ labels: z.record(z.string()) });
+
+    expect(result.properties.labels).toEqual({
+      type: 'object',
+      additionalProperties: { type: 'string' },
+    });
   });
 });

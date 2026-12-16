@@ -17,6 +17,8 @@ const DEFAULT_TASK_TTL_MS = 30 * 60 * 1000;
 const BACKGROUND_TASKS_DIR = join(getClaudeConfigDir(), '.omc', 'background-tasks');
 /**
  * Manages background tasks for the OMC system.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export class BackgroundManager {
     tasks = new Map();
@@ -280,25 +282,6 @@ export class BackgroundManager {
         return existingTask;
     }
     /**
-     * Get resume context for a session
-     * Used by the resume_session tool to prepare continuation prompts
-     */
-    getResumeContext(sessionId) {
-        const task = this.findBySession(sessionId);
-        if (!task) {
-            return null;
-        }
-        return {
-            sessionId: task.sessionId,
-            previousPrompt: task.prompt,
-            toolCallCount: task.progress?.toolCalls ?? 0,
-            lastToolUsed: task.progress?.lastTool,
-            lastOutputSummary: task.progress?.lastMessage?.slice(0, 500),
-            startedAt: task.startedAt,
-            lastActivityAt: task.progress?.lastUpdate ?? task.startedAt,
-        };
-    }
-    /**
      * Get a task by ID
      */
     getTask(id) {
@@ -475,6 +458,8 @@ export class BackgroundManager {
 let instance;
 /**
  * Get the singleton background manager instance
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getBackgroundManager(config) {
     if (!instance) {
@@ -484,6 +469,8 @@ export function getBackgroundManager(config) {
 }
 /**
  * Reset the singleton (for testing)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function resetBackgroundManager() {
     if (instance) {
@@ -491,4 +478,3 @@ export function resetBackgroundManager() {
         instance = undefined;
     }
 }
-//# sourceMappingURL=manager.js.map

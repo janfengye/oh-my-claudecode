@@ -6,15 +6,101 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
-import { join } from 'path';
+import { join, sep } from 'path';
 import { tmpdir } from 'os';
 import { createDirectoryReadmeInjectorHook } from '../hooks/directory-readme-injector/index.js';
+import { packContext } from '../hooks/context-limit-notice.js';
 import {
   README_FILENAME,
   AGENTS_FILENAME,
   CONTEXT_FILENAMES,
   TRACKED_TOOLS,
 } from '../hooks/directory-readme-injector/constants.js';
+
+describe('Directory Context Injector - context budget', () => {
+  let root: string;
+  let sessionId: string;
+
+  beforeEach(() => {
+    root = join(tmpdir(), `omc-test-context-budget-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(root, { recursive: true });
+    sessionId = `budget-session-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('uses the entire budget when a README fits exactly', () => {
+    const path = join(root, 'README.md');
+    writeFileSync(path, 'exact');
+    const expected = `\n\n[Project README: ${path}]\nexact`;
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(root, 'index.ts'), sessionId, expected.length)).toBe(expected);
+  });
+
+  it('makes progress when listing every pending path would crowd out every block', () => {
+    const entries = Array.from({ length: 20 }, (_, i) => {
+      const path = `${'d'.repeat(425)}/${i}/README.md`;
+      return { path, block: `\n\n[Project README: ${path}]\nbody` };
+    });
+    const first = packContext(entries, 9000, text => text.length);
+    expect(first.accepted.length).toBeGreaterThan(0);
+    expect(first.text).toContain('Not injected to fit the context limit');
+    expect(first.text.length).toBeLessThanOrEqual(9000);
+    const pending = entries.filter(entry => !first.accepted.includes(entry));
+    expect(packContext(pending, 9000, text => text.length).accepted).toEqual(pending);
+  });
+
+  it('keeps the output, including the skipped-files notice, within maxChars', () => {
+    let dir = root;
+    for (let i = 0; i < 22; i++) {
+      dir = join(dir, `level-${i}-${'d'.repeat(60)}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'README.md'), `# level ${i}`);
+    }
+    const file = join(dir, 'leaf.ts');
+    writeFileSync(file, 'export {};');
+
+    const hook = createDirectoryReadmeInjectorHook(root);
+    for (const maxChars of [50, 300, 1000, 3000]) {
+      const text = hook.processToolExecution('read', file, `${sessionId}-${maxChars}`, maxChars);
+      expect(text.length).toBeLessThanOrEqual(maxChars);
+    }
+  });
+
+  it('injects a context file that was skipped for budget on a later call', () => {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'README.md'), 'x'.repeat(500));
+    const file = join(root, 'src', 'index.ts');
+    writeFileSync(file, 'export {};');
+
+    const hook = createDirectoryReadmeInjectorHook(root);
+    const first = hook.processToolExecution('read', file, sessionId, 200);
+    expect(first).not.toContain('xxxxx');
+    expect(first.length).toBeLessThanOrEqual(200);
+    expect(hook.processToolExecution('read', file, sessionId)).toContain('xxxxx');
+  });
+
+  it('does not reserve notice space for context files already injected in the session', () => {
+    let dir = root;
+    for (let i = 0; i < 19; i++) {
+      dir = join(dir, `level-${i}-${'d'.repeat(60)}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'README.md'), `# level ${i}`);
+    }
+    const hook = createDirectoryReadmeInjectorHook(root);
+    hook.processToolExecution('read', join(dir, 'leaf.ts'), sessionId);
+
+    const fresh = join(dir, 'fresh');
+    mkdirSync(fresh, { recursive: true });
+    writeFileSync(join(fresh, 'README.md'), 'fresh readme');
+    const file = join(fresh, 'x.ts');
+    writeFileSync(file, 'export {};');
+
+    expect(hook.processToolExecution('read', file, sessionId, 9000)).toContain('fresh readme');
+  });
+});
 
 describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
   let testDir: string;
@@ -118,6 +204,58 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
       // Root should come before src
       expect(agentsFiles[0]).toContain(join(testDir, 'AGENTS.md'));
       expect(agentsFiles[1]).toContain(join(testDir, 'src', 'AGENTS.md'));
+    });
+  });
+
+  describe('working directory boundary', () => {
+    it('does not walk into a sibling directory that shares the working directory name as a prefix', () => {
+      const cwd = join(testDir, 'app');
+      const sibling = join(testDir, 'app-legacy');
+      mkdirSync(join(cwd, 'src'), { recursive: true });
+      mkdirSync(join(sibling, 'src'), { recursive: true });
+      writeFileSync(join(sibling, 'README.md'), '# Sibling project README');
+      writeFileSync(join(sibling, 'src', 'a.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      const filePath = join(sibling, 'src', 'a.ts');
+
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(sibling, 'README.md'));
+      expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Sibling project README');
+    });
+
+    it('does not walk above the working directory from a file outside it', () => {
+      const cwd = join(testDir, 'app');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(join(testDir, 'other'), { recursive: true });
+      writeFileSync(join(testDir, 'README.md'), '# Parent README');
+      writeFileSync(join(testDir, 'other', 'a.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      const files = hook.getContextFilesForFile(join(testDir, 'other', 'a.ts'));
+
+      expect(files).not.toContain(join(testDir, 'README.md'));
+    });
+
+    it('still reaches the root when the working directory has a trailing separator', () => {
+      mkdirSync(join(testDir, 'src'), { recursive: true });
+      writeFileSync(join(testDir, 'AGENTS.md'), '# Root');
+      writeFileSync(join(testDir, 'src', 'index.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(`${testDir}${sep}`);
+      const files = hook.getContextFilesForFile(join(testDir, 'src', 'index.ts'));
+
+      expect(files).toContain(join(testDir, 'AGENTS.md'));
+    });
+
+    it('keeps walking through a directory whose name starts with two dots', () => {
+      mkdirSync(join(testDir, '..cache', 'sub'), { recursive: true });
+      writeFileSync(join(testDir, 'AGENTS.md'), '# Root');
+      writeFileSync(join(testDir, '..cache', 'sub', 'index.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(testDir);
+      const files = hook.getContextFilesForFile(join(testDir, '..cache', 'sub', 'index.ts'));
+
+      expect(files).toContain(join(testDir, 'AGENTS.md'));
     });
   });
 

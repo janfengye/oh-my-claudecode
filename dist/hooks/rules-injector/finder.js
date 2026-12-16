@@ -13,7 +13,8 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
  * Check if a directory is a GitHub instructions directory.
  */
 function isGitHubInstructionsDir(dir) {
-    return dir.includes('.github/instructions') || dir.endsWith('.github/instructions');
+    // path.join() uses backslashes on Windows
+    return dir.replace(/\\/g, '/').includes('.github/instructions');
 }
 /**
  * Check if a file is a valid rule file.
@@ -152,6 +153,11 @@ export function findRuleFiles(projectRoot, currentFile) {
                 });
             }
         }
+        // Without a project root, only the current file's own directory is in
+        // scope. Ascending further would let unrelated ancestor .cursor/rules,
+        // .claude/rules, or .github/instructions masquerade as project rules.
+        if (!projectRoot)
+            break;
         // Stop at project root or filesystem root
         if (projectRoot && currentDir === projectRoot)
             break;
@@ -213,4 +219,3 @@ export function findRuleFiles(projectRoot, currentFile) {
     });
     return candidates;
 }
-//# sourceMappingURL=finder.js.map

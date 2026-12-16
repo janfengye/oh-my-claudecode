@@ -1,12 +1,17 @@
 /**
  * OMC HUD - State Readers
  *
- * Read ralph, ultrawork, and PRD state from existing OMC files.
+ * Read ralph and PRD state from existing OMC files.
  * These are read-only functions that don't modify the state files.
  */
 import { existsSync, readFileSync, statSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
+import { getPrdStatus, readPrdFromPath } from '../hooks/ralph/prd.js';
+import { parseJevCore } from '../hooks/jev/config.js';
+import { jevEnvironment, jevEnvironmentFromSettings, readJevLiveState, readPointStates } from '../hooks/jev/live-state.js';
+import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 /**
  * Maximum age for state files to be considered "active".
  * Files older than this are treated as stale/abandoned.
@@ -132,33 +137,16 @@ export function readRalphStateForHud(directory, sessionId) {
     }
 }
 /**
- * Read Ultrawork state for HUD display.
- * Checks only local .omc/state location.
- */
-export function readUltraworkStateForHud(directory, sessionId) {
-    // Check local state only (with new path fallback)
-    const localFile = resolveStatePath(directory, 'ultrawork-state.json', sessionId);
-    if (!localFile || isStateFileStale(localFile)) {
-        return null;
-    }
-    try {
-        const content = readFileSync(localFile, 'utf-8');
-        const state = JSON.parse(content);
-        if (!state.active) {
-            return null;
-        }
-        return {
-            active: state.active,
-            reinforcementCount: state.reinforcement_count,
-        };
-    }
-    catch {
-        return null;
-    }
-}
-/**
  * Read PRD state for HUD display.
  * Checks both root prd.json and .omc/prd.json.
+ *
+ * Completion is judged with the same predicate Ralph uses (`getPrdStatus`):
+ * a story counts only when its `passes` claim is revision-bound and the
+ * architect has approved it. Otherwise the HUD shows a run as finished while
+ * the loop is still waiting for reviewer sign-off.
+ *
+ * PRDs that do not satisfy the Ralph schema still render through the tolerant
+ * read below, so display-only usage (a hand-written task list) keeps working.
  */
 export function readPrdStateForHud(directory) {
     // Check root first
@@ -170,6 +158,17 @@ export function readPrdStateForHud(directory) {
             return null;
         }
     }
+    const strict = readPrdFromPath(prdPath);
+    if (strict.prd) {
+        const status = getPrdStatus(strict.prd);
+        return {
+            currentStoryId: status.nextStory?.id ?? null,
+            completed: status.completed,
+            total: status.total,
+        };
+    }
+    // Tolerant fallback for PRDs the Ralph schema rejects: keep the display but
+    // never count a story the PRD explicitly marks as unverified.
     try {
         const content = readFileSync(prdPath, 'utf-8');
         const prd = JSON.parse(content);
@@ -177,11 +176,12 @@ export function readPrdStateForHud(directory) {
             return null;
         }
         const stories = prd.userStories;
-        const completed = stories.filter((s) => s.passes).length;
+        const isComplete = (story) => story.passes === true && story.architectVerified !== false;
+        const completed = stories.filter(isComplete).length;
         const total = stories.length;
         // Find current story (first incomplete, sorted by priority)
         const incomplete = stories
-            .filter((s) => !s.passes)
+            .filter((s) => !isComplete(s))
             .sort((a, b) => a.priority - b.priority);
         return {
             currentStoryId: incomplete[0]?.id || null,
@@ -192,6 +192,34 @@ export function readPrdStateForHud(directory) {
     catch {
         return null;
     }
+}
+function hasNamedWorkflowMarker(state) {
+    const record = state;
+    return ['workflow', 'workflowRunId', 'pipelineTracking'].some((marker) => (Object.prototype.hasOwnProperty.call(record, marker)));
+}
+function getWorkflowHudState(state) {
+    if (!hasNamedWorkflowMarker(state)) {
+        return undefined;
+    }
+    const record = state;
+    const sessionId = typeof record.session_id === 'string'
+        ? record.session_id
+        : undefined;
+    if (!sessionId || !validateNamedWorkflowStateStructure(state, sessionId)) {
+        return { invalid: true };
+    }
+    const workflow = state.workflow;
+    const pipelineTracking = state.pipelineTracking;
+    const currentStageIndex = pipelineTracking.currentStageIndex;
+    const currentStage = pipelineTracking.stages[currentStageIndex]?.id;
+    return {
+        name: workflow.workflowName,
+        version: workflow.profileVersion,
+        shortHash: workflow.profileHash.slice(0, 12),
+        currentStage: currentStage ?? 'complete',
+        currentStageIndex: Math.min(currentStageIndex + 1, workflow.stages.length),
+        stagesTotal: workflow.stages.length,
+    };
 }
 /**
  * Read Autopilot state for HUD display.
@@ -223,7 +251,8 @@ export function readAutopilotStateForHud(directory, sessionId) {
             maxIterations: state.max_iterations,
             tasksCompleted: state.execution?.tasks_completed,
             tasksTotal: state.execution?.tasks_total,
-            filesCreated: state.execution?.files_created?.length
+            filesCreated: state.execution?.files_created?.length,
+            workflow: getWorkflowHudState(state),
         };
     }
     catch {
@@ -238,9 +267,8 @@ export function readAutopilotStateForHud(directory, sessionId) {
  */
 export function isAnyModeActive(directory, sessionId) {
     const ralph = readRalphStateForHud(directory, sessionId);
-    const ultrawork = readUltraworkStateForHud(directory, sessionId);
     const autopilot = readAutopilotStateForHud(directory, sessionId);
-    return (ralph?.active ?? false) || (ultrawork?.active ?? false) || (autopilot?.active ?? false);
+    return (ralph?.active ?? false) || (autopilot?.active ?? false);
 }
 /**
  * Get active skill names for display
@@ -255,10 +283,22 @@ export function getActiveSkills(directory, sessionId) {
     if (ralph?.active) {
         skills.push('ralph');
     }
-    const ultrawork = readUltraworkStateForHud(directory, sessionId);
-    if (ultrawork?.active) {
-        skills.push('ultrawork');
-    }
     return skills;
 }
-//# sourceMappingURL=omc-state.js.map
+/**
+ * The Jev state for the HUD, read the way `omc jev status` reads it: the environment (settings env block included),
+ * the points and, only while a point runs, the breaker file. Null while no judgment point runs. Never throws: a failed
+ * read shows nothing. `settings` is the settings.json object the HUD has already read; without it the file is read here.
+ */
+export function readJevStateForHud(processEnv = process.env, now = Date.now(), settings) {
+    try {
+        const env = settings === undefined ? jevEnvironment(processEnv).env : jevEnvironmentFromSettings(processEnv, settings);
+        const config = parseJevCore(env);
+        if (readPointStates(config, JEV_POINT_NAMES).every((point) => point.state === 'off'))
+            return null;
+        return readJevLiveState(env, config, JEV_POINT_NAMES, now);
+    }
+    catch {
+        return null;
+    }
+}

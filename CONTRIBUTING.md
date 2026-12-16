@@ -37,7 +37,7 @@ This guide assumes you're comfortable with terminal commands and git branching.
    # origin    https://github.com/<your-username>/oh-my-claudecode.git (fetch)
    # origin    https://github.com/<your-username>/oh-my-claudecode.git (push)
    # upstream  https://github.com/Yeachan-Heo/oh-my-claudecode.git (fetch)
-   # upstream  https://github.com/Yeachan-Heo/oh-my-claudecode.git (read-only)
+   # upstream  https://github.com/Yeachan-Heo/oh-my-claudecode.git (push)
    ```
 
 5. **Check available branches**:
@@ -65,14 +65,12 @@ Note: The repo has two main branches:
 2. **Understand the build chain** (from `package.json`):
    ```bash
    npm run build
-   # Runs: tsc && build-skill-bridge && build-mcp-server && build-bridge-entry && compose-docs && build:runtime-cli && build:team-server && build:cli
+   # Runs: tsc -p tsconfig.build.json && build-skill-bridge && build-mcp-server && build:runtime-cli && build:team-server && build:cli
    ```
 
    - `tsc` — TypeScript compilation to JavaScript
    - `build-skill-bridge.mjs` — Bundles skills for plugin system
    - `build-mcp-server.mjs` — Builds MCP server for Claude Code integration
-   - `build-bridge-entry.mjs` — Builds the plugin entry point
-   - `compose-docs` — Assembles documentation from partials
    - `build:runtime-cli.mjs` — Bundles the CLI runtime
    - `build:team-server.mjs` — Builds the team server
    - `build:cli.mjs` — Bundles the CLI entry point
@@ -83,6 +81,11 @@ Note: The repo has two main branches:
    ```
 
 All TypeScript and bundling steps are handled. The output goes to `dist/` and `bridge/`.
+
+On macOS, the graph filesystem backend also requires clang and Node development
+headers and produces ignored binaries in `native/`. See
+[Graph contained filesystem](docs/graph-contained-filesystem.md) for header
+configuration, packaging, and the real-host acceptance checks.
 
 ---
 
@@ -131,6 +134,11 @@ This tells Claude Code to ignore the repo's `.mcp.json` entry and use the plugin
 /autopilot "your task here"
 ```
 
+**Quick verification**: if Claude Code starts without OMC agents or the bridge MCP, run
+`omc doctor conflicts` first. A missing `disabledMcpjsonServers` entry usually shows up as a duplicate
+`"t"` MCP server, while a stale checkout setup is fixed by re-running `omc setup --plugin-dir-mode`
+from the repository root.
+
 **Rebuilding**: After code changes:
 ```bash
 npm run build
@@ -159,6 +167,14 @@ claude plugin marketplace update oh-my-claudecode
 claude plugin update oh-my-claudecode@oh-my-claudecode
 /setup
 ```
+
+**Known limitation**: the plugin cache copy runs at the version you last
+updated through the marketplace — hooks (including the SessionEnd chain
+enqueuer) execute the cached code, not your checkout. If session-end behavior
+looks stale after rebuilding, re-run `claude plugin update` first. OMC already
+mitigates dangling references to older cache versions at setup time via
+`scripts/repair-plugin-cache.mjs` (registry rewrite + symlink to the latest
+valid cache root), but it does not re-copy content into the cache.
 
 ### Flow C: `omc setup --no-plugin` (fallback, bundled skills)
 
@@ -246,6 +262,22 @@ npm run build
 
 Runs the complete pipeline: `tsc` → esbuild bundles → docs composition → all bridge artifacts.
 
+### Generated `dist/` and `bridge/` changes are held
+
+`npm run build` regenerates `dist/` and `bridge/`. **Do not commit these build artifacts in ordinary PRs.** They are gitignored, but tracked `bridge/*.cjs` bundles can appear modified after a rebuild. Committing them inflates the diff, causes merge conflicts, and obscures the source change.
+
+Before committing, restore them:
+
+```bash
+git restore dist/ bridge/
+```
+
+The ordinary PR **No Committed Build Artifacts** job is a credential-free, candidate-side classifier. It is replaceable by the PR branch, is non-authoritative for every contributor and maintainer, and holds any candidate `dist/` or `bridge/` delta with `OWNER_CONFIRMATION_REQUIRED`; it cannot approve a generated change or authorize a merge.
+
+A generated delta remains held until owners provide protected split-root authorization: workflow root **W** is the reviewed workflow commit on default `main`; verifier/manifest root **B** is the detached protected `dev` event-base commit. The protected evidence must bind the final PR head **H**, its unique merge base, and complete generated delta records, then be evaluated in a fresh eligible event after B exists. Before merge, target-branch governance must remove this ordinary candidate check from required checks or supersede it with the required protected split-root check.
+
+The manifest `.github/generated-artifact-authorizations.json` keeps only entries whose `expiresAt` has not passed. The verifier fails a pull request whose entry is missing or expired, so removing an expired entry changes only the failure message; a pull request that still needs authorization needs a new entry.
+
 ---
 
 ## 7. Running Tests & Lint
@@ -262,6 +294,8 @@ npm run test:run
 # Generate coverage report
 npm run test:coverage
 ```
+
+Tests run with `HOME` pointed at a temporary `omc-vitest-home-*` folder inside your home directory, so fixture state goes there and not into your real `~/.omc` or `~/.claude`. `CLAUDE_CONFIG_DIR`, `OMC_STATE_DIR`, `OMC_HOME`, `CODEX_HOME`, `CLAUDE_ENV_FILE`, the Jev log and breaker folders, the MCP path overrides and the `XDG_*_HOME` variables are unset for the run. The folder is removed when the run ends; if a run is killed, the next run on the same machine removes the leftover. A leftover from another machine, or from before a reboot or hostname change, is removed once it has not been touched for a week; a running suite touches its folder every hour. On Windows, `APPDATA` and `LOCALAPPDATA` are not redirected.
 
 ### Run linter
 
@@ -437,6 +471,6 @@ Or check the troubleshooting sections in:
 - **Local Plugin Install**: [docs/LOCAL_PLUGIN_INSTALL.md](./docs/LOCAL_PLUGIN_INSTALL.md)
 - **Getting Started**: [docs/GETTING-STARTED.md](./docs/GETTING-STARTED.md)
 - **GitHub Issues**: https://github.com/Yeachan-Heo/oh-my-claudecode/issues
-- **Discord Community**: https://discord.gg/PUwSMR9XNk
+- **Discord Community**: https://discord.gg/wSyUQYfhAw
 
 Happy contributing!

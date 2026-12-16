@@ -120,11 +120,24 @@ export declare function isPrintMode(args: string[]): boolean;
  */
 export declare function hasMadmaxFlag(args: string[]): boolean;
 /**
+ * Sanitize a tmux session name into a Herdr workspace label. Herdr labels are
+ * free-form, but the launch label reuses the tmux session identity
+ * (buildTmuxSessionName) so the same project maps to a recognizable name in
+ * either multiplexer. Characters outside the conservative label alphabet are
+ * collapsed to dashes.
+ */
+export declare function sanitizeHerdrWorkspaceLabel(sessionName: string): string;
+/**
  * runClaude: Launch Claude CLI (blocks until exit)
  * Handles 3 scenarios:
  * 1. inside-tmux: Launch claude in current pane
  * 2. outside-tmux: Create new tmux session with claude
  * 3. direct: tmux not available, run claude directly
+ *
+ * When the team multiplexer setting resolves to 'herdr', Claude instead runs
+ * as a tab in a Herdr workspace (runClaudeInHerdrWorkspace) and both tmux
+ * paths are bypassed; a Herdr failure falls back to the default flow below so
+ * an outage never prevents Claude from starting.
  *
  * When --print/-p is present, always runs direct to preserve stdout piping.
  *
@@ -132,9 +145,11 @@ export declare function hasMadmaxFlag(args: string[]): boolean;
  * installed we exit with a brew install hint rather than silently launching
  * direct. Inside an existing tmux session the current pane is reused. If
  * tmux is installed but new-session/attach-session fails, we surface the
- * error instead of silently demoting to direct mode.
+ * error instead of silently demoting to direct mode. A successful herdr
+ * launch also satisfies this requirement (the Herdr server, not this
+ * process, owns the Claude pane).
  */
-export declare function runClaude(cwd: string, args: string[], sessionId: string): void;
+export declare function runClaude(cwd: string, args: string[], sessionId: string): Promise<void>;
 /**
  * Env vars that must be forwarded into tmux sessions.
  * tmux new-session inherits the *server's* environment, not the calling
@@ -144,7 +159,38 @@ export declare function runClaude(cwd: string, args: string[], sessionId: string
  * so our values take precedence.
  */
 export declare const TMUX_ENV_FORWARD: string[];
+/**
+ * Credential-shaped variables must never reach a command line.
+ * `buildEnvExportPrefix` output is handed to tmux as an argument, so anything
+ * it interpolates is readable through `/proc/<pid>/cmdline` (world-readable by
+ * default on Linux) and through `#{pane_start_command}`. Pattern-matched
+ * rather than enumerated so a newly supported provider key is contained by
+ * default instead of leaking until someone remembers to add it.
+ */
+export declare function isSensitiveTmuxEnvironmentVariable(name: string): boolean;
 export declare function buildEnvExportPrefix(vars: string[]): string;
+export interface SensitiveEnvTransport {
+    /** Shell fragment that loads the credentials and schedules artifact cleanup. */
+    prefix: string;
+    /** The secret-bearing file and its private parent directory. */
+    paths: string[];
+    /** Remove all artifacts immediately; safe to call more than once. */
+    cleanup(): void;
+}
+/**
+ * Forward credential-shaped variables through a private temporary transport.
+ * The returned shell prefix contains only artifact paths; the credential
+ * values are written to the transport file and loaded immediately before the
+ * Claude command. Callers must invoke cleanup() whenever launch preparation or
+ * tmux execution fails before the child shell can consume the prefix.
+ *
+ * POSIX shells source a 0600 `env.sh` file. Native Windows shells `call` a
+ * 0600-equivalent `env.cmd` fragment; its parent temp directory and file are
+ * removed by the command and by cleanup() on pre-execution failures. Windows
+ * values retain the existing percent escaping and NUL/CR/LF rejection.
+ */
+export declare function buildSensitiveEnvFilePrefix(vars: string[]): SensitiveEnvTransport;
+export declare function buildTmuxClaudeCommand(args: string[]): string;
 /**
  * postLaunch: Cleanup after Claude exits
  * Currently a placeholder - can be extended for:
@@ -165,4 +211,3 @@ export declare function postLaunch(_cwd: string, _sessionId: string): Promise<vo
  */
 export declare function parsePluginDirArg(args: string[]): string | null;
 export declare function launchCommand(args: string[]): Promise<void>;
-//# sourceMappingURL=launch.d.ts.map

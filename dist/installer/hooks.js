@@ -8,71 +8,15 @@
  * This module provides Node.js scripts (.mjs) for cross-platform support (Windows, macOS, Linux).
  * Bash scripts were deprecated in v3.8.6 and removed in v3.9.0.
  */
-import { join, dirname } from "path";
-import { readFileSync, existsSync } from "fs";
-import { fileURLToPath } from "url";
+import { join } from "path";
 import { homedir } from "os";
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { getDefaultUltraworkMessage } from '../hooks/keyword-detector/ultrawork/index.js';
-// =============================================================================
-// TEMPLATE LOADER (loads hook scripts from templates/hooks/)
-// =============================================================================
-/**
- * Get the package root directory (where templates/ lives)
- * Works for both development (src/), production (dist/), and CJS bundles (bridge/).
- * When esbuild bundles to CJS, import.meta is replaced with {} so we
- * fall back to __dirname which is natively available in CJS.
- */
-function getPackageDir() {
-    // CJS bundle path (bridge/cli.cjs): from bridge/ go up 1 level to package root
-    if (typeof __dirname !== "undefined") {
-        return join(__dirname, "..");
-    }
-    // ESM path (works in dev via ts/dist)
-    try {
-        const __filename = fileURLToPath(import.meta.url);
-        const __dirname = dirname(__filename);
-        // From src/installer/ or dist/installer/, go up two levels to package root
-        return join(__dirname, "..", "..");
-    }
-    catch {
-        // import.meta.url unavailable — last resort
-        return process.cwd();
-    }
-}
-/**
- * Load a hook template file from templates/hooks/
- * @param filename - The template filename (e.g., 'keyword-detector.sh')
- * @returns The template content
- * @throws If the template file is not found
- */
-function loadTemplate(filename) {
-    const templatePath = join(getPackageDir(), "templates", "hooks", filename);
-    if (!existsSync(templatePath)) {
-        // .sh templates have been removed in favor of .mjs - return empty string for missing bash templates
-        return "";
-    }
-    return readFileSync(templatePath, "utf-8");
-}
 // =============================================================================
 // CONSTANTS AND UTILITIES
 // =============================================================================
-/** Minimum required Node.js version for hooks (must match package.json engines) */
-export const MIN_NODE_VERSION = 20;
 /** Check if running on Windows */
 export function isWindows() {
     return process.platform === "win32";
-}
-/** Get the hooks directory path */
-export function getHooksDir() {
-    return join(getClaudeConfigDir(), "hooks");
-}
-/**
- * Get the home directory environment variable for hook commands.
- * Returns the appropriate syntax for the current platform.
- */
-export function getHomeEnvVar() {
-    return isWindows() ? "%USERPROFILE%" : "$HOME";
 }
 function normalizePath(value) {
     return value.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -85,9 +29,6 @@ function quoteCommandPath(path) {
 }
 function buildHookCommand(filename) {
     if (isWindows()) {
-        if (isDefaultClaudeConfigDir()) {
-            return `node "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/${filename}"`;
-        }
         return `node ${quoteCommandPath(join(getClaudeConfigDir(), 'hooks', filename).replace(/\\/g, '/'))}`;
     }
     if (isDefaultClaudeConfigDir()) {
@@ -95,32 +36,6 @@ function buildHookCommand(filename) {
     }
     return `node ${quoteCommandPath(join(getClaudeConfigDir(), 'hooks', filename).replace(/\\/g, '/'))}`;
 }
-/**
- * Ultrawork message - injected when ultrawork/ulw keyword detected
- * Ported from oh-my-opencode's keyword-detector/constants.ts
- */
-export const ULTRAWORK_MESSAGE = getDefaultUltraworkMessage();
-/**
- * Ultrathink/Think mode message
- * Ported from oh-my-opencode's think-mode hook
- */
-export const ULTRATHINK_MESSAGE = `<think-mode>
-
-**ULTRATHINK MODE ENABLED** - Extended reasoning activated.
-
-You are now in deep thinking mode. Take your time to:
-1. Thoroughly analyze the problem from multiple angles
-2. Consider edge cases and potential issues
-3. Think through the implications of each approach
-4. Reason step-by-step before acting
-
-Use your extended thinking capabilities to provide the most thorough and well-reasoned response.
-
-</think-mode>
-
----
-
-`;
 /**
  * Search mode message
  * Ported from oh-my-opencode's keyword-detector
@@ -221,16 +136,15 @@ Incomplete tasks remain in your todo list. Continue working on the next pending 
 - Do not stop until all tasks are done`;
 /**
  * Ralph mode message - injected when ralph keyword detected
- * Auto-activates ultrawork for parallel execution
  */
-export const RALPH_MESSAGE = `[RALPH + ULTRAWORK MODE ACTIVATED]
+export const RALPH_MESSAGE = `[RALPH MODE ACTIVATED]
 
-Ralph mode auto-activates Ultrawork for maximum parallel execution. Follow these rules:
+Ralph mode persists until the requested work is verified complete. Follow these rules:
 
-### Parallel Execution
-- **PARALLEL**: Fire independent calls simultaneously - NEVER wait sequentially
-- **BACKGROUND FIRST**: Use Task(run_in_background=true) for long operations
-- **DELEGATE**: Route tasks to specialist agents immediately
+### Execution
+- Work through every remaining requirement
+- Delegate independent specialist work when it improves correctness
+- Keep the durable Ralph state aligned with actual progress
 
 ### Completion Requirements
 - Verify ALL requirements from the original task are met
@@ -247,21 +161,6 @@ export const PROMPT_TRANSLATION_MESSAGE = `[PROMPT TRANSLATION] Non-English inpu
 When delegating via Task(), write prompt arguments in English for consistent agent routing.
 Respond to the user in their original language.
 `;
-// =============================================================================
-// NODE.JS HOOK SCRIPTS (Cross-platform: Windows, macOS, Linux)
-// =============================================================================
-/** Node.js keyword detector hook script - loaded from templates/hooks/keyword-detector.mjs */
-export const KEYWORD_DETECTOR_SCRIPT_NODE = loadTemplate("keyword-detector.mjs");
-/** Node.js stop continuation hook script - loaded from templates/hooks/stop-continuation.mjs */
-export const STOP_CONTINUATION_SCRIPT_NODE = loadTemplate("stop-continuation.mjs");
-/** Node.js persistent mode hook script - loaded from templates/hooks/persistent-mode.mjs */
-export const PERSISTENT_MODE_SCRIPT_NODE = loadTemplate("persistent-mode.mjs");
-/** Node.js code simplifier hook script - loaded from templates/hooks/code-simplifier.mjs */
-export const CODE_SIMPLIFIER_SCRIPT_NODE = loadTemplate("code-simplifier.mjs");
-/** Node.js session start hook script - loaded from templates/hooks/session-start.mjs */
-export const SESSION_START_SCRIPT_NODE = loadTemplate("session-start.mjs");
-/** Post-tool-use Node.js script - loaded from templates/hooks/post-tool-use.mjs */
-export const POST_TOOL_USE_SCRIPT_NODE = loadTemplate("post-tool-use.mjs");
 // =============================================================================
 // SETTINGS CONFIGURATION
 // =============================================================================
@@ -339,6 +238,21 @@ export const HOOKS_SETTINGS_CONFIG_NODE = {
                 ],
             },
         ],
+        // SessionEnd chain enqueuer (software factory third link). Must delegate to
+        // the bridge (--hook=session-end) — the only entry that runs
+        // processSessionEnd → planChainEnqueue. async:true per issue #3240
+        // (Windows shutdown kills synchronous SessionEnd hooks).
+        SessionEnd: [
+            {
+                hooks: [
+                    {
+                        type: "command",
+                        command: buildHookCommand('session-end.mjs'),
+                        async: true,
+                    },
+                ],
+            },
+        ],
     },
 };
 /**
@@ -351,4 +265,3 @@ export const HOOKS_SETTINGS_CONFIG_NODE = {
 export function getHooksSettingsConfig() {
     return HOOKS_SETTINGS_CONFIG_NODE;
 }
-//# sourceMappingURL=hooks.js.map

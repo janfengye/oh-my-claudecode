@@ -13,6 +13,7 @@ export const DEFAULT_HUD_LABELS = {
     ralph: 'ralph',
     background: 'bg',
     thinking: 'thinking',
+    model: 'model',
     staged: '+',
     modified: '!',
     untracked: '?',
@@ -30,6 +31,7 @@ export const HUD_LOCALE_LABELS = {
         ralph: '循环',
         background: '后台',
         thinking: '思考',
+        model: '模型',
         staged: '已暂存',
         modified: '已修改',
         untracked: '未跟踪',
@@ -65,14 +67,14 @@ export function resolveHudLabels(locale, labels) {
  * Used as fallback when no layout is configured.
  */
 export const DEFAULT_ELEMENT_ORDER = {
-    line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'model', 'apiKeySource', 'profile'],
+    line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
     main: [
-        'omcLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+        'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
         'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
         'skills', 'lastSkill', 'contextBar', 'agents', 'background',
-        'callCounts', 'lastTool', 'sessionSummary',
+        'callCounts', 'lastTool', 'sessionSummary', 'jev',
     ],
-    detail: ['missionBoard', 'agents', 'contextWarning', 'todos'],
+    detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
 };
 export const DEFAULT_HUD_USAGE_POLL_INTERVAL_MS = 90 * 1000;
 export const DEFAULT_HUD_CONFIG = {
@@ -87,9 +89,11 @@ export const DEFAULT_HUD_CONFIG = {
         gitBranch: false, // Disabled by default for backward compatibility
         gitStatus: false, // Disabled by default for backward compatibility
         gitInfoPosition: 'above', // Git info above main HUD line (backward compatible)
-        model: false, // Disabled by default for backward compatibility
-        modelFormat: 'short', // Short names by default for backward compatibility
+        model: true, // Show only when Claude Code statusline stdin provides a model
+        modelFormat: 'versioned', // Preserve model version by default
+        effort: true, // Show effort level when Claude Code statusline stdin provides one
         omcLabel: true,
+        updateNotification: true, // Preserve existing update prompt behavior by default
         rateLimits: true, // Show rate limits by default
         ralph: true,
         autopilot: true,
@@ -106,6 +110,7 @@ export const DEFAULT_HUD_CONFIG = {
         thinking: true,
         thinkingFormat: 'text', // Text format for backward compatibility
         apiKeySource: false, // Disabled by default
+        account: false, // Opt-in to avoid exposing email on screen shares/streams
         hostname: false,
         profile: true, // Show profile name when CLAUDE_CONFIG_DIR is set
         missionBoard: false, // Opt-in mission board for whole-run progress tracking
@@ -119,6 +124,7 @@ export const DEFAULT_HUD_CONFIG = {
         callCountsFormat: 'auto', // Preserve platform-based emoji/ASCII defaults unless explicitly overridden
         showLastTool: false,
         sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
+        jev: true, // Renders nothing while Jev is off
         maxOutputLines: 4,
         safeMode: true, // Enabled by default to prevent terminal rendering corruption (Issue #346)
     },
@@ -146,9 +152,11 @@ export const PRESET_CONFIGS = {
         gitBranch: false,
         gitStatus: false,
         gitInfoPosition: 'above',
-        model: false,
-        modelFormat: 'short',
+        model: true,
+        modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
+        updateNotification: true,
         rateLimits: true,
         ralph: true,
         autopilot: true,
@@ -162,9 +170,11 @@ export const PRESET_CONFIGS = {
         backgroundTasks: false,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: false,
         thinkingFormat: 'text',
         apiKeySource: false,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -188,9 +198,11 @@ export const PRESET_CONFIGS = {
         gitBranch: true,
         gitStatus: true,
         gitInfoPosition: 'above',
-        model: false,
-        modelFormat: 'short',
+        model: true,
+        modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
+        updateNotification: true,
         rateLimits: true,
         ralph: true,
         autopilot: true,
@@ -204,9 +216,11 @@ export const PRESET_CONFIGS = {
         backgroundTasks: true,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -230,9 +244,11 @@ export const PRESET_CONFIGS = {
         gitBranch: true,
         gitStatus: true,
         gitInfoPosition: 'above',
-        model: false,
-        modelFormat: 'short',
+        model: true,
+        modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
+        updateNotification: true,
         rateLimits: true,
         ralph: true,
         autopilot: true,
@@ -246,9 +262,11 @@ export const PRESET_CONFIGS = {
         backgroundTasks: true,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -272,9 +290,11 @@ export const PRESET_CONFIGS = {
         gitBranch: true,
         gitStatus: false,
         gitInfoPosition: 'above',
-        model: false,
-        modelFormat: 'short',
+        model: true,
+        modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
+        updateNotification: true,
         rateLimits: false,
         ralph: true,
         autopilot: true,
@@ -288,9 +308,11 @@ export const PRESET_CONFIGS = {
         backgroundTasks: false,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -314,9 +336,11 @@ export const PRESET_CONFIGS = {
         gitBranch: true,
         gitStatus: true,
         gitInfoPosition: 'above',
-        model: false,
-        modelFormat: 'short',
+        model: true,
+        modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
+        updateNotification: true,
         rateLimits: true,
         ralph: true,
         autopilot: true,
@@ -330,9 +354,11 @@ export const PRESET_CONFIGS = {
         backgroundTasks: true,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -349,4 +375,3 @@ export const PRESET_CONFIGS = {
         safeMode: true,
     },
 };
-//# sourceMappingURL=types.js.map

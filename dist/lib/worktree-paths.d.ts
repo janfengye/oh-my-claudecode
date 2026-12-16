@@ -8,27 +8,112 @@
  * When set, state is stored at $OMC_STATE_DIR/{project-identifier}/ instead
  * of {worktree}/.omc/. This preserves state across worktree deletions.
  */
+/**
+ * Workspace marker filename. A directory containing this file is treated as
+ * the OMC anchor regardless of git status — enables multi-repo workspaces
+ * where the parent dir is not itself a git repo (issue: bidchex-repos style).
+ *
+ * The marker can be empty or a JSON file with optional fields:
+ *   { "id": "stable-workspace-identifier" }
+ *
+ * Resolution order in getOmcRoot(): OMC_STATE_DIR > workspace marker > git > cwd.
+ */
+export declare const WORKSPACE_MARKER = ".omc-workspace";
 /** Standard .omc subdirectories */
 export declare const OmcPaths: {
     readonly ROOT: ".omc";
     readonly STATE: ".omc/state";
-    readonly SESSIONS: ".omc/state/sessions";
     readonly PLANS: ".omc/plans";
-    readonly RESEARCH: ".omc/research";
-    readonly NOTEPAD: ".omc/notepad.md";
-    readonly PROJECT_MEMORY: ".omc/project-memory.json";
-    readonly DRAFTS: ".omc/drafts";
-    readonly NOTEPADS: ".omc/notepads";
     readonly LOGS: ".omc/logs";
-    readonly SCIENTIST: ".omc/scientist";
-    readonly AUTOPILOT: ".omc/autopilot";
     readonly SKILLS: ".omc/skills";
-    readonly SHARED_MEMORY: ".omc/state/shared-memory";
-    readonly DEEPINIT_MANIFEST: ".omc/deepinit-manifest.json";
 };
+interface WorkspaceMarkerConfig {
+    id?: string;
+}
 /**
- * Get the git worktree root for the current or specified directory.
+ * Walk up from the given directory looking for a WORKSPACE_MARKER file.
+ * Returns the directory containing the marker, or null if none found before
+ * reaching the filesystem root or the user's home directory.
+ *
+ * Walking stops at the home directory to prevent accidentally treating a
+ * stray marker in $HOME or above as a workspace anchor.
+ *
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
+ */
+export declare function findWorkspaceRoot(startDir?: string, env?: NodeJS.ProcessEnv): string | null;
+/**
+ * Read optional workspace marker config (id override). Returns {} when the
+ * marker is empty or unparseable — callers should not throw on config errors.
+ */
+export declare function readWorkspaceMarkerConfig(workspaceRoot: string): WorkspaceMarkerConfig;
+/** Return true when state must not be anchored at this directory. */
+export declare function isSensitiveStateLocation(dir: string): boolean;
+/**
+ * Resolve the canonical state anchor for a non-git cwd.
+ * Legacy cwd-local `.omc/` trees are never adopted implicitly; callers must
+ * use the explicit migration surface to copy owner-matched session state.
+ */
+export declare function resolveNonGitStateAnchor(startDir?: string, env?: NodeJS.ProcessEnv): string;
+/**
+ * Get the literal git toplevel for a directory: `git rev-parse --show-toplevel`
+ * with NO submodule→superproject climb. Returns null if not in a git repository.
+ *
+ * SECURITY: this cached helper is not the primitive for path-restriction /
+ * containment checks. Those callers must use probeGitTopLevel() so a fresh,
+ * fail-closed probe guards each boundary decision. A tool operating inside a
+ * submodule must be confined to that submodule working tree, not the parent
+ * superproject. getWorktreeRoot() intentionally climbs for state anchoring;
+ * using it for containment would widen the boundary across submodule borders
+ * (see #3349 and the Codex review on PR #3350).
+ */
+type GitTopLevelProbe = {
+    status: 'ok';
+    root: string;
+} | {
+    status: 'not_a_repository';
+} | {
+    status: 'git_missing';
+} | {
+    status: 'probe_failed';
+    detail: string;
+};
+/** Run project-identity lookups in an operation-local memo scope. */
+export declare function withProjectIdentifierScope<T>(fn: () => T): T;
+/**
+ * Run path lookups in an isolated render scope.
+ *
+ * The memo is intentionally opt-in and is discarded when the render settles.
+ * Direct callers that enforce security boundaries continue to receive fresh
+ * probes, while each HUD render (or one read-only aggregate state-tool call)
+ * gets a new scope that observes PATH and .git metadata changes made between
+ * invocations.
+ */
+export declare function withWorktreePathRenderScope<T>(fn: () => T): T;
+/**
+ * Injectable `git rev-parse --show-toplevel` runner for tests (#3858).
+ * Throw to simulate spawn/exit failures; return stdout to simulate success.
+ */
+export type GitShowToplevelProbe = (cwd: string) => string | Buffer;
+export declare function setGitShowToplevelProbeForTests(probe?: GitShowToplevelProbe): void;
+export declare function findGitMetadataDir(start: string): string | null;
+export declare function probeGitTopLevel(cwd: string): GitTopLevelProbe;
+/**
+ * Resolve a literal Git top-level with positive, metadata-validated caching.
+ * Security-sensitive containment decisions must call probeGitTopLevel() instead.
+ */
+export declare function getGitTopLevel(cwd?: string): string | null;
+/**
+ * Get the state-anchor "worktree root" for a directory.
+ *
+ * When cwd is inside a git submodule this climbs to the outermost superproject
+ * working tree so `.omc/` state anchors to the monorepo root rather than
+ * polluting the submodule working tree (#3349). For normal repos and linked
+ * worktrees (no superproject) it returns the literal git toplevel unchanged.
  * Returns null if not in a git repository.
+ *
+ * SECURITY: do NOT use this for path-restriction / containment checks — the
+ * submodule climb widens the boundary across submodule borders. Use
+ * probeGitTopLevel() for confinement.
  */
 export declare function getWorktreeRoot(cwd?: string): string | null;
 /**
@@ -37,6 +122,22 @@ export declare function getWorktreeRoot(cwd?: string): string | null;
  * @throws Error if path contains traversal sequences
  */
 export declare function validatePath(inputPath: string): void;
+/**
+ * Scan sibling subdirs of a workspace anchor for pre-existing .omc/state/ content.
+ * Deduplicated per session via a disk marker so repeated hook firings within the
+ * same session don't re-stat siblings or re-emit. A fresh session (new sessionId)
+ * will re-warn — intentional, since the user may not have seen the prior warning.
+ *
+ * Call this once per session (e.g. from session-start.mjs) rather than on every
+ * getOmcRoot() invocation to keep the hot path free of readdirSync calls.
+ */
+export declare function warnSiblingRetrofit(workspaceAnchor: string, sessionId?: string): void;
+/**
+ * Clear the sibling retrofit warning cache (useful for testing).
+ * Also removes any disk markers under the given omcStateDir when provided.
+ * @internal
+ */
+export declare function clearSiblingRetrofitWarnings(omcStateDir?: string): void;
 /**
  * Clear the dual-directory warning cache (useful for testing).
  * @internal
@@ -53,9 +154,10 @@ export declare function clearDualDirWarnings(): void;
  * Example: `my-project-a1b2c3d4e5f6g7h8`
  *
  * @param worktreeRoot - Optional worktree root path
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  * @returns A stable project identifier string
  */
-export declare function getProjectIdentifier(worktreeRoot?: string): string;
+export declare function getProjectIdentifier(worktreeRoot?: string, env?: NodeJS.ProcessEnv): string;
 /**
  * Get the .omc root directory path.
  *
@@ -64,9 +166,12 @@ export declare function getProjectIdentifier(worktreeRoot?: string): string;
  * survives worktree deletion.
  *
  * @param worktreeRoot - Optional worktree root
+ * @param env - The environment OMC_STATE_DIR and OMC_DISABLE_MULTIREPO are read from (default: the process environment)
+ * @param warn - Receives the notice that the legacy and the centralized state directory both exist (default: console.warn).
+ *   The Jev commands pass a sink that checks the notice against the API key before it is printed.
  * @returns Absolute path to the omc root directory
  */
-export declare function getOmcRoot(worktreeRoot?: string): string;
+export declare function getOmcRoot(worktreeRoot?: string, env?: NodeJS.ProcessEnv, warn?: (message: string) => void): string;
 /**
  * Resolve a relative path under .omc/ to an absolute path.
  * Validates the path is within the omc boundary.
@@ -83,6 +188,7 @@ export declare function resolveOmcPath(relativePath: string, worktreeRoot?: stri
  * State files follow the naming convention: {mode}-state.json
  * Examples: ralph-state.json, ultrawork-state.json, autopilot-state.json
  *
+ * @deprecated Use resolveSessionStatePaths instead.
  * @param stateName - State name (e.g., "ralph", "ultrawork", or "ralph-state")
  * @param worktreeRoot - Optional worktree root
  * @returns Absolute path to state file
@@ -107,34 +213,6 @@ export declare function getWorktreeNotepadPath(worktreeRoot?: string): string;
  * Get the absolute path to the project memory file.
  */
 export declare function getWorktreeProjectMemoryPath(worktreeRoot?: string): string;
-/**
- * Resolve a plan file path.
- * @param planName - Plan name (without .md extension)
- */
-export declare function resolvePlanPath(planName: string, worktreeRoot?: string): string;
-/**
- * Resolve a research directory path.
- * @param name - Research folder name
- */
-export declare function resolveResearchPath(name: string, worktreeRoot?: string): string;
-/**
- * Resolve the logs directory path.
- */
-export declare function resolveLogsPath(worktreeRoot?: string): string;
-/**
- * Resolve a wisdom/plan-scoped notepad directory path.
- * @param planName - Plan name for the scoped notepad
- */
-export declare function resolveWisdomPath(planName: string, worktreeRoot?: string): string;
-/**
- * Check if an absolute path is under the .omc directory.
- * @param absolutePath - Absolute path to check
- */
-export declare function isPathUnderOmc(absolutePath: string, worktreeRoot?: string): boolean;
-/**
- * Ensure all standard .omc subdirectories exist.
- */
-export declare function ensureAllOmcDirs(worktreeRoot?: string): void;
 /**
  * Clear the worktree cache (useful for testing).
  */
@@ -176,12 +254,83 @@ export declare function isValidTranscriptPath(transcriptPath: string): boolean;
  * Resolve a session-scoped state file path.
  * Path: {omcRoot}/state/sessions/{sessionId}/{mode}-state.json
  *
+ * @deprecated Use resolveSessionStatePaths instead.
  * @param stateName - State name (e.g., "ralph", "ultrawork")
  * @param sessionId - Session identifier
  * @param worktreeRoot - Optional worktree root
  * @returns Absolute path to session-scoped state file
  */
 export declare function resolveSessionStatePath(stateName: string, sessionId: string, worktreeRoot?: string): string;
+/**
+ * Branded path types prevent silently passing a read-only fallback path to a
+ * writer (or vice versa) across 19+ call sites. The brand is intentionally
+ * structural-only (no runtime cost) — TS-level discrimination.
+ *
+ * Producer of the brand: `resolveSessionStatePaths()` exclusively.
+ * Consumers (writeModeState / readModeState etc.) accept only the branded
+ * variant for their direction, so a hook that grabs `effectiveRead` when it
+ * meant `effectiveWrite` becomes a compile-time error.
+ */
+export type ReadPath = string & {
+    readonly __brand: 'ReadPath';
+};
+export type WritePath = string & {
+    readonly __brand: 'WritePath';
+};
+/**
+ * Resolved paths for a session-scoped state file. Use `effectiveRead` for
+ * reads (probes session-scoped first, then legacy fallback) and
+ * `effectiveWrite` for writes (always session-scoped when sessionId is
+ * provided; legacy root only when sessionId is absent — back-compat mode).
+ *
+ * Fields:
+ *  - `sessionScoped`: `.omc/state/sessions/{sessionId}/{name}.json` (or empty when no sid).
+ *  - `legacy`: `.omc/state/{name}.json` — preserved for backwards-compat reads.
+ *  - `effectiveRead`: brand-typed path the caller should READ from.
+ *    When sid is set and the session-scoped file exists, this is sessionScoped;
+ *    otherwise legacy.
+ *  - `effectiveWrite`: brand-typed path the caller should WRITE to.
+ *    When sid is set, always sessionScoped. When sid is absent, legacy.
+ */
+export interface SessionStatePaths {
+    sessionScoped: string;
+    legacy: string;
+    effectiveRead: ReadPath;
+    effectiveWrite: WritePath;
+}
+/**
+ * Options for resolveSessionStatePaths.
+ *
+ * `migrate`: opt-in one-shot legacy→session copy. Default: false (read-legacy-as-
+ * fallback, write session-only). When migrate=true OR `OMC_MIGRATE_LEGACY_STATE=1`
+ * is set, callers that wrap their write through a migration helper will copy the
+ * legacy file using a `.migrating` sentinel + atomic rename for crash recovery.
+ */
+export interface ResolveSessionStatePathsOptions {
+    migrate?: boolean;
+    /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
+    fileName?: string;
+}
+/**
+ * Canonical session-scoped state path resolver. Returns a branded struct so
+ * callers cannot accidentally write to the read-fallback path. See
+ * `SessionStatePaths` for field semantics.
+ *
+ * When `sessionId` is undefined or empty, the function operates in legacy
+ * mode: `sessionScoped` is the empty string, both `effectiveRead` and
+ * `effectiveWrite` brand the legacy path. This preserves single-plan/single-
+ * session repos unchanged.
+ *
+ * @internal Internal-ish helpers (resolveStatePath, resolveSessionStatePath
+ * single-string variant) remain for back-compat but new code should prefer
+ * this helper.
+ */
+export declare function resolveSessionStatePaths(stateName: string, sessionId?: string, worktreeRoot?: string, opts?: ResolveSessionStatePathsOptions): SessionStatePaths;
+/**
+ * Whether opt-in legacy→session migration is enabled for this process.
+ * Checked by writers that wrap migration around their write step.
+ */
+export declare function isLegacyStateMigrationEnabled(): boolean;
 /**
  * Get the session state directory path.
  * Path: {omcRoot}/state/sessions/{sessionId}/
@@ -241,12 +390,17 @@ export declare function resolveToWorktreeRoot(directory?: string): string;
  * @returns The resolved transcript path (original if already correct or no resolution found)
  */
 export declare function resolveTranscriptPath(transcriptPath: string | undefined, cwd?: string): string | undefined;
+export declare function getCanonicalWorkingDirectoryRoots(target: object): {
+    providedRoot: string;
+    trustedRoot: string;
+};
 /**
- * Validate that a workingDirectory is within the trusted worktree root.
+ * Validate that a workingDirectory is within the trusted git top-level.
  * The trusted root is derived from process.cwd(), NOT from user input.
  *
- * Always returns a git worktree root — never a subdirectory.
- * This prevents .omc/state/ from being created in subdirectories (#576).
+ * Always returns a git top-level — never a subdirectory.
+ * This prevents .omc/state/ from being created in subdirectories (#576)
+ * without widening submodule launches to their superproject.
  *
  * @param workingDirectory - User-supplied working directory
  * @returns The validated worktree root
@@ -254,15 +408,80 @@ export declare function resolveTranscriptPath(transcriptPath: string | undefined
  */
 export declare function validateWorkingDirectory(workingDirectory?: string): string;
 /**
+ * Resolve a state-tool workingDirectory with visible repository-boundary
+ * failures. Git sessions may target the same repository or a linked worktree;
+ * git-less sessions retain an explicit child directory while still rejecting
+ * paths outside the trusted non-git context.
+ */
+export declare function resolveStateWorkingDirectory(workingDirectory?: string): string;
+/**
+ * Result of resolving a caller-provided workingDirectory against the trusted
+ * startup repository (#3858).
+ *
+ * - `ok`: the directory is usable as the wiki/root; `root` is either the
+ *   trusted root (default, subdirectory, or non-repo directory under it) or an
+ *   accepted same-repo/same-common-dir worktree root.
+ * - `foreign_repository`: the directory belongs to a different git repository.
+ *   Callers MUST NOT use it and MUST NOT silently fall back to the trusted
+ *   root; they are expected to surface the rejection to their caller.
+ *
+ * Canonical roots are stored in a WeakMap keyed by the resolution or error
+ * object. They are not own properties and cannot be recovered by
+ * JSON.stringify, object spread, structuredClone, showHidden inspection,
+ * or getOwnPropertyNames. Internal consumers use
+ * `getCanonicalWorkingDirectoryRoots()`. Caller-visible text must use
+ * `callerLabel` and a basename-only trusted-root label.
+ */
+export type WorkingDirectoryResolution = {
+    status: 'ok';
+    root: string;
+} | {
+    status: 'foreign_repository';
+    callerLabel: string;
+};
+/**
+ * Typed error thrown when a workingDirectory resolves to a different git
+ * repository than the trusted startup repository. The rejection must reach the
+ * tool caller; it is never silently substituted (#3858).
+ *
+ * `.message` is the caller-visible contract: the original workingDirectory
+ * label plus a basename-only trusted-root identity. Canonical roots are
+ * WeakMap-only internal diagnostics. `callerLabel` is required and enumerable.
+ */
+export declare class ForeignWorkingDirectoryError extends Error {
+    readonly callerLabel: string;
+    constructor(providedRoot: string, trustedRoot: string, callerLabel: string);
+    toJSON(): {
+        name: string;
+        message: string;
+        callerLabel: string;
+    };
+}
+/**
+ * Resolve a workingDirectory while permitting linked git worktrees for the same
+ * repository, returning a typed result (#3858).
+ *
+ * Same-root and linked-worktree (shared git common directory) directories
+ * resolve to `ok` with the provided root. A directory inside a *different* git
+ * repository resolves to `foreign_repository` — callers must reject it
+ * visibly. Non-repo paths outside the trusted root are rejected by throwing,
+ * matching validateWorkingDirectory. Generic git-probe failures (anything other
+ * than confirmed executable-not-found ENOENT or `rev-parse` 128 not-a-repo)
+ * fail closed — including omitted/empty workingDirectory — and never fall
+ * through to trusted-root/subdir/non-repo gitless behavior.
+ */
+export declare function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory?: string): WorkingDirectoryResolution;
+/**
  * Validate a workingDirectory while permitting linked git worktrees for the
  * same repository.
  *
  * This preserves validateWorkingDirectory's default cwd behavior and its
  * same-root/subdirectory normalization, but allows a per-call directory to
  * resolve to a sibling manual `git worktree` when both worktrees share the
- * same git common directory. Other unrelated git repositories still fall back
- * to the trusted startup cwd, and non-repo paths outside the trusted root are
- * rejected.
+ * same git common directory. A directory inside a different git repository is
+ * rejected with ForeignWorkingDirectoryError instead of silently falling back
+ * to the trusted startup cwd (#3858); non-repo paths outside the trusted root
+ * are rejected by throwing.
  */
 export declare function validateWorkingDirectoryOrLinkedWorktree(workingDirectory?: string): string;
-//# sourceMappingURL=worktree-paths.d.ts.map
+export {};

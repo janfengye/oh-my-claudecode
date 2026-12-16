@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { readHudConfig, writeHudConfig } from "../../hud/state.js";
-import { DEFAULT_HUD_CONFIG } from "../../hud/types.js";
+import { readHudConfig, readHudConfigWithSettings, writeHudConfig } from "../../hud/state.js";
+import { DEFAULT_HUD_CONFIG, PRESET_CONFIGS } from "../../hud/types.js";
 
 // Mock fs and os modules
 vi.mock("node:fs", () => ({
   existsSync: vi.fn(),
   readFileSync: vi.fn(),
   mkdirSync: vi.fn(),
+  constants: { O_RDONLY: 0 },
 }));
 
 vi.mock("../../lib/atomic-write.js", () => ({
@@ -33,13 +34,51 @@ describe("readHudConfig", () => {
     vi.clearAllMocks();
   });
 
+  it("returns the parsed settings beside the config, from one read of the file", () => {
+    const settings = { env: { OMC_JEV: "skill-trigger:active" }, omcHud: { preset: "focused" } };
+    mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
+    mockReadFileSync.mockReturnValue(JSON.stringify(settings));
+
+    const result = readHudConfigWithSettings();
+
+    expect(result.settings).toEqual(settings);
+    expect(result.config.preset).toBe("focused");
+    expect(
+      mockReadFileSync.mock.calls.filter(([path]) => String(path).endsWith("settings.json")),
+    ).toHaveLength(1);
+  });
+
+  it("keeps the settings object when settings.json has no omcHud key", () => {
+    const settings = { env: { OMC_JEV: "skill-trigger:active" } };
+    mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
+    mockReadFileSync.mockReturnValue(JSON.stringify(settings));
+
+    expect(readHudConfigWithSettings().settings).toEqual(settings);
+  });
+
+  it("returns null settings when settings.json is missing", () => {
+    mockExistsSync.mockReturnValue(false);
+
+    const result = readHudConfigWithSettings();
+
+    expect(result.settings).toBeNull();
+    expect(result.config.preset).toBe("focused");
+    expect(mockReadFileSync).not.toHaveBeenCalled();
+  });
+
   describe("priority order", () => {
-    it("returns defaults when no config files exist", () => {
+    it("applies the focused preset when no config files exist", () => {
       mockExistsSync.mockReturnValue(false);
 
       const config = readHudConfig();
 
-      expect(config).toEqual(DEFAULT_HUD_CONFIG);
+      expect(config.preset).toBe("focused");
+      expect(config.elements.gitBranch).toBe(PRESET_CONFIGS.focused.gitBranch);
+      expect(config.elements.gitStatus).toBe(PRESET_CONFIGS.focused.gitStatus);
+      expect(config.elements.useBars).toBe(PRESET_CONFIGS.focused.useBars);
+      expect(config.elements.agentsMaxLines).toBe(
+        PRESET_CONFIGS.focused.agentsMaxLines,
+      );
     });
 
     it("reads from settings.json omcHud key first", () => {
@@ -124,6 +163,24 @@ describe("readHudConfig", () => {
       expect(config.elements.cwd).toBe(true);
     });
 
+    it("applies the focused preset when settings.json has no omcHud and no legacy config exists", () => {
+      mockExistsSync.mockImplementation((path) => {
+        const s = String(path);
+        return /[\\/]Users[\\/]testuser[\\/]\.claude[\\/]settings\.json$/.test(
+          s,
+        );
+      });
+      mockReadFileSync.mockReturnValue(JSON.stringify({ someOtherKey: true }));
+
+      const config = readHudConfig();
+
+      expect(config.preset).toBe("focused");
+      expect(config.elements.gitBranch).toBe(PRESET_CONFIGS.focused.gitBranch);
+      expect(config.elements.gitStatus).toBe(PRESET_CONFIGS.focused.gitStatus);
+      expect(config.elements.cwd).toBe(PRESET_CONFIGS.focused.cwd);
+      expect(config.elements.useBars).toBe(PRESET_CONFIGS.focused.useBars);
+    });
+
     it("prefers settings.json over legacy hud-config.json", () => {
       mockExistsSync.mockReturnValue(true);
       mockReadFileSync.mockImplementation((path) => {
@@ -162,7 +219,7 @@ describe("readHudConfig", () => {
   });
 
   describe("error handling", () => {
-    it("returns defaults when settings.json is invalid JSON", () => {
+    it("applies the focused preset when settings.json is invalid JSON and no legacy config exists", () => {
       mockExistsSync.mockImplementation((path) => {
         const s = String(path);
         return /[\\/]Users[\\/]testuser[\\/]\.claude[\\/]settings\.json$/.test(
@@ -173,7 +230,9 @@ describe("readHudConfig", () => {
 
       const config = readHudConfig();
 
-      expect(config).toEqual(DEFAULT_HUD_CONFIG);
+      expect(config.elements.gitBranch).toBe(PRESET_CONFIGS.focused.gitBranch);
+      expect(config.elements.gitStatus).toBe(PRESET_CONFIGS.focused.gitStatus);
+      expect(config.elements.useBars).toBe(PRESET_CONFIGS.focused.useBars);
     });
 
     it("falls back to legacy when settings.json read fails", () => {

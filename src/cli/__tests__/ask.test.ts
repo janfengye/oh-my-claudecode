@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { mkdtempSync } from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
@@ -154,6 +154,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "      shell: options.shell ?? false,",
       "      encoding: options.encoding ?? null,",
       "      stdio: options.stdio ?? null,",
+      "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
       '      env: {',
       "        CLAUDECODE: options.env?.CLAUDECODE ?? null,",
@@ -172,6 +173,13 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "    return { status: 1, stdout: '', stderr: \"'\" + command + \"' is not recognized\", pid: 0, output: [], signal: null };",
       '  }',
       "  const isVersionProbe = Array.isArray(args) && args[0] === '--version';",
+      "  if (mode === 'empty-output' && !isVersionProbe) {",
+      "    return { status: 0, stdout: '', stderr: '', pid: 0, output: [], signal: null };",
+      '  }',
+      "  // Simulate a spawnSync timeout hard-kill (agy #76 hang): null status, SIGKILL, ETIMEDOUT.",
+      "  if (mode === 'timeout' && !isVersionProbe) {",
+      "    return { status: null, signal: 'SIGKILL', error: { code: 'ETIMEDOUT' }, stdout: '', stderr: '', pid: 0, output: [] };",
+      '  }',
       '  return {',
       '    status: 0,',
       "    stdout: isVersionProbe ? 'fake 1.0.0\\n' : 'FAKE_PROVIDER_OK',",
@@ -206,6 +214,7 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       '',
       '// No platform override — tests native (non-Windows) behavior',
       'const capturePath = process.env.SPAWN_CAPTURE_PATH;',
+      "const mode = process.env.SPAWN_CAPTURE_MODE || 'success';",
       'const calls = [];',
       'childProcess.spawnSync = (command, args = [], options = {}) => {',
       '  calls.push({',
@@ -215,10 +224,20 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       "      shell: options.shell ?? false,",
       "      encoding: options.encoding ?? null,",
       "      stdio: options.stdio ?? null,",
+      "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      timeout: options.timeout ?? null,",
+      "      killSignal: options.killSignal ?? null,",
       '    },',
       '  });',
       "  const isVersionProbe = Array.isArray(args) && args[0] === '--version';",
+      "  if (mode === 'empty-output' && !isVersionProbe) {",
+      "    return { status: 0, stdout: '', stderr: '', pid: 0, output: [], signal: null };",
+      '  }',
+      "  // Simulate a spawnSync timeout hard-kill (agy #76 hang): null status, SIGKILL, ETIMEDOUT.",
+      "  if (mode === 'timeout' && !isVersionProbe) {",
+      "    return { status: null, signal: 'SIGKILL', error: { code: 'ETIMEDOUT' }, stdout: '', stderr: '', pid: 0, output: [] };",
+      '  }',
       '  return {',
       '    status: 0,',
       "    stdout: isVersionProbe ? 'fake 1.0.0\\n' : 'FAKE_PROVIDER_OK',",
@@ -265,13 +284,128 @@ exit 9
   return binDir;
 }
 
+describe('private provider prompt files', () => {
+  it.each([
+    ['muse', 0], ['muse', 7], ['grok', 0], ['grok', 7],
+  ] as const)('delivers UTF-8 frontmatter to %s and preserves exit %i', (provider, exitCode) => {
+    // Given a real executable that consumes the provider prompt-file contract.
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-file-child-'));
+    try {
+      const bin = join(wd, provider);
+      const capture = join(wd, 'received.json');
+      const prompt = '---\nname: critic\n---\n한국어 café & | > "quoted" $HOME `echo unsafe`';
+      writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') process.exit(0);
+const file = args[args.indexOf('--prompt-file') + 1];
+const contents = fs.readFileSync(file, 'utf8');
+fs.writeFileSync(process.env.ASK_CAPTURE, JSON.stringify({
+  args, file, contents, mode: fs.statSync(file).mode & 0o777,
+  dirMode: fs.statSync(path.dirname(file)).mode & 0o777,
+  stdin: fs.readFileSync(0, 'utf8'),
+}));
+process.stdout.write('CHILD_OUTPUT');
+process.stderr.write('CHILD_DIAGNOSTIC');
+process.exit(Number(process.env.ASK_EXIT));
+`, { mode: 0o755 });
+
+      // When the real advisor launches the executable.
+      const result = runAdvisorScript([provider, '--prompt', prompt], wd, {
+        PATH: `${wd}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`,
+        ASK_CAPTURE: capture, ASK_EXIT: String(exitCode), TMPDIR: wd,
+        OMC_STATE_DIR: join(wd, 'state'),
+      });
+
+      // Then the child sees exact bytes, private permissions, and closed stdin;
+      // the advisor keeps its status/output artifact after removing the file.
+      expect(result.status, result.stderr).toBe(exitCode);
+      const received = JSON.parse(readFileSync(capture, 'utf8'));
+      expect(received.contents).toBe(prompt);
+      expect(received.stdin).toBe('');
+      expect(received.mode).toBe(0o600);
+      expect(received.dirMode).toBe(0o700);
+      expect(received.args).toEqual(provider === 'muse'
+        ? ['exec', '--prompt-file', received.file, '--approval-mode', 'never', '--user-input-auto-resolve']
+        : ['--prompt-file', received.file, '--always-approve']);
+      expect(existsSync(dirname(received.file))).toBe(false);
+      const artifact = readFileSync(result.stdout.trim(), 'utf8');
+      expect(artifact).toContain(`- Exit code: ${exitCode}`);
+      expect(artifact).toContain(prompt);
+      expect(artifact).toContain('CHILD_OUTPUT\n\nCHILD_DIAGNOSTIC');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['muse', 'grok'])('cleans up and records failure when the %s executable disappears after probing', (provider) => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-file-enoent-'));
+    try {
+      const bin = join(wd, provider);
+      writeFileSync(bin, `#!${process.execPath}\nrequire('node:fs').unlinkSync(__filename);\n`, { mode: 0o755 });
+      const result = runAdvisorScript([provider, '---\nrole: critic'], wd, {
+        PATH: wd, TMPDIR: wd, OMC_STATE_DIR: join(wd, 'state'),
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('ENOENT');
+      expect(readFileSync(result.stdout.trim(), 'utf8')).toContain('- Exit code: 1');
+      expect(readdirSync(wd).filter((name) => name.startsWith('omc-ask-'))).toEqual([]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['write', 'spawn'])('cleans up when prompt %s throws', (failure) => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-file-throw-'));
+    try {
+      const prelude = join(wd, 'throw.mjs');
+      writeFileSync(prelude, `
+import fs from 'node:fs';
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const originalWrite = fs.writeFileSync;
+fs.writeFileSync = (file, ...args) => {
+  if (${JSON.stringify(failure)} === 'write' && String(file).endsWith('prompt.md')) throw new Error('WRITE_FAILED');
+  return originalWrite(file, ...args);
+};
+cp.spawnSync = (_command, args) => {
+  if (args[0] === '--version') return { status: 0 };
+  throw new Error('SPAWN_FAILED');
+};
+syncBuiltinESMExports();
+`);
+      const result = runAdvisorScriptWithPrelude(prelude, ['grok', '---\nrole: critic'], wd, {
+        TMPDIR: wd, OMC_STATE_DIR: join(wd, 'state'),
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`${failure.toUpperCase()}_FAILED`);
+      expect(readdirSync(wd).filter((name) => name.startsWith('omc-ask-'))).toEqual([]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('parseAskArgs', () => {
+  it('accepts Muse with a role prompt', () => {
+    expect(parseAskArgs(['muse', '--agent-prompt', 'critic', '--prompt', 'review'])).toEqual({
+      provider: 'muse', agentPromptRole: 'critic', prompt: 'review',
+    });
+  });
   it('supports positional and print/prompt flag forms', () => {
     expect(parseAskArgs(['claude', 'review', 'this'])).toEqual({ provider: 'claude', prompt: 'review this' });
     expect(parseAskArgs(['gemini', '-p', 'brainstorm'])).toEqual({ provider: 'gemini', prompt: 'brainstorm' });
     expect(parseAskArgs(['claude', '--print', 'draft', 'summary'])).toEqual({ provider: 'claude', prompt: 'draft summary' });
     expect(parseAskArgs(['gemini', '--prompt=ship safely'])).toEqual({ provider: 'gemini', prompt: 'ship safely' });
+    expect(parseAskArgs(['antigravity', '-p', 'x'])).toEqual({ provider: 'antigravity', prompt: 'x' });
+    expect(parseAskArgs(['antigravity', '--prompt=ship safely'])).toEqual({ provider: 'antigravity', prompt: 'ship safely' });
+    expect(parseAskArgs(['antigravity', 'review', 'this'])).toEqual({ provider: 'antigravity', prompt: 'review this' });
     expect(parseAskArgs(['codex', 'review', 'this'])).toEqual({ provider: 'codex', prompt: 'review this' });
+    expect(parseAskArgs(['grok', 'review', 'this'])).toEqual({ provider: 'grok', prompt: 'review this' });
+    expect(parseAskArgs(['grok', '-p', 'brainstorm'])).toEqual({ provider: 'grok', prompt: 'brainstorm' });
+    expect(parseAskArgs(['cursor', 'review', 'this'])).toEqual({ provider: 'cursor', prompt: 'review this' });
+    expect(parseAskArgs(['cursor', '-p', 'brainstorm'])).toEqual({ provider: 'cursor', prompt: 'brainstorm' });
   });
 
   it('supports --agent-prompt flag and equals syntax', () => {
@@ -283,6 +417,12 @@ describe('parseAskArgs', () => {
 
     expect(parseAskArgs(['gemini', '--agent-prompt=planner', '--prompt', 'plan', 'it'])).toEqual({
       provider: 'gemini',
+      prompt: 'plan it',
+      agentPromptRole: 'planner',
+    });
+
+    expect(parseAskArgs(['antigravity', '--agent-prompt=planner', '--prompt', 'plan', 'it'])).toEqual({
+      provider: 'antigravity',
       prompt: 'plan it',
       agentPromptRole: 'planner',
     });
@@ -402,6 +542,62 @@ describe('omc ask command', () => {
     }
   });
 
+  it('allows antigravity ask inside a Claude Code session', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-cli-antigravity-nested-'));
+    try {
+      const stubPath = writeAdvisorStub(wd);
+      const result = runCli(
+        ['ask', 'antigravity', '--prompt', 'cli nested antigravity prompt'],
+        wd,
+        {
+          OMC_ASK_ADVISOR_SCRIPT: stubPath,
+          CLAUDECODE: '1',
+        },
+        { preserveClaudeSessionEnv: true },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(result.stderr).not.toContain('Nested launches are not supported');
+
+      const payload = JSON.parse(result.stdout);
+      expect(payload.provider).toBe('antigravity');
+      expect(payload.prompt).toBe('cli nested antigravity prompt');
+      expect(payload.originalTask).toBe('cli nested antigravity prompt');
+      expect(payload.passthrough).toBeNull();
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('allows cursor ask inside a Claude Code session', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-cli-cursor-nested-'));
+    try {
+      const stubPath = writeAdvisorStub(wd);
+      const result = runCli(
+        ['ask', 'cursor', '--prompt', 'cli nested cursor prompt'],
+        wd,
+        {
+          OMC_ASK_ADVISOR_SCRIPT: stubPath,
+          CLAUDECODE: '1',
+        },
+        { preserveClaudeSessionEnv: true },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(result.stderr).not.toContain('Nested launches are not supported');
+
+      const payload = JSON.parse(result.stdout);
+      expect(payload.provider).toBe('cursor');
+      expect(payload.prompt).toBe('cli nested cursor prompt');
+      expect(payload.originalTask).toBe('cli nested cursor prompt');
+      expect(payload.passthrough).toBeNull();
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('loads --agent-prompt role from resolved prompts dir and prepends role content', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-agent-prompt-'));
     try {
@@ -485,22 +681,34 @@ describe('run-provider-advisor script contract', () => {
     ['claude', ['claude', '--prompt', 'nested claude prompt']],
     ['codex', ['codex', '--prompt', 'nested codex prompt']],
     ['gemini', ['gemini', '--prompt', 'nested gemini prompt']],
+    ['antigravity', ['antigravity', '--prompt', 'nested antigravity prompt']],
+    ['grok', ['grok', '--prompt', 'nested grok prompt']],
+    ['cursor', ['cursor', '--prompt', 'nested cursor prompt']],
+    ['muse', ['muse', '--prompt', 'nested muse prompt']],
   ] as const)('strips Claude session env vars for %s advisor spawns', (provider, args) => {
     const wd = mkdtempSync(join(tmpdir(), `omc-ask-${provider}-advisor-env-`));
     try {
       const capturePath = join(wd, 'spawn-sync-calls.json');
       const preludePath = writeSpawnSyncCapturePrelude(wd);
+      const envOverrides: Record<string, string> = {
+        SPAWN_CAPTURE_PATH: capturePath,
+        CLAUDECODE: '1',
+        CLAUDE_SESSION_ID: 'session-123',
+        CLAUDECODE_SESSION_ID: 'session-legacy',
+        CLAUDE_CODE_ENTRYPOINT: 'plugin',
+      };
+      // grok and muse use prompt files and need tmpdir when process.platform = 'win32'
+      if (provider === 'grok' || provider === 'muse') {
+        envOverrides.TMPDIR = wd;
+        envOverrides.TEMP = wd;
+        envOverrides.TMP = wd;
+        envOverrides.OMC_STATE_DIR = join(wd, 'state');
+      }
       const result = runAdvisorScriptWithPrelude(
         preludePath,
         args,
         wd,
-        {
-          SPAWN_CAPTURE_PATH: capturePath,
-          CLAUDECODE: '1',
-          CLAUDE_SESSION_ID: 'session-123',
-          CLAUDECODE_SESSION_ID: 'session-legacy',
-          CLAUDE_CODE_ENTRYPOINT: 'plugin',
-        },
+        envOverrides,
         { preserveClaudeSessionEnv: true },
       );
 
@@ -528,6 +736,84 @@ describe('run-provider-advisor script contract', () => {
           CLAUDE_CODE_ENTRYPOINT: null,
         });
       }
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['grok', 'muse'])('quotes the %s prompt-file path for Windows shell launches', (provider) => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc ask file args '));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        [provider, '--prompt', '---\nrole: critic\n---\nreview this & that'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, TMPDIR: wd, TEMP: wd, TMP: wd, OMC_STATE_DIR: join(wd, 'state') },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      const launch = calls.find((c) => !c.args.includes('--version'));
+      if (!launch) throw new Error('Missing provider launch');
+      expect(launch.command).toBe(provider);
+      const promptFile = launch.args[launch.args.indexOf('--prompt-file') + 1];
+      expect(promptFile).toMatch(/^".*omc ask file args .*prompt\.md"$/);
+      expect(launch.args).toEqual(provider === 'muse'
+        ? ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve']
+        : ['--prompt-file', promptFile, '--always-approve']);
+      expect(launch.options.input ?? null).toBeNull();
+      expect(existsSync(promptFile.slice(1, -1))).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('launches cursor as `cursor-agent --print --force --trust --sandbox disabled <prompt>` and never pipes stdin', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-cursor-args-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd);
+      // cursor-agent print mode takes the prompt as a positional arg; stdin is
+      // interactive input and must stay closed even for multiline prompts.
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['cursor', '--prompt', 'review this\nand that'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      const launch = calls.find((c) => !c.args.includes('--version'));
+      expect(launch).toBeDefined();
+      expect(launch!.command).toBe('cursor-agent');
+      expect(launch!.args).toEqual([
+        '--print',
+        '--force',
+        '--trust',
+        '--sandbox',
+        'disabled',
+        'review this\nand that',
+      ]);
+      expect(launch!.options.input ?? null).toBeNull();
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -586,13 +872,57 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[0]).toMatchObject({
         command: 'codex',
         args: ['--version'],
-        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null },
+        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null, windowsHide: true },
       });
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好' },
+        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
       });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns antigravity on Windows without shell to safely pass the prompt as argv', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-win32-noshell-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', 'windows headless prompt 你好'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      // Fixed: antigravity now works on Windows via shell: false spawn (agy 1.3.0+).
+      // The version probe uses shell:true; the launch uses shell:false to avoid cmd.exe parsing.
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { shell: boolean; encoding: string | null; stdio: string | null; input: string | null };
+      }>;
+
+      // Version probe (shell: true) + launch (shell: false).
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatchObject({
+        command: 'agy',
+        args: ['--version'],
+        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null },
+      });
+      expect(calls[1]).toMatchObject({
+        command: 'agy',
+        args: ['--dangerously-skip-permissions', '-p', 'windows headless prompt 你好'],
+        // CRITICAL: shell: false prevents cmd.exe from splitting/parsing the prompt.
+        // stdio is ['ignore', 'pipe', 'pipe'] since agy does not pipe stdin.
+        options: { shell: false, encoding: 'utf8', input: null },
+      });
+      // Verify stdio is configured correctly (not stdin pipe, but stdout/stderr capture).
+      expect(calls[1].options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -701,6 +1031,412 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
+  it('passes multiline antigravity prompts as the -p arg value (agy cannot read the prompt from stdin)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-multiline-argv-'));
+    const multilinePrompt = 'line one\nline two\nline three';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', multilinePrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { stdio: string[] | string | null; input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      // Even multiline prompts go via argv (safe: spawned without a shell); never stdin.
+      expect(calls[1]).toMatchObject({
+        command: 'agy',
+        args: ['--dangerously-skip-permissions', '-p', multilinePrompt],
+        options: { input: null },
+      });
+      expect(calls[1].options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('passes long antigravity prompts as the -p arg value (no stdin pipe path)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-long-argv-'));
+    const longPrompt = `prefix ${'x'.repeat(520)}`;
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', longPrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { stdio: string[] | string | null; input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'agy',
+        args: ['--dangerously-skip-permissions', '-p', longPrompt],
+        options: { input: null },
+      });
+      expect(calls[1].options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('launches antigravity as `agy --dangerously-skip-permissions -p <prompt>` for short prompts', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-short-argv-'));
+    const shortPrompt = 'review this change';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', shortPrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { stdio: string[] | string | null; input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'agy',
+        args: ['--dangerously-skip-permissions', '-p', shortPrompt],
+        options: { input: null },
+      });
+      expect(calls[1].options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('treats an empty-output antigravity run (exit 0, no stdout) as a failure (#76)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-empty-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, SPAWN_CAPTURE_MODE: 'empty-output' },
+      );
+
+      // agy exited 0 with no output → advisor must fail rather than silently succeed.
+      expect(result.status).toBe(1);
+      const stderr = `${result.stderr ?? ''}`;
+      expect(stderr).toContain('no output');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('treats an antigravity timeout/hang (SIGTERM/ETIMEDOUT) as a failure (#76)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-timeout-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, SPAWN_CAPTURE_MODE: 'timeout' },
+      );
+
+      // A killed/timed-out agy run must fail, not hang or record success.
+      expect(result.status).toBe(1);
+      const stderr = `${result.stderr ?? ''}`;
+      expect(stderr).toContain('timed out');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns antigravity with a hard-kill timeout bound (SIGKILL) so a hung agy cannot block forever (#76)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-killcfg-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string; args: string[]; options: { timeout: number | null; killSignal: string | null };
+      }>;
+      const providerRun = calls.find((c) => c.command === 'agy' && !c.args.includes('--version'));
+      expect(providerRun).toBeDefined();
+      // The kill must be SIGKILL (terminal): a catchable SIGTERM would let a
+      // signal-trapping agy hang past the timeout and block spawnSync.
+      expect(providerRun!.options.killSignal).toBe('SIGKILL');
+      expect(providerRun!.options.timeout).toBe(300000);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores an invalid OMC_ANTIGRAVITY_TIMEOUT_MS override and falls back to the default bound', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-antigravity-badtimeout-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['antigravity', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, OMC_ANTIGRAVITY_TIMEOUT_MS: '-5' },
+      );
+      expect(result.status).toBe(0);
+      expect(`${result.stderr ?? ''}`).toContain('[ask-antigravity] Ignoring invalid OMC_ANTIGRAVITY_TIMEOUT_MS');
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string; args: string[]; options: { timeout: number | null };
+      }>;
+      const providerRun = calls.find((c) => c.command === 'agy' && !c.args.includes('--version'));
+      expect(providerRun!.options.timeout).toBe(300000);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a muse timeout/hang (SIGKILL/ETIMEDOUT) as a failure (#5176)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-muse-timeout-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['muse', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, SPAWN_CAPTURE_MODE: 'timeout' },
+      );
+
+      // A killed/timed-out muse run must fail, not hang or record success.
+      expect(result.status).toBe(1);
+      const stderr = `${result.stderr ?? ''}`;
+      expect(stderr).toContain('timed out');
+      expect(stderr).toContain('[ask-muse]');
+      // The failure is still recorded as an artifact so callers can recover.
+      const artifactPath = `${result.stdout ?? ''}`.trim();
+      expect(artifactPath).toContain(join('.omc', 'artifacts', 'ask', 'muse-'));
+      expect(existsSync(artifactPath)).toBe(true);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns muse with a hard-kill timeout bound (SIGKILL) so a hung muse cannot block forever (#5176)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-muse-killcfg-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['muse', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string; args: string[]; options: { timeout: number | null; killSignal: string | null };
+      }>;
+      const providerRun = calls.find((c) => c.command === 'muse' && !c.args.includes('--version'));
+      expect(providerRun).toBeDefined();
+      // The kill must be SIGKILL (terminal): a catchable SIGTERM would let a
+      // signal-trapping muse hang past the timeout and block spawnSync.
+      expect(providerRun!.options.killSignal).toBe('SIGKILL');
+      expect(providerRun!.options.timeout).toBe(300000);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores an invalid OMC_MUSE_TIMEOUT_MS override and falls back to the default bound', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-muse-badtimeout-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['muse', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, OMC_MUSE_TIMEOUT_MS: '-5' },
+      );
+      expect(result.status).toBe(0);
+      expect(`${result.stderr ?? ''}`).toContain('[ask-muse] Ignoring invalid OMC_MUSE_TIMEOUT_MS');
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string; args: string[]; options: { timeout: number | null };
+      }>;
+      const providerRun = calls.find((c) => c.command === 'muse' && !c.args.includes('--version'));
+      expect(providerRun!.options.timeout).toBe(300000);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('pipes multiline claude prompts over stdin so the prompt is never a raw argv value (#3221)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-multiline-stdin-'));
+    const multilinePrompt = 'line one\nline two\nline three';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['claude', '--prompt', multilinePrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { stdio: string | null; input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p'],
+        options: { stdio: null, input: multilinePrompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('pipes frontmatter claude prompts over stdin so a leading dash is not parsed as a CLI option (#3221)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-frontmatter-stdin-'));
+    const frontmatterPrompt = '---\ntitle: Plan\n---\nDo the work';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['claude', '--prompt', frontmatterPrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p'],
+        options: { input: frontmatterPrompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('pipes a short claude prompt that begins with a dash over stdin instead of as argv (#3221)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-leading-dash-stdin-'));
+    const dashPrompt = '--help me design the API';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['claude', '--prompt', dashPrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p'],
+        options: { input: dashPrompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a short single-line claude prompt as a `-p <prompt>` argv without piping stdin', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-short-argv-'));
+    const shortPrompt = 'review this change';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['claude', '--prompt', shortPrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { stdio: string[] | string | null; input: string | null };
+      }>;
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p', shortPrompt],
+        options: { input: null },
+      });
+      expect(calls[1].options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('shows install guidance when a Windows codex binary is missing under shell:true', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-codex-win32-missing-'));
     try {
@@ -746,6 +1482,7 @@ describe('run-provider-advisor script contract', () => {
   it.each([
     ['codex', ['codex', '--prompt', 'short prompt']],
     ['gemini', ['gemini', '--prompt', 'short prompt']],
+    ['antigravity', ['antigravity', '--prompt', 'short prompt']],
     ['claude', ['claude', '--prompt', 'short prompt']],
   ] as const)('closes stdin for %s on non-Windows to prevent hang in piped environments', (provider, args) => {
     const wd = mkdtempSync(join(tmpdir(), `omc-ask-${provider}-stdin-close-`));

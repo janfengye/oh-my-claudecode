@@ -414,9 +414,11 @@ const VALID_VERBOSITY_LEVELS: ReadonlySet<string> = new Set([
 /** Session events allowed at minimal/session verbosity */
 const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "session-start",
-  "session-stop",
   "session-end",
   "session-idle",
+  // Approval requests gate a blocked pipeline; like ask-user-question they
+  // must never be silently dropped by a coarse verbosity setting.
+  "approval-request",
 ]);
 
 /**
@@ -443,8 +445,8 @@ export function getVerbosity(config: NotificationConfig): VerbosityLevel {
  * Invalid values are ignored (fall back to config or default).
  */
 export function getTmuxTailLines(config: NotificationConfig): number {
-  const envValue = Number.parseInt(process.env.OMC_NOTIFY_TMUX_TAIL_LINES ?? "", 10);
-  if (Number.isInteger(envValue) && envValue >= 1) {
+  const envValue = parsePositiveInt(process.env.OMC_NOTIFY_TMUX_TAIL_LINES);
+  if (envValue !== undefined) {
     return envValue;
   }
 
@@ -460,7 +462,7 @@ export function getTmuxTailLines(config: NotificationConfig): number {
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
- * - minimal: session-start, session-stop, session-end, session-idle
+ * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
  * - verbose: all events
@@ -673,7 +675,8 @@ export function getEnabledPlatforms(
  * Events checked when resolving reply-capable platform config.
  * Order matters for deterministic fallback when only event-level config exists.
  */
-const REPLY_PLATFORM_EVENTS: NotificationEvent[] = [
+// "session-stop" is a legacy config key only: it is read here, never emitted.
+const REPLY_PLATFORM_EVENTS: (NotificationEvent | "session-stop")[] = [
   "session-start",
   "ask-user-question",
   "session-stop",
@@ -823,10 +826,26 @@ function parseDiscordUserIds(
 }
 
 /** Parse an integer from a string, returning undefined for invalid/empty input. */
-function parseIntSafe(value: string | undefined): number | undefined {
-  if (value == null || value === "") return undefined;
-  const parsed = parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
+/**
+ * Parse a positive integer from an environment variable or a config value.
+ *
+ * parseInt stops at the first character it cannot read, so "1e3" would silently
+ * become 1 and "12abc" 12. The whole string must be a plain positive integer.
+ *
+ * Zero and negatives are rejected because both consumers treat them as degenerate
+ * rather than as "unset": pollIntervalMs feeds setTimeout, where 0 polls in a tight
+ * loop, and rateLimitPerMinute feeds a `timestamps.length >= maxPerMinute` check,
+ * where 0 is always true and silently drops every reply.
+ */
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
 /**
@@ -894,152 +913,17 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
 
   return {
     enabled: true,
-    pollIntervalMs: parseIntSafe(process.env.OMC_REPLY_POLL_INTERVAL_MS) ?? replyRaw?.pollIntervalMs ?? 3000,
+    pollIntervalMs:
+      parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
+      parsePositiveInt(replyRaw?.pollIntervalMs) ??
+      3000,
     maxMessageLength: replyRaw?.maxMessageLength ?? 500,
-    rateLimitPerMinute: parseIntSafe(process.env.OMC_REPLY_RATE_LIMIT) ?? replyRaw?.rateLimitPerMinute ?? 10,
+    rateLimitPerMinute:
+      parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
+      parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
+      10,
     includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
   };
-}
-
-// ============================================================================
-// CUSTOM INTEGRATION CONFIG (Added for Notification Refactor)
-// ============================================================================
-
-import type {
-  CustomIntegration,
-  CustomIntegrationsConfig,
-} from "./types.js";
-import { validateCustomIntegration, checkDuplicateIds } from "./validation.js";
-
-const LEGACY_OPENCLAW_CONFIG = join(getClaudeConfigDir(), "omc_config.openclaw.json");
-
-/**
- * Detect if legacy OpenClaw configuration exists.
- */
-export function detectLegacyOpenClawConfig(): boolean {
-  return existsSync(LEGACY_OPENCLAW_CONFIG);
-}
-
-/**
- * Read and migrate legacy OpenClaw config to new custom integration format.
- */
-export function migrateLegacyOpenClawConfig(): CustomIntegration | null {
-  if (!existsSync(LEGACY_OPENCLAW_CONFIG)) return null;
-
-  try {
-    const legacy = JSON.parse(readFileSync(LEGACY_OPENCLAW_CONFIG, "utf-8"));
-    
-    // Get first gateway (legacy format supported multiple, we take the first)
-    const gateways = legacy.gateways as Record<string, any> | undefined;
-    if (!gateways || Object.keys(gateways).length === 0) return null;
-    
-    const gateway = Object.values(gateways)[0];
-    const gatewayName = Object.keys(gateways)[0];
-    
-    // Get enabled hooks as events
-    const hooks = legacy.hooks as Record<string, any> | undefined;
-    const events: string[] = [];
-    if (hooks) {
-      for (const [hookName, hookConfig] of Object.entries(hooks)) {
-        if ((hookConfig as any)?.enabled) {
-          // Normalize hook name to event name
-          const eventName = hookName.replace(/([A-Z])/g, '-$1').toLowerCase();
-          events.push(eventName);
-        }
-      }
-    }
-
-    const integration: CustomIntegration = {
-      id: `migrated-${gatewayName}`,
-      type: "webhook",
-      preset: "openclaw",
-      enabled: legacy.enabled !== false,
-      config: {
-        url: gateway.url || "",
-        method: (gateway.method as any) || "POST",
-        headers: gateway.headers || { "Content-Type": "application/json" },
-        bodyTemplate: JSON.stringify({
-          event: "{{event}}",
-          instruction: "Session {{sessionId}} {{event}}",
-          timestamp: "{{timestamp}}",
-          context: {
-            projectPath: "{{projectPath}}",
-            projectName: "{{projectName}}",
-            sessionId: "{{sessionId}}"
-          }
-        }, null, 2),
-        timeout: gateway.timeout || 10000,
-      },
-      events: events as any,
-    };
-
-    return integration;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Read custom integrations configuration from .omc-config.json.
- */
-export function getCustomIntegrationsConfig(): CustomIntegrationsConfig | null {
-  const raw = readRawConfig();
-  if (!raw) return null;
-
-  const customIntegrations = raw.customIntegrations as CustomIntegrationsConfig | undefined;
-  if (!customIntegrations) return null;
-
-  // Validate and filter out invalid integrations
-  const validIntegrations: CustomIntegration[] = [];
-  for (const integration of customIntegrations.integrations || []) {
-    const result = validateCustomIntegration(integration);
-    if (result.valid) {
-      validIntegrations.push(integration);
-    } else {
-      console.warn(
-        `[notifications] Invalid custom integration "${integration.id}": ${result.errors.join(", ")}`
-      );
-    }
-  }
-
-  // Check for duplicate IDs
-  const duplicates = checkDuplicateIds(validIntegrations);
-  if (duplicates.length > 0) {
-    console.warn(
-      `[notifications] Duplicate custom integration IDs found: ${duplicates.join(", ")}`
-    );
-  }
-
-  return {
-    enabled: customIntegrations.enabled !== false,
-    integrations: validIntegrations,
-  };
-}
-
-/**
- * Get all custom integrations enabled for a specific event.
- */
-export function getCustomIntegrationsForEvent(
-  event: string
-): CustomIntegration[] {
-  const config = getCustomIntegrationsConfig();
-  if (!config?.enabled) return [];
-
-  return config.integrations.filter(
-    (i) => i.enabled && i.events.includes(event as any)
-  );
-}
-
-/**
- * Check if custom integrations are enabled (globally or for a specific event).
- */
-export function hasCustomIntegrationsEnabled(event?: string): boolean {
-  const config = getCustomIntegrationsConfig();
-  if (!config?.enabled) return false;
-  if (!event) return config.integrations.some((i) => i.enabled);
-  return config.integrations.some(
-    (i) => i.enabled && i.events.includes(event as any)
-  );
 }

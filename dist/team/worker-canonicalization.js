@@ -45,6 +45,10 @@ function chooseWinningWorker(existing, incoming) {
         return { winner: incoming, loser: existing };
     return { winner: existing, loser: incoming };
 }
+/**
+ * Legacy aggregation only. Persisted config rows must be validated before this
+ * function is called; it intentionally retains historical trim-and-merge behavior.
+ */
 export function canonicalizeWorkers(workers) {
     const byName = new Map();
     const duplicateNames = new Set();
@@ -98,4 +102,3 @@ export function canonicalizeTeamConfigWorkers(config) {
         worker_count: workers.length > 0 ? workers.length : (config.worker_count ?? 0),
     };
 }
-//# sourceMappingURL=worker-canonicalization.js.map

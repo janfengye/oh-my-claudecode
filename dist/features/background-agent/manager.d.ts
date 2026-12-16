@@ -7,9 +7,11 @@
  *
  * Adapted from oh-my-opencode's background-agent feature.
  */
-import type { BackgroundTask, BackgroundTaskStatus, BackgroundTaskConfig, LaunchInput, ResumeInput, TaskProgress, ResumeContext } from './types.js';
+import type { BackgroundTask, BackgroundTaskStatus, BackgroundTaskConfig, LaunchInput, ResumeInput, TaskProgress } from './types.js';
 /**
  * Manages background tasks for the OMC system.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare class BackgroundManager {
     private tasks;
@@ -67,11 +69,6 @@ export declare class BackgroundManager {
      * Resume an existing background task
      */
     resume(input: ResumeInput): Promise<BackgroundTask>;
-    /**
-     * Get resume context for a session
-     * Used by the resume_session tool to prepare continuation prompts
-     */
-    getResumeContext(sessionId: string): ResumeContext | null;
     /**
      * Get a task by ID
      */
@@ -135,10 +132,13 @@ export declare class BackgroundManager {
 }
 /**
  * Get the singleton background manager instance
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function getBackgroundManager(config?: BackgroundTaskConfig): BackgroundManager;
 /**
  * Reset the singleton (for testing)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function resetBackgroundManager(): void;
-//# sourceMappingURL=manager.d.ts.map

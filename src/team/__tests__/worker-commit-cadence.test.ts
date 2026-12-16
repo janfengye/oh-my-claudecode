@@ -1,9 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { readFile as readFileAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { tmpdir } from 'os';
 import {
   installPostToolUseHook,
+  installCommitCadence,
+  uninstallCommitCadence,
   pauseHookViaSentinel,
   resumeHookViaSentinel,
   isHookPaused,
@@ -302,6 +305,51 @@ describe('startFallbackPoller – debounce', () => {
   });
 });
 
+describe('startFallbackPoller – .git filter', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it.each(['.github/workflows/ci.yml', '.gitignore', '.gitattributes'])(
+    'commits a change to %s',
+    async (file) => {
+      const { exec } = await import('child_process');
+      const execMock = vi.mocked(exec);
+      execMock.mockClear();
+      mkdirSync(join(worktreePath, '.github', 'workflows'), { recursive: true });
+
+      const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+      try {
+        writeFileSync(join(worktreePath, file), 'edited');
+        await vi.waitFor(() => expect(execMock).toHaveBeenCalled(), { timeout: 2000 });
+      } finally {
+        handle.stop();
+      }
+    },
+  );
+
+  it('ignores a change inside .git', async () => {
+    const { exec } = await import('child_process');
+    const execMock = vi.mocked(exec);
+    execMock.mockClear();
+
+    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+    try {
+      writeFileSync(join(worktreePath, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(execMock).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 4. Empty-diff branch — hook command structure
 // ---------------------------------------------------------------------------
@@ -425,5 +473,72 @@ describe('worker name validation (shell injection guard)', () => {
     await expect(
       installPostToolUseHook(worktreePath, 'alice-1_writer'),
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('uninstallCommitCadence durability', () => {
+  let worktreePath: string;
+
+  const context = (): {
+    teamName: string;
+    workerName: string;
+    worktreePath: string;
+    agentType: 'claude';
+    enabled: true;
+    serviceGeneration: number;
+    attemptId: string;
+  } => ({
+    teamName: 'cadence-durability', workerName: 'writer', worktreePath, agentType: 'claude', enabled: true,
+    serviceGeneration: 7, attemptId: '7:owner',
+  });
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('retains generation ownership after malformed settings and removes it only after a durable retry', async () => {
+    const current = context();
+    await installCommitCadence(current);
+    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    writeFileSync(settingsPath, '{ malformed settings', 'utf-8');
+
+    await expect(uninstallCommitCadence(current)).rejects.toThrow();
+    await expect(installCommitCadence({ ...current, serviceGeneration: 6, attemptId: '6:owner' }))
+      .resolves.toEqual({ method: 'none' });
+
+    writeFileSync(settingsPath, JSON.stringify({ hooks: { PostToolUse: [] } }), 'utf-8');
+    await expect(uninstallCommitCadence(current)).resolves.toBeUndefined();
+  });
+
+  it('propagates non-ENOENT read errors and permits a later durable uninstall retry', async () => {
+    const current = context();
+    await installCommitCadence(current);
+    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    rmSync(settingsPath);
+    mkdirSync(settingsPath);
+
+    await expect(uninstallCommitCadence(current)).rejects.toThrow();
+
+    rmSync(settingsPath, { recursive: true });
+    writeFileSync(settingsPath, JSON.stringify({ hooks: { PostToolUse: [] } }), 'utf-8');
+    await expect(uninstallCommitCadence(current)).resolves.toBeUndefined();
+  });
+
+  it('propagates write failures and permits a later durable uninstall retry', async () => {
+    const current = context();
+    await installCommitCadence(current);
+    await expect(uninstallCommitCadence(current, {
+      readFile: readFileAsync,
+      writeFile: vi.fn(async () => { throw new Error('settings write denied'); }) as typeof writeFileAsync,
+    })).rejects.toThrow('settings write denied');
+    await expect(uninstallCommitCadence(current)).resolves.toBeUndefined();
+
+    const settings = readSettings(worktreePath);
+    const postToolUse = (settings.hooks as Record<string, unknown>)['PostToolUse'] as Array<Record<string, unknown>>;
+    expect(postToolUse).toEqual([]);
   });
 });

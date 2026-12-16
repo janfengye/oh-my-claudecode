@@ -5,6 +5,7 @@
  */
 import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from "./types.js";
 import { bold, dim } from "./colors.js";
+import { isRuntimePackageLocal } from "../lib/version.js";
 import { stringWidth, getCharWidth } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
 import { renderAgentsByFormat, renderAgentsMultiLine, } from "./elements/agents.js";
@@ -13,7 +14,7 @@ import { renderSkills, renderLastSkill } from "./elements/skills.js";
 import { renderContext, renderContextWithBar } from "./elements/context.js";
 import { renderBackground } from "./elements/background.js";
 import { renderPrd } from "./elements/prd.js";
-import { renderRateLimits, renderRateLimitsWithBar, renderRateLimitsError, renderCustomBuckets, } from "./elements/limits.js";
+import { renderRateLimits, renderRateLimitsWithBar, renderRateLimitsError, renderApiKeyUsageHint, renderCustomBuckets, } from "./elements/limits.js";
 import { renderPermission } from "./elements/permission.js";
 import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
@@ -23,14 +24,19 @@ import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
+import { renderAccount } from "./elements/account.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
+import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
+import { renderEffort } from "./elements/effort.js";
 import { renderApiKeySource } from "./elements/api-key-source.js";
 import { renderCallCounts } from "./elements/call-counts.js";
-import { renderContextLimitWarning } from "./elements/context-warning.js";
+import { renderContextLimitWarning, renderPayloadLimitWarning, } from "./elements/context-warning.js";
+import { renderUpdateHints } from "./elements/update-hint.js";
 import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
+import { renderJev } from "./elements/jev.js";
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
  * Used to skip escape codes when measuring/truncating visible width.
@@ -200,38 +206,72 @@ export async function render(context, config) {
         if (cwdElement)
             rendered.set("cwd", cwdElement);
     }
-    if (enabledElements.gitRepo) {
-        const gitRepoElement = renderGitRepo(context.cwd);
-        if (gitRepoElement)
-            rendered.set("gitRepo", gitRepoElement);
+    // Multi-repo parent dir: replace the per-repo chips with a single
+    // workspace summary. When cwd is itself a git repo, renderMultiRepo
+    // returns null and the normal git elements take over.
+    const multiRepoElement = enabledElements.gitRepo
+        ? renderMultiRepo(context.cwd)
+        : null;
+    if (multiRepoElement) {
+        rendered.set("gitRepo", multiRepoElement);
     }
-    if (enabledElements.gitBranch) {
-        const gitBranchElement = renderGitBranch(context.cwd);
-        if (gitBranchElement)
-            rendered.set("gitBranch", gitBranchElement);
+    else {
+        if (enabledElements.gitRepo) {
+            const gitRepoElement = renderGitRepo(context.cwd);
+            if (gitRepoElement)
+                rendered.set("gitRepo", gitRepoElement);
+        }
+        if (enabledElements.gitBranch) {
+            const gitBranchElement = renderGitBranch(context.cwd);
+            if (gitBranchElement)
+                rendered.set("gitBranch", gitBranchElement);
+        }
+        if (enabledElements.gitStatus) {
+            const gitStatusElement = renderGitStatus(context.cwd, hudLabels);
+            if (gitStatusElement)
+                rendered.set("gitStatus", gitStatusElement);
+        }
     }
-    if (enabledElements.gitStatus) {
-        const gitStatusElement = renderGitStatus(context.cwd, hudLabels);
-        if (gitStatusElement)
-            rendered.set("gitStatus", gitStatusElement);
-    }
-    if (enabledElements.model && context.modelName) {
-        const modelElement = renderModel(context.modelName, enabledElements.modelFormat);
+    const modelSource = enabledElements.modelFormat === 'full'
+        ? context.modelId ?? context.modelName
+        : context.modelName;
+    if (enabledElements.model && modelSource) {
+        const modelElement = renderModel(modelSource, enabledElements.modelFormat, hudLabels);
         if (modelElement)
             rendered.set("model", modelElement);
+    }
+    if (enabledElements.effort) {
+        const effortElement = renderEffort(context.effortLevel);
+        if (effortElement)
+            rendered.set("effort", effortElement);
+    }
+    if (enabledElements.updateNotification !== false &&
+        context.claudeCodeUpdateAvailable) {
+        const versionTag = context.claudeCodeVersion
+            ? `#${context.claudeCodeVersion}`
+            : "";
+        rendered.set("claudeLabel", bold(`[Claude${versionTag}] -> ${context.claudeCodeUpdateAvailable} claude update`));
     }
     if (enabledElements.apiKeySource && context.apiKeySource) {
         const keySource = renderApiKeySource(context.apiKeySource);
         if (keySource)
             rendered.set("apiKeySource", keySource);
     }
+    if (enabledElements.account) {
+        const accountElement = renderAccount();
+        if (accountElement)
+            rendered.set("account", accountElement);
+    }
     if (enabledElements.profile && context.profileName) {
         rendered.set("profile", bold(`profile:${context.profileName}`));
     }
     // -- main-group elements (default: main statusline) --
     if (enabledElements.omcLabel) {
-        const versionTag = context.omcVersion ? `#${context.omcVersion}` : "";
-        if (context.updateAvailable) {
+        const localSuffix = isRuntimePackageLocal() ? "L" : "";
+        const versionTag = context.omcVersion
+            ? `#${context.omcVersion}${localSuffix}`
+            : (localSuffix ? `#${localSuffix}` : "");
+        if (enabledElements.updateNotification !== false && context.updateAvailable) {
             rendered.set("omcLabel", bold(`[OMC${versionTag}] -> ${context.updateAvailable} omc update`));
         }
         else {
@@ -262,8 +302,14 @@ export async function render(context, config) {
         }
         else {
             const errorIndicator = renderRateLimitsError(context.rateLimitsResult);
-            if (errorIndicator)
+            if (errorIndicator) {
                 rendered.set("rateLimits", errorIndicator);
+            }
+            else {
+                const hint = renderApiKeyUsageHint(context.rateLimitsResult, context.apiKeyMode ?? false, config.rateLimitsProvider?.type === "custom");
+                if (hint)
+                    rendered.set("rateLimits", hint);
+            }
         }
     }
     if (context.customBuckets) {
@@ -290,7 +336,8 @@ export async function render(context, config) {
     if (enabledElements.sessionHealth && context.sessionHealth) {
         const showDuration = enabledElements.showSessionDuration ?? true;
         if (showDuration) {
-            const session = renderSession(context.sessionHealth);
+            const displayMode = enabledElements.sessionDisplay ?? 'duration';
+            const session = renderSession(context.sessionHealth, displayMode, context.sessionId);
             if (session)
                 rendered.set("session", session);
         }
@@ -329,7 +376,7 @@ export async function render(context, config) {
             rendered.set("prd", prd);
     }
     if (enabledElements.activeSkills) {
-        const skills = renderSkills(context.ultrawork, context.ralph, (enabledElements.lastSkill ?? true) ? context.lastSkill : null);
+        const skills = renderSkills(context.ralph, (enabledElements.lastSkill ?? true) ? context.lastSkill : null);
         if (skills)
             rendered.set("skills", skills);
     }
@@ -384,6 +431,11 @@ export async function render(context, config) {
         if (summary)
             rendered.set("sessionSummary", summary);
     }
+    if (enabledElements.jev && context.jevState) {
+        const jev = renderJev(context.jevState);
+        if (jev)
+            rendered.set("jev", jev);
+    }
     // -- detail-group elements --
     if (context.missionBoard &&
         (config.missionBoard?.enabled ?? config.elements.missionBoard ?? false)) {
@@ -394,6 +446,20 @@ export async function render(context, config) {
     const ctxWarning = renderContextLimitWarning(context.contextPercent, config.contextLimitWarning.threshold, config.contextLimitWarning.autoCompact);
     if (ctxWarning)
         renderedDetail.set("contextWarning", [ctxWarning]);
+    const payloadWarning = renderPayloadLimitWarning(context.payloadEstimate);
+    if (payloadWarning)
+        renderedDetail.set("payloadWarning", [payloadWarning]);
+    if (enabledElements.updateNotification !== false) {
+        const updateHints = renderUpdateHints({
+            omcUpdateAvailable: context.updateAvailable,
+            omcUpdateSource: context.omcUpdateSource ?? null,
+            claudeCodeUpdateAvailable: context.claudeCodeUpdateAvailable ?? null,
+            omcUnbuiltVersion: context.omcUnbuiltVersion ?? null,
+            omcVersion: context.omcVersion ?? null,
+        });
+        if (updateHints.length > 0)
+            renderedDetail.set("updateHint", updateHints);
+    }
     if (enabledElements.todos) {
         const todos = renderTodosWithCurrent(context.todos);
         if (todos)
@@ -481,4 +547,3 @@ export async function render(context, config) {
         : limitedLines;
     return finalLines.join("\n");
 }
-//# sourceMappingURL=render.js.map

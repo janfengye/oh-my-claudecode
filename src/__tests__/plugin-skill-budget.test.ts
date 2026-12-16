@@ -1,10 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, win32 } from 'path';
 import { fileURLToPath } from 'url';
 import { isPathInsideOrEqual } from '../features/builtin-skills/skills.js';
-import { compactPluginSkillPayload } from '../installer/index.js';
+import { compactPluginSkillPayload, copyPluginSyncPayload } from '../installer/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -45,7 +54,8 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
     const defaultSkillDirs = pluginSkillDirs();
     const allSkillDirs = bundledSkillDirs();
 
-    expect(allSkillDirs.length).toBeGreaterThan(30);
+    // 5.0.0 retired 15 legacy skills; the bundled surface is intentionally smaller.
+    expect(allSkillDirs.length).toBeGreaterThan(20);
     expect(defaultSkillDirs).toEqual(allSkillDirs);
   });
 
@@ -61,7 +71,10 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
 
       expect(result.errors).toEqual([]);
       expect(result.compacted).toBe(allSkillDirs.length);
-      expect(originalBytes).toBeGreaterThan(400 * 1024);
+      // Precondition: the uncompacted payload is still large enough that
+      // compaction is doing real work. Lowered from 400KB after the 5.0.0
+      // retirement removed 15 skills from the bundled surface.
+      expect(originalBytes).toBeGreaterThan(300 * 1024);
       expect(compactBytes).toBeLessThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
       expect(result.totalBytes).toBe(compactBytes);
 
@@ -74,7 +87,20 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
 
         expect(Buffer.byteLength(shim), `${skillDir} compact shim size`).toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
         expect(shim, `${skillDir} shim should point to archived body`).toContain(`../../skill-bodies/${skillDir}/SKILL.md`);
+        expect(shim, `${skillDir} shim should instruct native loaders`).toContain('Read and follow the full skill body at');
         expect(shim, `${skillDir} shim should expose runtime body override`).toContain('omc-full-body:');
+        expect(shim, `${skillDir} shim should prefer plugin root env vars`).toContain(
+          `\${CLAUDE_PLUGIN_ROOT:-\${OMC_PLUGIN_ROOT}}/skill-bodies/${skillDir}/SKILL.md`,
+        );
+        expect(shim, `${skillDir} shim should define plugin root by containing directories`).toContain(
+          'The plugin root is the directory containing both `skills/` and `skill-bodies/`.',
+        );
+        expect(shim, `${skillDir} shim should reject file-relative skill-bodies lookup`).toContain(
+          `Do not resolve \`skill-bodies/${skillDir}/SKILL.md\` under this shim's \`skills/${skillDir}/\` directory`,
+        );
+        expect(shim, `${skillDir} shim should not instruct ambiguous SKILL.md-relative resolution`).not.toContain(
+          'Resolve that path relative to this SKILL.md file',
+        );
         expect(archived, `${skillDir} full skill body should be preserved`).toBe(source);
       }
     } finally {
@@ -89,6 +115,30 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
 
     expect(isPathInsideOrEqual(winRoot, winArchivedBody)).toBe(true);
     expect(isPathInsideOrEqual(winRoot, winEscapedBody)).toBe(false);
+  });
+
+  it('preserves BOM-prefixed plugin skill frontmatter when compacting shims', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'omc-plugin-skill-bom-'));
+    const skillDir = join(tempRoot, 'skills', 'plan');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      '\uFEFF---\nname: omc-plan\ndescription: Plan work\naliases: [plan]\nargument-hint: <goal>\npipeline: [ralplan, execute]\n---\nFull plan instructions.\n',
+    );
+
+    try {
+      const result = compactPluginSkillPayload(tempRoot);
+      const shim = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+
+      expect(result.errors).toEqual([]);
+      expect(result.compacted).toBe(1);
+      expect(shim).toContain('name: omc-plan');
+      expect(shim).toContain('aliases: [plan]');
+      expect(shim).toContain('argument-hint: <goal>');
+      expect(shim).toContain('pipeline: [ralplan, execute]');
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
   it('keeps bundled skills discoverable and manually callable', () => {
@@ -110,8 +160,50 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
     }
   });
 
+  it('materializes declared plugin command wrappers into cache sync targets', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'omc-plugin-commands-cache-'));
+    try {
+      const sourceRoot = join(tempRoot, 'source');
+      const targetRoot = join(tempRoot, 'cache', 'omc', 'oh-my-claudecode', '4.14.1');
+      mkdirSync(join(sourceRoot, '.claude-plugin'), { recursive: true });
+      mkdirSync(join(sourceRoot, 'commands'), { recursive: true });
+      mkdirSync(join(sourceRoot, 'dist', 'hooks'), { recursive: true });
+      mkdirSync(join(sourceRoot, 'bridge'), { recursive: true });
+      mkdirSync(join(sourceRoot, 'hooks'), { recursive: true });
+      mkdirSync(join(sourceRoot, 'skills', 'plan'), { recursive: true });
+      writeFileSync(join(sourceRoot, '.claude-plugin', 'plugin.json'), JSON.stringify({
+        name: 'oh-my-claudecode',
+        commands: './commands/',
+        skills: ['./skills/plan/'],
+      }, null, 2));
+      writeFileSync(join(sourceRoot, 'commands', 'omc-setup.md'), 'Read skills/omc-setup/SKILL.md and pass $ARGUMENTS.\n');
+      writeFileSync(join(sourceRoot, 'dist', 'hooks', 'skill-bridge.cjs'), 'console.log("skill bridge");\n');
+      writeFileSync(join(sourceRoot, 'bridge', 'cli.cjs'), 'console.log("bridge");\n');
+      writeFileSync(join(sourceRoot, 'bridge', 'claude-md-coordinator.cjs'), 'console.log("CLAUDE.md coordinator");\n');
+      writeFileSync(join(sourceRoot, 'hooks', 'hooks.json'), '{}\n');
+      writeFileSync(join(sourceRoot, 'skills', 'plan', 'SKILL.md'), 'name: plan\n');
+      writeFileSync(join(sourceRoot, 'package.json'), JSON.stringify({ name: 'oh-my-claude-sisyphus', version: '4.14.1' }));
+
+      const result = copyPluginSyncPayload(sourceRoot, [targetRoot]);
+
+      expect(result.errors).toEqual([]);
+      expect(result.synced).toBe(true);
+
+      const manifest = JSON.parse(
+        readFileSync(join(targetRoot, '.claude-plugin', 'plugin.json'), 'utf-8')
+      ) as { commands?: string; skills?: string[] };
+      expect(manifest.commands).toBe('./commands/');
+      expect(manifest.skills).toEqual(['./skills/plan/']);
+      expect(existsSync(join(targetRoot, 'commands'))).toBe(true);
+      expect(readFileSync(join(targetRoot, 'commands', 'omc-setup.md'), 'utf-8')).toContain('$ARGUMENTS');
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it('preserves deprecated slash aliases as command wrappers', () => {
-    expect(readFileSync(join(COMMANDS_DIR, 'learner.md'), 'utf-8')).toContain('skills/skillify/SKILL.md');
+    // learner.md was retired in 5.0.0; psm remains the surviving command alias.
     expect(readFileSync(join(COMMANDS_DIR, 'psm.md'), 'utf-8')).toContain('skills/project-session-manager/SKILL.md');
+    expect(existsSync(join(COMMANDS_DIR, 'learner.md'))).toBe(false);
   });
 });

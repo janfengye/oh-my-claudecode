@@ -13,6 +13,7 @@ import { getConfigDir } from "../utils/paths.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import { getDefaultTierModels, BUILTIN_EXTERNAL_MODEL_DEFAULTS, shouldAutoForceInherit, } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
+import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
 /**
  * Default configuration.
  *
@@ -70,7 +71,6 @@ export function buildDefaultConfig() {
             maxBackgroundTasks: 5,
         },
         magicKeywords: {
-            ultrawork: ["ultrawork", "ulw", "uw"],
             search: ["search", "find", "locate"],
             analyze: ["analyze", "investigate", "examine"],
             ultrathink: ["ultrathink", "think", "reason", "ponder"],
@@ -130,6 +130,7 @@ export function buildDefaultConfig() {
             defaults: {
                 codexModel: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel,
                 geminiModel: BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel,
+                antigravityModel: BUILTIN_EXTERNAL_MODEL_DEFAULTS.antigravityModel,
             },
             fallbackPolicy: {
                 onModelFailure: "provider_chain",
@@ -148,6 +149,9 @@ export function buildDefaultConfig() {
         team: {
             ops: {},
             roleRouting: {},
+        },
+        autopilot: {
+            execution: "solo",
         },
         planOutput: {
             directory: ".omc/plans",
@@ -176,7 +180,7 @@ export function buildDefaultConfig() {
                 context: ["CONTEXT"],
             },
             blockingTools: ["Edit", "MultiEdit", "Write", "Agent", "Task"],
-            executionKeywords: ["ralph", "ultrawork", "autopilot"],
+            executionKeywords: ["ralph", "autopilot"],
         },
     };
 }
@@ -184,11 +188,11 @@ export const DEFAULT_CONFIG = buildDefaultConfig();
 /**
  * Configuration file locations
  */
-export function getConfigPaths() {
+export function getConfigPaths(workingDirectory = process.cwd()) {
     const userConfigDir = getConfigDir();
     return {
         user: join(userConfigDir, "claude-omc", "config.jsonc"),
-        project: join(process.cwd(), ".claude", "omc.jsonc"),
+        project: join(workingDirectory, ".claude", "omc.jsonc"),
     };
 }
 /**
@@ -234,6 +238,13 @@ export function deepMerge(target, source) {
     }
     return result;
 }
+const MAX_BACKGROUND_TASKS = 50;
+function parseBackgroundTaskLimit(value) {
+    if (typeof value !== "string" || !/^[1-9]\d*$/.test(value))
+        return null;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed <= MAX_BACKGROUND_TASKS ? parsed : null;
+}
 /**
  * Load configuration from environment variables
  */
@@ -259,14 +270,12 @@ export function loadEnvConfig() {
             lspTools: process.env.OMC_LSP_TOOLS === "true",
         };
     }
-    if (process.env.OMC_MAX_BACKGROUND_TASKS) {
-        const maxTasks = parseInt(process.env.OMC_MAX_BACKGROUND_TASKS, 10);
-        if (!isNaN(maxTasks)) {
-            config.permissions = {
-                ...config.permissions,
-                maxBackgroundTasks: maxTasks,
-            };
-        }
+    const maxBackgroundTasks = parseBackgroundTaskLimit(process.env.OMC_MAX_BACKGROUND_TASKS);
+    if (maxBackgroundTasks !== null) {
+        config.permissions = {
+            ...config.permissions,
+            maxBackgroundTasks,
+        };
     }
     // Routing configuration from environment
     if (process.env.OMC_ROUTING_ENABLED !== undefined) {
@@ -290,8 +299,8 @@ export function loadEnvConfig() {
             };
         }
     }
-    // Model alias overrides from environment (issue #1211)
-    const aliasKeys = ["HAIKU", "SONNET", "OPUS"];
+    // Model alias overrides from environment (issue #1211, issue #3726)
+    const aliasKeys = ["HAIKU", "SONNET", "OPUS", "FABLE"];
     const modelAliases = {};
     for (const key of aliasKeys) {
         const envVal = process.env[`OMC_MODEL_ALIAS_${key}`];
@@ -316,7 +325,7 @@ export function loadEnvConfig() {
     const externalModelsDefaults = {};
     if (process.env.OMC_EXTERNAL_MODELS_DEFAULT_PROVIDER) {
         const provider = process.env.OMC_EXTERNAL_MODELS_DEFAULT_PROVIDER;
-        if (provider === "codex" || provider === "gemini") {
+        if (provider === "codex" || provider === "gemini" || provider === "antigravity") {
             externalModelsDefaults.provider = provider;
         }
     }
@@ -335,6 +344,30 @@ export function loadEnvConfig() {
     else if (process.env.OMC_GEMINI_DEFAULT_MODEL) {
         // Legacy fallback
         externalModelsDefaults.geminiModel = process.env.OMC_GEMINI_DEFAULT_MODEL;
+    }
+    if (process.env.OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL) {
+        externalModelsDefaults.grokModel =
+            process.env.OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL;
+    }
+    else if (process.env.OMC_GROK_DEFAULT_MODEL) {
+        // Legacy fallback
+        externalModelsDefaults.grokModel = process.env.OMC_GROK_DEFAULT_MODEL;
+    }
+    if (process.env.OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL) {
+        externalModelsDefaults.cursorModel =
+            process.env.OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL;
+    }
+    else if (process.env.OMC_CURSOR_DEFAULT_MODEL) {
+        // Legacy fallback
+        externalModelsDefaults.cursorModel = process.env.OMC_CURSOR_DEFAULT_MODEL;
+    }
+    if (process.env.OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL) {
+        externalModelsDefaults.antigravityModel =
+            process.env.OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL;
+    }
+    else if (process.env.OMC_ANTIGRAVITY_DEFAULT_MODEL) {
+        // Legacy fallback
+        externalModelsDefaults.antigravityModel = process.env.OMC_ANTIGRAVITY_DEFAULT_MODEL;
     }
     const externalModelsFallback = {
         onModelFailure: "provider_chain",
@@ -391,13 +424,13 @@ export function loadEnvConfig() {
 function warnOnDeprecatedDelegationRouting(config) {
     const deprecatedProviders = new Set();
     const defaultProvider = config.delegationRouting?.defaultProvider;
-    if (defaultProvider === "codex" || defaultProvider === "gemini") {
+    if (isDeprecatedMcpProvider(defaultProvider)) {
         deprecatedProviders.add(defaultProvider);
     }
     const roles = config.delegationRouting?.roles ?? {};
     for (const route of Object.values(roles)) {
         const provider = route?.provider;
-        if (provider === "codex" || provider === "gemini") {
+        if (isDeprecatedMcpProvider(provider)) {
             deprecatedProviders.add(provider);
         }
     }
@@ -414,8 +447,17 @@ function warnOnDeprecatedDelegationRouting(config) {
  */
 const CANONICAL_TEAM_ROLE_SET = new Set(CANONICAL_TEAM_ROLES);
 const KNOWN_AGENT_NAME_SET = new Set(KNOWN_AGENT_NAMES);
-const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini"]);
+// /team CLI workers — codex/gemini/grok/cursor here are CLI integrations, NOT the deprecated MCP delegationRouting providers.
+const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
+// Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
+// Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
+const REASONING_EFFORT_BY_PROVIDER = {
+    claude: new Set(["low", "medium", "high", "xhigh", "max"]),
+    codex: new Set(["low", "medium", "high", "xhigh", "max", "ultra"]),
+    antigravity: new Set(["low", "medium", "high", "max"]),
+    grok: new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+};
 export function validateTeamConfig(config) {
     const team = config.team;
     if (!team || typeof team !== "object")
@@ -432,6 +474,12 @@ export function validateTeamConfig(config) {
             const allowed = new Set(["disabled", "off", "detached", "branch", "named"]);
             if (typeof ops.worktreeMode !== "string" || !allowed.has(ops.worktreeMode)) {
                 throw new Error(`[OMC] team.ops.worktreeMode: invalid value "${String(ops.worktreeMode)}". Allowed: ${[...allowed].join(", ")}`);
+            }
+        }
+        if (ops.multiplexer !== undefined) {
+            const allowed = new Set(["tmux", "herdr"]);
+            if (typeof ops.multiplexer !== "string" || !allowed.has(ops.multiplexer)) {
+                throw new Error(`[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr`);
             }
         }
     }
@@ -459,6 +507,7 @@ export function validateTeamConfig(config) {
             }
             continue;
         }
+        const provider = (spec.provider ?? "claude");
         if (spec.provider !== undefined) {
             if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDERS.has(spec.provider)) {
                 throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`);
@@ -470,6 +519,156 @@ export function validateTeamConfig(config) {
         if (spec.agent !== undefined) {
             if (typeof spec.agent !== "string" || !KNOWN_AGENT_NAME_SET.has(spec.agent)) {
                 throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.agent: unknown agent "${String(spec.agent)}". Allowed: ${[...KNOWN_AGENT_NAME_SET].join(", ")}`);
+            }
+        }
+        if (spec.reasoningEffort !== undefined) {
+            if (typeof spec.reasoningEffort !== "string") {
+                throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: must be a string, got ${typeof spec.reasoningEffort}`);
+            }
+            const allowedForProvider = REASONING_EFFORT_BY_PROVIDER[provider];
+            if (!allowedForProvider || !allowedForProvider.has(spec.reasoningEffort)) {
+                const allowed = allowedForProvider ? [...allowedForProvider].join("|") : "(not supported for this provider)";
+                throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: invalid value "${spec.reasoningEffort}" for provider "${provider}". Allowed: ${allowed}`);
+            }
+        }
+    }
+}
+const AUTOPILOT_EXECUTION_BACKENDS = new Set(["team", "solo"]);
+const AUTOPILOT_PLANNING_MODES = new Set(["ralplan", "direct"]);
+const AUTOPILOT_TEAM_AGENT_TYPES = new Set([
+    "claude",
+    "codex",
+    "gemini",
+    "grok",
+    "cursor",
+    "antigravity",
+]);
+const AUTOPILOT_WORKFLOW_NAME = /^[a-z][a-z0-9-]{0,62}$/;
+const AUTOPILOT_WORKFLOW_RESERVED_NAMES = new Set([
+    "autopilot",
+    "ralplan",
+    "execution",
+    "ralph",
+    "qa",
+    "autoresearch",
+    "ultraqa",
+    "self-improve",
+    "ultrawork",
+    "ultrapilot",
+    "swarm",
+    "pipeline",
+    "plan",
+    "team",
+    "cancel",
+    "deep-interview",
+    "deepsearch",
+    "ultrathink",
+    "tdd",
+    "code-review",
+    "security-review",
+    "analyze",
+    "search",
+    "ultragoal",
+    "default",
+]);
+const AUTOPILOT_WORKFLOW_SEQUENCES = [
+    ["ralplan", "execution"],
+    ["ralplan", "execution", "ralph"],
+    ["ralplan", "execution", "qa"],
+    ["ralplan", "execution", "ralph", "qa"],
+];
+function isAutopilotWorkflowSequence(stages) {
+    return AUTOPILOT_WORKFLOW_SEQUENCES.some((sequence) => stages.length === sequence.length && stages.every((stage, index) => typeof stage === "string" && stage === sequence[index]));
+}
+function workflowError(source, path, message) {
+    throw new Error(`[OMC] ${source} ${path}: ${message}`);
+}
+/** Validate the closed v1 workflow block without changing legacy config validation. */
+export function validateAutopilotWorkflows(config, source) {
+    if (!config || typeof config !== "object" || Array.isArray(config))
+        return;
+    const autopilot = config.autopilot;
+    if (autopilot === undefined)
+        return;
+    if (!autopilot || typeof autopilot !== "object" || Array.isArray(autopilot))
+        return;
+    const workflows = autopilot.workflows;
+    if (workflows === undefined)
+        return;
+    if (!workflows || typeof workflows !== "object" || Array.isArray(workflows)) {
+        workflowError(source, "autopilot.workflows", "must be an object map");
+    }
+    for (const [name, profile] of Object.entries(workflows)) {
+        const path = `autopilot.workflows.${name}`;
+        if (!AUTOPILOT_WORKFLOW_NAME.test(name)) {
+            workflowError(source, path, "name must match ^[a-z][a-z0-9-]{0,62}$");
+        }
+        if (AUTOPILOT_WORKFLOW_RESERVED_NAMES.has(name)) {
+            workflowError(source, path, `name "${name}" is reserved`);
+        }
+        if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+            workflowError(source, path, "must be an object");
+        }
+        const profileRecord = profile;
+        for (const key of Object.keys(profileRecord)) {
+            if (key !== "version" && key !== "stages") {
+                workflowError(source, `${path}.${key}`, "unknown profile key");
+            }
+        }
+        if (profileRecord.version !== 1) {
+            workflowError(source, `${path}.version`, "must be the number 1");
+        }
+        if (!Array.isArray(profileRecord.stages)) {
+            workflowError(source, `${path}.stages`, "must be an array");
+        }
+        if (!isAutopilotWorkflowSequence(profileRecord.stages)) {
+            workflowError(source, `${path}.stages`, "must be one of: [ralplan, execution], [ralplan, execution, ralph], [ralplan, execution, qa], [ralplan, execution, ralph, qa]");
+        }
+    }
+}
+function composeAutopilotWorkflows(config, userConfig, projectConfig) {
+    const userWorkflows = userConfig?.autopilot?.workflows;
+    const projectWorkflows = projectConfig?.autopilot?.workflows;
+    if (userWorkflows === undefined && projectWorkflows === undefined)
+        return config;
+    return {
+        ...config,
+        autopilot: {
+            ...config.autopilot,
+            workflows: {
+                ...userWorkflows,
+                ...projectWorkflows,
+            },
+        },
+    };
+}
+export function validateAutopilotConfig(config) {
+    const autopilot = config.autopilot;
+    if (!autopilot || typeof autopilot !== "object")
+        return;
+    validateAutopilotWorkflows(config, "effective");
+    if (autopilot.execution !== undefined &&
+        (typeof autopilot.execution !== "string" ||
+            !AUTOPILOT_EXECUTION_BACKENDS.has(autopilot.execution))) {
+        throw new Error(`[OMC] autopilot.execution: invalid value "${String(autopilot.execution)}". Allowed: ${[...AUTOPILOT_EXECUTION_BACKENDS].join(", ")}`);
+    }
+    if (autopilot.planning !== undefined &&
+        autopilot.planning !== false &&
+        (typeof autopilot.planning !== "string" ||
+            !AUTOPILOT_PLANNING_MODES.has(autopilot.planning))) {
+        throw new Error(`[OMC] autopilot.planning: invalid value "${String(autopilot.planning)}". Allowed: ralplan, direct, false`);
+    }
+    const team = autopilot.team;
+    if (!team || typeof team !== "object")
+        return;
+    if (team.agentTypes !== undefined) {
+        if (!Array.isArray(team.agentTypes)) {
+            throw new Error("[OMC] autopilot.team.agentTypes: must be an array");
+        }
+        for (const agentType of team.agentTypes) {
+            if (typeof agentType !== "string" ||
+                !AUTOPILOT_TEAM_AGENT_TYPES.has(agentType)) {
+                throw new Error(`[OMC] autopilot.team.agentTypes: invalid value "${String(agentType)}". Allowed: ${[...AUTOPILOT_TEAM_AGENT_TYPES].join(", ")}`);
             }
         }
     }
@@ -500,21 +699,27 @@ function parseTeamRoleOverridesFromEnv() {
         return undefined;
     }
 }
-export function loadConfig() {
-    const paths = getConfigPaths();
+export function loadConfig(workingDirectory) {
+    const paths = getConfigPaths(workingDirectory);
     // Start with fresh defaults so env-based model overrides are resolved at call time
     let config = buildDefaultConfig();
-    // Merge user config
+    // Validate workflow profiles in each file before ordinary merging so a malformed
+    // project replacement can never mask a malformed user profile.
     const userConfig = loadJsoncFile(paths.user);
     if (userConfig) {
+        validateAutopilotWorkflows(userConfig, "user");
         config = deepMerge(config, userConfig);
     }
-    // Merge project config (takes precedence over user)
     const projectConfig = loadJsoncFile(paths.project);
     if (projectConfig) {
+        validateAutopilotWorkflows(projectConfig, "project");
         config = deepMerge(config, projectConfig);
     }
-    // Merge environment variables (highest precedence)
+    // Workflow profiles are atomic definitions: project replaces a same-named user
+    // profile instead of deep-merging its closed fields.
+    config = composeAutopilotWorkflows(config, userConfig, projectConfig);
+    // Merge environment variables (highest precedence); environment has no workflow
+    // profile inputs and therefore cannot define or replace profiles.
     const envConfig = loadEnvConfig();
     config = deepMerge(config, envConfig);
     // Auto-enable forceInherit for non-standard providers (issues #1201, #1025)
@@ -535,6 +740,7 @@ export function loadConfig() {
     // Validate /team role routing post-merge. Throws on invalid shape,
     // walking the parsed object so deepMerge bypasses surface here.
     validateTeamConfig(config);
+    validateAutopilotConfig(config);
     return config;
 }
 const OMC_STARTUP_COMPACTABLE_SECTIONS = [
@@ -640,350 +846,3 @@ export function loadContextFromFiles(files) {
     }
     return contexts.join(separator);
 }
-/**
- * Generate JSON Schema for configuration (for editor autocomplete)
- */
-export function generateConfigSchema() {
-    return {
-        $schema: "http://json-schema.org/draft-07/schema#",
-        title: "Oh-My-ClaudeCode Configuration",
-        type: "object",
-        properties: {
-            agents: {
-                type: "object",
-                description: "Agent model and feature configuration",
-                properties: {
-                    omc: {
-                        type: "object",
-                        properties: {
-                            model: {
-                                type: "string",
-                                description: "Model ID for the main orchestrator",
-                            },
-                        },
-                    },
-                    explore: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    analyst: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    planner: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    architect: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    debugger: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    executor: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    verifier: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    securityReviewer: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    codeReviewer: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    testEngineer: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    designer: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    writer: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    qaTester: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    scientist: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    tracer: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    gitMaster: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    codeSimplifier: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    critic: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                    documentSpecialist: {
-                        type: "object",
-                        properties: { model: { type: "string" } },
-                    },
-                },
-            },
-            features: {
-                type: "object",
-                description: "Feature toggles",
-                properties: {
-                    parallelExecution: { type: "boolean", default: true },
-                    lspTools: { type: "boolean", default: true },
-                    astTools: { type: "boolean", default: true },
-                    continuationEnforcement: { type: "boolean", default: true },
-                    autoContextInjection: { type: "boolean", default: true },
-                },
-            },
-            mcpServers: {
-                type: "object",
-                description: "MCP server configurations",
-                properties: {
-                    exa: {
-                        type: "object",
-                        properties: {
-                            enabled: { type: "boolean" },
-                            apiKey: { type: "string" },
-                        },
-                    },
-                    context7: {
-                        type: "object",
-                        properties: { enabled: { type: "boolean" } },
-                    },
-                },
-            },
-            companyContext: {
-                type: "object",
-                description: "Prompt-level company-context MCP contract for workflow skills",
-                properties: {
-                    tool: {
-                        type: "string",
-                        description: "Full MCP tool name to call, for example mcp__vendor__get_company_context",
-                    },
-                    onError: {
-                        type: "string",
-                        enum: ["warn", "silent", "fail"],
-                        default: "warn",
-                        description: "How prompt workflows should react when the configured company-context tool call fails",
-                    },
-                },
-            },
-            permissions: {
-                type: "object",
-                description: "Permission settings",
-                properties: {
-                    allowBash: { type: "boolean", default: true },
-                    allowEdit: { type: "boolean", default: true },
-                    allowWrite: { type: "boolean", default: true },
-                    maxBackgroundTasks: {
-                        type: "integer",
-                        default: 5,
-                        minimum: 1,
-                        maximum: 50,
-                    },
-                },
-            },
-            magicKeywords: {
-                type: "object",
-                description: "Magic keyword triggers",
-                properties: {
-                    ultrawork: { type: "array", items: { type: "string" } },
-                    search: { type: "array", items: { type: "string" } },
-                    analyze: { type: "array", items: { type: "string" } },
-                    ultrathink: { type: "array", items: { type: "string" } },
-                },
-            },
-            teleport: {
-                type: "object",
-                description: "Teleport worktree bootstrap settings",
-                properties: {
-                    symlinkNodeModules: {
-                        type: "boolean",
-                        default: true,
-                        description: "Symlink node_modules from the parent repo when teleport-created worktrees have a matching package.json",
-                    },
-                },
-            },
-            routing: {
-                type: "object",
-                description: "Intelligent model routing configuration",
-                properties: {
-                    enabled: {
-                        type: "boolean",
-                        default: true,
-                        description: "Enable intelligent model routing",
-                    },
-                    defaultTier: {
-                        type: "string",
-                        enum: ["LOW", "MEDIUM", "HIGH"],
-                        default: "MEDIUM",
-                        description: "Default tier when no rules match",
-                    },
-                    forceInherit: {
-                        type: "boolean",
-                        default: false,
-                        description: "Force all agents to inherit the parent model, bypassing OMC model routing. When true, no model parameter is passed to Task/Agent calls, so agents use the user's Claude Code model setting. Auto-enabled for non-Claude providers (CC Switch, custom ANTHROPIC_BASE_URL), AWS Bedrock, and Google Vertex AI.",
-                    },
-                },
-            },
-            externalModels: {
-                type: "object",
-                description: "External model provider configuration (Codex, Gemini)",
-                properties: {
-                    defaults: {
-                        type: "object",
-                        description: "Default model settings for external providers",
-                        properties: {
-                            provider: {
-                                type: "string",
-                                enum: ["codex", "gemini"],
-                                description: "Default external provider",
-                            },
-                            codexModel: {
-                                type: "string",
-                                default: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel,
-                                description: "Default Codex model",
-                            },
-                            geminiModel: {
-                                type: "string",
-                                default: BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel,
-                                description: "Default Gemini model",
-                            },
-                        },
-                    },
-                    rolePreferences: {
-                        type: "object",
-                        description: "Provider/model preferences by agent role",
-                        additionalProperties: {
-                            type: "object",
-                            properties: {
-                                provider: { type: "string", enum: ["codex", "gemini"] },
-                                model: { type: "string" },
-                            },
-                            required: ["provider", "model"],
-                        },
-                    },
-                    taskPreferences: {
-                        type: "object",
-                        description: "Provider/model preferences by task type",
-                        additionalProperties: {
-                            type: "object",
-                            properties: {
-                                provider: { type: "string", enum: ["codex", "gemini"] },
-                                model: { type: "string" },
-                            },
-                            required: ["provider", "model"],
-                        },
-                    },
-                    fallbackPolicy: {
-                        type: "object",
-                        description: "Fallback behavior on model failure",
-                        properties: {
-                            onModelFailure: {
-                                type: "string",
-                                enum: ["provider_chain", "cross_provider", "claude_only"],
-                                default: "provider_chain",
-                                description: "Fallback strategy when a model fails",
-                            },
-                            allowCrossProvider: {
-                                type: "boolean",
-                                default: false,
-                                description: "Allow fallback to a different provider",
-                            },
-                            crossProviderOrder: {
-                                type: "array",
-                                items: { type: "string", enum: ["codex", "gemini"] },
-                                default: ["codex", "gemini"],
-                                description: "Order of providers for cross-provider fallback",
-                            },
-                        },
-                    },
-                },
-            },
-            delegationRouting: {
-                type: "object",
-                description: "Delegation routing configuration for external model providers (opt-in feature)",
-                properties: {
-                    enabled: {
-                        type: "boolean",
-                        default: false,
-                        description: "Enable delegation routing to external providers (Codex, Gemini)",
-                    },
-                    defaultProvider: {
-                        type: "string",
-                        enum: ["claude", "codex", "gemini"],
-                        default: "claude",
-                        description: "Default provider for delegation routing when no specific role mapping exists",
-                    },
-                    roles: {
-                        type: "object",
-                        description: "Provider mappings by agent role",
-                        additionalProperties: {
-                            type: "object",
-                            properties: {
-                                provider: {
-                                    type: "string",
-                                    enum: ["claude", "codex", "gemini"],
-                                },
-                                tool: { type: "string", enum: ["Task"] },
-                                model: { type: "string" },
-                                agentType: { type: "string" },
-                                fallback: { type: "array", items: { type: "string" } },
-                            },
-                            required: ["provider", "tool"],
-                        },
-                    },
-                },
-            },
-            team: {
-                type: "object",
-                description: "/team runtime configuration",
-                properties: {
-                    ops: {
-                        type: "object",
-                        properties: {
-                            maxAgents: { type: "integer", minimum: 1 },
-                            defaultAgentType: {
-                                type: "string",
-                                enum: ["claude", "codex", "gemini"],
-                                default: "claude",
-                            },
-                            monitorIntervalMs: { type: "integer", minimum: 1 },
-                            shutdownTimeoutMs: { type: "integer", minimum: 1 },
-                            costMode: { type: "string", enum: ["normal", "downgrade"] },
-                        },
-                    },
-                    roleRouting: {
-                        type: "object",
-                        description: "Provider/model overrides for canonical /team roles",
-                        additionalProperties: {
-                            type: "object",
-                            properties: {
-                                provider: { type: "string", enum: ["claude", "codex", "gemini"] },
-                                model: { type: "string" },
-                                agent: { type: "string" },
-                            },
-                        },
-                    },
-                },
-            },
-        },
-    };
-}
-//# sourceMappingURL=loader.js.map

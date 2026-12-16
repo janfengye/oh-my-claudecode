@@ -6,10 +6,12 @@ import {
   formatSessionSearchReport,
   sessionSearchCommand,
 } from '../commands/session-search.js';
-
-function encodeProjectPath(projectPath: string): string {
-  return projectPath.replace(/[/\\.]/g, '-');
-}
+import {
+  formatSessionFrictionReport,
+  sessionFrictionReportCommand,
+  type SessionFrictionReportCommandOptions,
+} from '../commands/session-friction-report.js';
+import { encodeProjectPath } from '../../utils/encode-project-path.js';
 
 function writeTranscript(filePath: string, entries: Array<Record<string, unknown>>): void {
   mkdirSync(join(filePath, '..'), { recursive: true });
@@ -41,7 +43,9 @@ describe('session search cli command', () => {
   afterEach(() => {
     delete process.env.CLAUDE_CONFIG_DIR;
     delete process.env.OMC_STATE_DIR;
-    rmSync(tempRoot, { recursive: true, force: true });
+    // Windows can throw ENOTEMPTY on rmdir when handles/indexing linger;
+    // retry to avoid a flaky teardown failure in the Windows path suite.
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it('prints JSON when requested', async () => {
@@ -80,5 +84,97 @@ describe('session search cli command', () => {
     expect(text).toContain('session-current');
     expect(text).toContain('notify-hook');
     expect(text).toContain('/tmp/session-current.jsonl:3');
+  });
+
+  async function runFrictionReport(options: SessionFrictionReportCommandOptions = {}) {
+    const logger = { log: vi.fn() };
+    const report = await sessionFrictionReportCommand({ workingDirectory: repoRoot, ...options }, logger);
+    expect(logger.log).toHaveBeenCalledTimes(1);
+    return { report, output: String(logger.log.mock.calls[0][0]) };
+  }
+
+  it('prints safe friction report JSON when requested', async () => {
+    const { report, output } = await runFrictionReport({ json: true });
+    expect(report.privacy.rawContentIncluded).toBe(false);
+    const parsed = JSON.parse(output);
+    expect(parsed.privacy.rawContentIncluded).toBe(false);
+    expect(output).not.toContain('notify-hook regression');
+  });
+
+  it('shows the default ten sessions out of all matching sessions', async () => {
+    const extra = Array.from({ length: 99 }, (_, i) => ({ sessionId: `extra-${i}`, cwd: repoRoot }));
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(repoRoot), 'more.jsonl'), extra);
+
+    const { report, output } = await runFrictionReport();
+
+    expect(report.sessions).toHaveLength(10);
+    expect(output).toContain('Showing 10 of 100 matching sessions\nTotals cover only the displayed sessions.');
+    expect(output).not.toContain('Sessions:');
+  });
+
+  it.each([1, 5])('shows the actual count when all sessions fit within limit %i', async (limit) => {
+    const { output } = await runFrictionReport({ limit });
+    expect(output).toContain('Showing 1 of 1 matching sessions\nTotals cover only the displayed sessions.');
+  });
+
+  it('preserves the empty scope message alongside zero counts', async () => {
+    const { output } = await runFrictionReport({ session: 'missing' });
+    expect(output).toContain('Showing 0 of 0 matching sessions\nTotals cover only the displayed sessions.');
+    expect(output).toContain('No local session artifacts found for this scope.');
+    expect(output).not.toContain('Highest-friction sessions:');
+  });
+
+  it('counts distinct sessions after filtering and excludes a hidden error from both formats', async () => {
+    const recent = { cwd: repoRoot, timestamp: '2026-03-09T10:10:00.000Z' };
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(repoRoot), 'more.jsonl'), [
+      {
+        ...recent, sessionId: 'session-hidden-error',
+        message: { content: [{ type: 'tool_result', is_error: true, content: 'private failure' }] },
+      },
+      { ...recent, sessionId: 'session-current', timestamp: '2026-03-09T10:06:00.000Z', input_tokens: 95, context_window: 100 },
+      { ...recent, sessionId: 'other-project', cwd: join(repoRoot, '..', 'other-project') },
+      { ...recent, sessionId: 'old', timestamp: '2026-03-08T10:00:00.000Z' },
+    ]);
+    const options = { project: repoRoot, since: '2026-03-09', limit: 1 };
+    const { output: text } = await runFrictionReport(options);
+    expect(text).toContain('Showing 1 of 2 matching sessions\nTotals cover only the displayed sessions.');
+    expect(text).toContain('Tool/error signals: 0 tool events, 0 error/failure markers');
+    expect(text).toContain('session-current');
+    expect(text).not.toContain('session-hidden-error');
+    expect(text).not.toContain('notify-hook regression');
+    expect(text).not.toContain('private failure');
+
+    const { output: json } = await runFrictionReport({ ...options, json: true });
+    const parsed = JSON.parse(json);
+    expect(Object.keys(parsed).sort()).toEqual(['generatedAt', 'privacy', 'scope', 'sessions', 'totals']);
+    expect(parsed.scope).toEqual({ mode: 'project', project: repoRoot, workingDirectory: repoRoot, since: '2026-03-09' });
+    expect(parsed.sessions).toMatchObject([{ sessionId: 'session-current', transcriptBytes: expect.any(Number) }]);
+    expect(parsed.totals).toEqual({
+      sessions: 1, transcriptBytes: parsed.sessions[0].transcriptBytes, transcriptLines: 2, toolCalls: 0,
+      errorResults: 0, warningSignals: 0, criticalSignals: 1,
+    });
+    expect(json).not.toContain('Totals cover only the displayed sessions.');
+    expect(json).not.toContain('notify-hook regression');
+    expect(json).not.toContain('private failure');
+
+    const { report, output } = await runFrictionReport({ ...options, limit: 2 });
+    expect(report.sessions[1]).toMatchObject({ sessionId: 'session-hidden-error', errorResults: 1 });
+    expect(report.totals.errorResults).toBe(1);
+    expect(output).toContain('Tool/error signals: 0 tool events, 1 error/failure markers');
+    expect(output).not.toContain('private failure');
+  });
+
+  it('formats a complete report without exposing raw excerpts', async () => {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(repoRoot), 'usage.jsonl'), [
+      { sessionId: 'session-current', cwd: repoRoot, input_tokens: 80, context_window: 100 },
+    ]);
+    const { report } = await runFrictionReport({ json: true });
+    const text = formatSessionFrictionReport(report);
+
+    expect(text).toContain('Local session friction report');
+    expect(text).toContain('Showing 1 of 1 matching sessions');
+    expect(text).toContain('session-current');
+    expect(text).toContain('context-high');
+    expect(text).not.toContain('notify-hook regression');
   });
 });

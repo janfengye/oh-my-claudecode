@@ -4,7 +4,6 @@
  */
 
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from './storage.js';
-import { BUILD_COMMAND_PATTERNS, TEST_COMMAND_PATTERNS } from './constants.js';
 import { CustomNote } from './types.js';
 import { trackAccess } from './hot-path-tracker.js';
 import { detectDirectivesFromMessage, addDirective } from './directive-detector.js';
@@ -79,6 +78,7 @@ export async function learnFromToolOutput(
 
       // Detect directives from user messages
       if (userMessage) {
+        memory.userDirectives = Array.isArray(memory.userDirectives) ? memory.userDirectives : [];
         const detectedDirectives = detectDirectivesFromMessage(userMessage);
         for (const directive of detectedDirectives) {
           memory.userDirectives = addDirective(memory.userDirectives, directive);
@@ -86,7 +86,7 @@ export async function learnFromToolOutput(
         }
       }
 
-      // Learn from Bash commands
+      // Learn environment hints from Bash output without trusting commands as durable build/test facts
       if (toolName !== 'Bash') {
         if (updated) {
           await saveProjectMemory(projectRoot, memory);
@@ -94,32 +94,11 @@ export async function learnFromToolOutput(
         return;
       }
 
-      const command = toolInput?.command || '';
-      if (!command) {
-        return;
-      }
-
       try {
-
-        // Detect and store build commands
-        if (isBuildCommand(command)) {
-          if (!memory.build.buildCommand || memory.build.buildCommand !== command) {
-            memory.build.buildCommand = command;
-            updated = true;
-          }
-        }
-
-        // Detect and store test commands
-        if (isTestCommand(command)) {
-          if (!memory.build.testCommand || memory.build.testCommand !== command) {
-            memory.build.testCommand = command;
-            updated = true;
-          }
-        }
-
         // Extract environment hints from output
         const hints = extractEnvironmentHints(toolOutput);
         if (hints.length > 0) {
+          memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
           for (const hint of hints) {
             // Only add if not already present
             const exists = memory.customNotes.some(
@@ -149,19 +128,6 @@ export async function learnFromToolOutput(
   });
 }
 
-/**
- * Check if command is a build command
- */
-function isBuildCommand(command: string): boolean {
-  return BUILD_COMMAND_PATTERNS.some(pattern => pattern.test(command));
-}
-
-/**
- * Check if command is a test command
- */
-function isTestCommand(command: string): boolean {
-  return TEST_COMMAND_PATTERNS.some(pattern => pattern.test(command));
-}
 
 /**
  * Extract environment hints from tool output
@@ -255,6 +221,8 @@ export async function addCustomNote(
         if (!memory) {
           return;
         }
+
+        memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
 
         memory.customNotes.push({
           timestamp: Date.now(),

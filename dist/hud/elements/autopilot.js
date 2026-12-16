@@ -38,6 +38,13 @@ export function renderAutopilot(state, _thresholds) {
     if (!state?.active) {
         return null;
     }
+    if (state.workflow?.invalid) {
+        return `${CYAN}[AUTOPILOT]${RESET} ${RED}workflow:invalid${RESET}`;
+    }
+    if (state.workflow?.name && state.workflow.currentStage && state.workflow.currentStageIndex && state.workflow.stagesTotal) {
+        const workflowName = state.workflow.name.slice(0, 32);
+        return `${CYAN}[AUTOPILOT]${RESET} workflow:${workflowName} v${state.workflow.version}#${state.workflow.shortHash} | ${state.workflow.currentStage} ${state.workflow.currentStageIndex}/${state.workflow.stagesTotal}`;
+    }
     const { phase, iteration, maxIterations, tasksCompleted, tasksTotal, filesCreated } = state;
     const phaseNum = PHASE_INDEX[phase] || 0;
     const phaseName = PHASE_NAMES[phase] || phase;
@@ -84,6 +91,12 @@ export function renderAutopilotCompact(state) {
     if (!state?.active) {
         return null;
     }
+    if (state.workflow?.invalid) {
+        return `${RED}AP:workflow:invalid${RESET}`;
+    }
+    if (state.workflow?.currentStageIndex && state.workflow.stagesTotal) {
+        return `${CYAN}AP:${state.workflow.currentStageIndex}/${state.workflow.stagesTotal}${RESET}`;
+    }
     const { phase } = state;
     const phaseNum = PHASE_INDEX[phase] || 0;
     if (phase === 'complete') {
@@ -94,4 +107,3 @@ export function renderAutopilotCompact(state) {
     }
     return `${CYAN}AP:${phaseNum}/5${RESET}`;
 }
-//# sourceMappingURL=autopilot.js.map

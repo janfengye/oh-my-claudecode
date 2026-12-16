@@ -181,9 +181,7 @@ export const HEAVY_MODE_KEYWORDS = new Set([
     'ralph',
     'autopilot',
     'team',
-    'ultrawork',
     'ralplan',
-    'ccg',
 ]);
 /**
  * Check if a keyword type is a heavy orchestration mode.
@@ -191,4 +189,3 @@ export const HEAVY_MODE_KEYWORDS = new Set([
 export function isHeavyMode(keywordType) {
     return HEAVY_MODE_KEYWORDS.has(keywordType);
 }
-//# sourceMappingURL=index.js.map

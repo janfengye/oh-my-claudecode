@@ -6,9 +6,12 @@
  */
 
 import { readFileSync, existsSync, readdirSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
+const PACKAGED_COMMANDS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'commands');
 export interface CommandInfo {
   name: string;
   description: string;
@@ -33,30 +36,27 @@ export function getCommandsDir(): string {
  * Parse command frontmatter and content
  */
 function parseCommandFile(content: string): { description: string; template: string } {
-  const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
+  const { metadata, body } = parseFrontmatter(content);
+  return { description: metadata.description ?? '', template: body };
+}
 
-  if (!frontmatterMatch) {
-    return { description: '', template: content };
+function getCommandFilePath(name: string): string | null {
+  const configPath = join(getCommandsDir(), `${name}.md`);
+  if (existsSync(configPath)) {
+    return configPath;
   }
 
-  const frontmatter = frontmatterMatch[1];
-  const template = frontmatterMatch[2];
-
-  // Extract description from frontmatter
-  const descMatch = frontmatter.match(/description:\s*(.+)/);
-  const description = descMatch ? descMatch[1].trim() : '';
-
-  return { description, template };
+  const packagedPath = join(PACKAGED_COMMANDS_DIR, `${name}.md`);
+  return existsSync(packagedPath) ? packagedPath : null;
 }
 
 /**
  * Get a specific command by name
  */
 export function getCommand(name: string): CommandInfo | null {
-  const commandsDir = getCommandsDir();
-  const filePath = join(commandsDir, `${name}.md`);
+  const filePath = getCommandFilePath(name);
 
-  if (!existsSync(filePath)) {
+  if (!filePath) {
     return null;
   }
 
@@ -80,29 +80,25 @@ export function getCommand(name: string): CommandInfo | null {
  * Get all available commands
  */
 export function getAllCommands(): CommandInfo[] {
-  const commandsDir = getCommandsDir();
+  const commandNames = new Set<string>();
 
-  if (!existsSync(commandsDir)) {
-    return [];
-  }
-
-  try {
-    const files = readdirSync(commandsDir).filter(f => f.endsWith('.md'));
-    const commands: CommandInfo[] = [];
-
-    for (const file of files) {
-      const name = file.replace('.md', '');
-      const command = getCommand(name);
-      if (command) {
-        commands.push(command);
-      }
+  for (const commandsDir of [PACKAGED_COMMANDS_DIR, getCommandsDir()]) {
+    if (!existsSync(commandsDir)) {
+      continue;
     }
 
-    return commands;
-  } catch (error) {
-    console.error('Error listing commands:', error);
-    return [];
+    try {
+      for (const file of readdirSync(commandsDir).filter(f => f.endsWith('.md'))) {
+        commandNames.add(file.replace('.md', ''));
+      }
+    } catch (error) {
+      console.error(`Error listing commands in ${commandsDir}:`, error);
+    }
   }
+
+  return Array.from(commandNames)
+    .map(name => getCommand(name))
+    .filter((c): c is CommandInfo => c !== null);
 }
 
 /**
@@ -135,7 +131,7 @@ export function expandCommand(name: string, args: string = ''): ExpandedCommand 
   }
 
   // Replace $ARGUMENTS placeholder with actual arguments
-  const prompt = command.template.replace(/\$ARGUMENTS/g, args);
+  const prompt = command.template.replace(/\$ARGUMENTS/g, () => args);
 
   return {
     name,
@@ -147,13 +143,15 @@ export function expandCommand(name: string, args: string = ''): ExpandedCommand 
 /**
  * Expand a command and return just the prompt string
  * Convenience function for direct use with SDK query
+ * This is a Node.js library helper for programmatic Agent SDK usage;
+ * it does not invoke Claude Code slash commands or require the VS Code extension.
  *
  * @example
  * ```typescript
  * import { expandCommandPrompt } from 'oh-my-claudecode';
  * import { query } from '@anthropic-ai/claude-agent-sdk';
  *
- * const prompt = expandCommandPrompt('ultrawork', 'Refactor the auth module');
+ * const prompt = expandCommandPrompt('team', 'Refactor the auth module');
  *
  * for await (const msg of query({ prompt })) {
  *   console.log(msg);

@@ -17,6 +17,7 @@
  */
 import chalk from 'chalk';
 import { checkRateLimitStatus, formatRateLimitStatus, isRateLimitStatusDegraded, isTmuxAvailable, isInsideTmux, getDaemonStatus, startDaemon, stopDaemon, detectBlockedPanes, runDaemonForeground, isDaemonRunning, } from '../../features/rate-limit-wait/index.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS } from '../../features/rate-limit-wait/types.js';
 /**
  * Smart wait command - the main entry point
  * Follows "zero learning curve" philosophy
@@ -60,6 +61,9 @@ export async function waitCommand(options) {
         }
         else if (!daemonRunning) {
             console.log(chalk.cyan('💡 Want to auto-resume when the limit clears?'));
+            console.log(chalk.gray('   Claude Code 2.1.234+ resumes an interactive session logged in with claude.ai by itself'));
+            console.log(chalk.gray('   (autoContinueAtUsageLimit) when the reset is within 24 h. See that setting for the limits.'));
+            console.log(chalk.gray('   The daemon adds resume for the other cases.'));
             console.log(chalk.white('   Run: ') + chalk.green('omc wait --start'));
             console.log(chalk.gray('   (or: omc wait daemon start)\n'));
         }
@@ -69,7 +73,12 @@ export async function waitCommand(options) {
         }
     }
     else if (isRateLimitStatusDegraded(rateLimitStatus)) {
-        console.log(chalk.yellow.bold('⚠️  Usage API Rate Limited'));
+        const degradedTitle = rateLimitStatus.apiErrorReason === 'rate_limited'
+            ? '⚠️  Usage API Rate Limited'
+            : rateLimitStatus.usingStaleData
+                ? '⚠️  Usage Data Stale'
+                : '⚠️  Usage API Error';
+        console.log(chalk.yellow.bold(degradedTitle));
         console.log(chalk.yellow(`\n${formatRateLimitStatus(rateLimitStatus)}\n`));
         if (daemonRunning) {
             console.log(chalk.gray('Auto-resume daemon is running while usage data is stale.'));
@@ -165,10 +174,11 @@ export async function waitStatusCommand(options) {
  * Start/stop the daemon
  */
 export async function waitDaemonCommand(action, options) {
-    const config = {
-        verbose: options.verbose,
-        pollIntervalMs: options.interval ? options.interval * 1000 : undefined,
-    };
+    const config = {};
+    if (options.verbose !== undefined)
+        config.verbose = options.verbose;
+    if (options.interval !== undefined)
+        config.pollIntervalMs = options.interval * 1000;
     if (action === 'start') {
         if (options.foreground) {
             // Run in foreground (blocking)
@@ -177,9 +187,10 @@ export async function waitDaemonCommand(action, options) {
         else {
             const result = startDaemon(config);
             if (result.success) {
+                const seconds = options.interval ?? DEFAULT_POLL_INTERVAL_SECONDS;
                 console.log(chalk.green(`✓ ${result.message}`));
                 console.log(chalk.gray('\nThe daemon will:'));
-                console.log(chalk.gray('  • Poll rate limit status every minute'));
+                console.log(chalk.gray(`  • Poll rate limit status every ${seconds} second${seconds === 1 ? '' : 's'}`));
                 console.log(chalk.gray('  • Track blocked Claude Code sessions in tmux'));
                 console.log(chalk.gray('  • Auto-resume sessions when rate limit clears'));
                 console.log(chalk.gray('\nUse "omc wait status" to check daemon status'));
@@ -217,7 +228,9 @@ export async function waitDetectCommand(options) {
         console.log(chalk.gray('Install tmux to use session detection and auto-resume'));
         process.exit(1);
     }
-    console.log(chalk.blue('Scanning for blocked Claude Code sessions...\n'));
+    if (!options.json) {
+        console.log(chalk.blue('Scanning for blocked Claude Code sessions...\n'));
+    }
     const config = {
         paneLinesToCapture: options.lines,
     };
@@ -237,4 +250,3 @@ export async function waitDetectCommand(options) {
         console.log(`  ${formatRateLimitStatus(result.state.rateLimitStatus)}`);
     }
 }
-//# sourceMappingURL=wait.js.map

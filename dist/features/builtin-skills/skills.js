@@ -18,6 +18,7 @@ import { renderSkillResourcesGuidance } from '../../utils/skill-resources.js';
 import { renderSkillRuntimeGuidance } from './runtime-guidance.js';
 import { isSkininthegamebrosUser } from '../../utils/skininthegamebros-user.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import entitlementManifest from '../../config/builtin-skill-entitlements.json' with { type: 'json' };
 function getPackageDir() {
     if (typeof __dirname !== 'undefined' && __dirname) {
         const currentDirName = basename(__dirname);
@@ -59,11 +60,7 @@ const CC_NATIVE_COMMANDS = new Set([
     'compact',
     'memory',
 ]);
-const SKININTHEGAMEBROS_ONLY_SKILLS = new Set([
-    'remember',
-    'verify',
-    'debug',
-]);
+const SKININTHEGAMEBROS_ONLY_SKILLS = new Set(entitlementManifest.skininthegamebrosOnlySkills.map((skill) => skill.trim().toLowerCase()));
 const DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD = 0.2;
 function toSafeSkillName(name) {
     const normalized = name.trim();
@@ -100,10 +97,18 @@ function readDeepInterviewThresholdFromSettings(path) {
         ? threshold
         : null;
 }
-function getDeepInterviewAmbiguityThreshold() {
-    const profileThreshold = readDeepInterviewThresholdFromSettings(join(getClaudeConfigDir(), 'settings.json'));
-    const projectThreshold = readDeepInterviewThresholdFromSettings(join(process.cwd(), '.claude', 'settings.json'));
-    return projectThreshold ?? profileThreshold ?? DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD;
+function getDeepInterviewAmbiguityThresholdResolution() {
+    const profileSettingsPath = join(getClaudeConfigDir(), 'settings.json');
+    const projectSettingsPath = join(process.cwd(), '.claude', 'settings.json');
+    const profileThreshold = readDeepInterviewThresholdFromSettings(profileSettingsPath);
+    const projectThreshold = readDeepInterviewThresholdFromSettings(projectSettingsPath);
+    if (projectThreshold !== null) {
+        return { threshold: projectThreshold, source: './.claude/settings.json' };
+    }
+    if (profileThreshold !== null) {
+        return { threshold: profileThreshold, source: '[$CLAUDE_CONFIG_DIR|~/.claude]/settings.json' };
+    }
+    return { threshold: DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD, source: 'default' };
 }
 function formatThresholdPercent(threshold) {
     return `${(threshold * 100).toFixed(2).replace(/\.?0+$/, '')}%`;
@@ -141,12 +146,14 @@ function readSkillBodyOverride(skillPath, metadata, fallbackBody) {
     }
 }
 function applyDeepInterviewRuntimeSettings(template) {
-    const threshold = getDeepInterviewAmbiguityThreshold();
+    const { threshold, source } = getDeepInterviewAmbiguityThresholdResolution();
     const percent = formatThresholdPercent(threshold);
     const withResolvedPlaceholders = template
         .replaceAll('<resolvedThreshold>', `${threshold}`)
-        .replaceAll('<resolvedThresholdPercent>', percent);
+        .replaceAll('<resolvedThresholdPercent>', percent)
+        .replaceAll('<resolvedThresholdSource>', source);
     const withRuntimeSettings = withResolvedPlaceholders.includes('3.5. **Load runtime settings**:')
+        || withResolvedPlaceholders.includes('## Phase 0: Resolve Ambiguity Threshold')
         ? withResolvedPlaceholders
         : withResolvedPlaceholders.replace('4. **Initialize state** via `state_write(mode="deep-interview")`:', [
             `3.5. **Load runtime settings** from \`~/.claude/settings.json\` and \`./.claude/settings.json\` before state init (project overrides profile). For this run, use \`ambiguityThreshold = ${threshold}\`.`,
@@ -163,9 +170,13 @@ function applyDeepInterviewRuntimeSettings(template) {
         .replace('(threshold: 20%).', `(threshold: ${percent}).`)
         .replace('ambiguity ≤ 20%', `ambiguity ≤ ${percent}`);
 }
+function normalizeSkillNameForRuntimeRendering(skillName) {
+    return skillName.trim().toLowerCase().replace(/^oh-my-claudecode:/, '').replace(/^omc:/, '');
+}
 export function renderBundledSkillBody(skillName, body) {
+    const normalizedSkillName = normalizeSkillNameForRuntimeRendering(skillName);
     const rewrittenBody = rewriteOmcCliInvocations(body.trim());
-    return skillName === 'deep-interview' || skillName === 'deep-dive'
+    return normalizedSkillName === 'deep-interview' || normalizedSkillName === 'deep-dive'
         ? applyDeepInterviewRuntimeSettings(rewrittenBody)
         : rewrittenBody;
 }
@@ -226,10 +237,12 @@ function loadSkillFromFile(skillPath, skillName) {
  */
 function loadSkillsFromDirectory() {
     if (!existsSync(SKILLS_DIR)) {
+        cachedSkillPaths = new Map();
         return [];
     }
     const skills = [];
     const seenNames = new Set();
+    const skillPaths = new Map();
     try {
         const entries = readdirSync(SKILLS_DIR, { withFileTypes: true })
             .sort((a, b) => {
@@ -244,7 +257,7 @@ function loadSkillsFromDirectory() {
         for (const entry of entries) {
             if (!entry.isDirectory())
                 continue;
-            if (SKININTHEGAMEBROS_ONLY_SKILLS.has(entry.name) && !isSkininthegamebrosUser()) {
+            if (SKININTHEGAMEBROS_ONLY_SKILLS.has(entry.name.toLowerCase()) && !isSkininthegamebrosUser()) {
                 continue;
             }
             const skillPath = join(SKILLS_DIR, entry.name, 'SKILL.md');
@@ -255,6 +268,7 @@ function loadSkillsFromDirectory() {
                     if (seenNames.has(key))
                         continue;
                     seenNames.add(key);
+                    skillPaths.set(key, skillPath);
                     skills.push(skill);
                 }
             }
@@ -262,16 +276,19 @@ function loadSkillsFromDirectory() {
     }
     catch {
         // Return empty array if directory read fails
+        cachedSkillPaths = new Map();
         return [];
     }
+    cachedSkillPaths = skillPaths;
     return skills;
 }
 // Cache loaded skills to avoid repeated file reads
 let cachedSkills = null;
 let cachedSkillsKey = null;
+let cachedSkillPaths = null;
 function getBuiltinSkillsCacheKey() {
     return JSON.stringify({
-        deepInterviewAmbiguityThreshold: getDeepInterviewAmbiguityThreshold(),
+        deepInterviewAmbiguityThreshold: getDeepInterviewAmbiguityThresholdResolution(),
     });
 }
 /**
@@ -295,6 +312,11 @@ export function getBuiltinSkill(name) {
     const skills = createBuiltinSkills();
     return skills.find(s => s.name.toLowerCase() === name.toLowerCase());
 }
+/** Resolve a builtin skill name, including its frontmatter aliases, to its source file. */
+export function getBuiltinSkillPath(name) {
+    createBuiltinSkills();
+    return cachedSkillPaths?.get(name.toLowerCase());
+}
 /**
  * List all builtin skill names
  */
@@ -312,6 +334,7 @@ export function listBuiltinSkillNames(options) {
 export function clearSkillsCache() {
     cachedSkills = null;
     cachedSkillsKey = null;
+    cachedSkillPaths = null;
 }
 /**
  * Get the skills directory path (useful for debugging)
@@ -319,4 +342,3 @@ export function clearSkillsCache() {
 export function getSkillsDir() {
     return SKILLS_DIR;
 }
-//# sourceMappingURL=skills.js.map

@@ -1,7 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { withFileLockSync } from '../lib/file-lock.js';
+import { parseJsonLines } from '../lib/jsonl.js';
+import { getOmcRoot, getProcessSessionId, isLegacyStateMigrationEnabled, resolveSessionStatePaths, validateSessionId, } from '../lib/worktree-paths.js';
 import { truncateToWidth } from '../utils/string-width.js';
 import { canonicalizeWorkers } from '../team/worker-canonicalization.js';
 const DEFAULT_CONFIG = {
@@ -25,9 +27,6 @@ function resolveConfig(config) {
         enabled: config?.enabled ?? DEFAULT_CONFIG.enabled,
     };
 }
-function stateFilePath(directory) {
-    return join(getOmcRoot(directory), 'state', 'mission-state.json');
-}
 function readJsonSafe(path) {
     if (!existsSync(path))
         return null;
@@ -42,22 +41,57 @@ function readJsonLinesSafe(path) {
     if (!existsSync(path))
         return [];
     try {
-        return readFileSync(path, 'utf-8')
-            .split('\n')
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .map((line) => JSON.parse(line));
+        return parseJsonLines(readFileSync(path, 'utf-8'));
     }
     catch {
         return [];
     }
 }
-function writeState(directory, state) {
-    const stateDir = join(getOmcRoot(directory), 'state');
+/**
+ * Perform a one-shot legacy → session-scoped migration when:
+ *   - OMC_MIGRATE_LEGACY_STATE=1 is set, AND
+ *   - the session-scoped file does not yet exist, AND
+ *   - a legacy file exists.
+ * Uses a `.migrating` sentinel + atomic rename for crash safety.
+ * No caller opt-in is exposed — gated solely on the env var because
+ * mission-board callers don't thread a migration flag through the call stack.
+ */
+function maybeMigrateLegacy(paths) {
+    if (!isLegacyStateMigrationEnabled())
+        return;
+    if (!paths.sessionScoped)
+        return;
+    if (existsSync(paths.sessionScoped))
+        return;
+    if (!existsSync(paths.legacy))
+        return;
+    const sentinel = paths.sessionScoped + '.migrating';
+    try {
+        const sessionDir = join(paths.sessionScoped, '..');
+        if (!existsSync(sessionDir)) {
+            mkdirSync(sessionDir, { recursive: true });
+        }
+        copyFileSync(paths.legacy, sentinel);
+        renameSync(sentinel, paths.sessionScoped);
+    }
+    catch {
+        // migration is best-effort; ignore failures so normal write proceeds
+        try {
+            renameSync(sentinel, sentinel + '.failed');
+        }
+        catch { /* ignore */ }
+    }
+}
+function writeState(directory, state, sessionId) {
+    const paths = resolveSessionStatePaths('mission-state', sessionId, directory);
+    const writePath = paths.effectiveWrite;
+    const stateDir = join(writePath, '..');
     if (!existsSync(stateDir)) {
         mkdirSync(stateDir, { recursive: true });
     }
-    atomicWriteJsonSync(stateFilePath(directory), state);
+    withFileLockSync(writePath + '.lock', () => {
+        atomicWriteJsonSync(writePath, state);
+    });
     return state;
 }
 function parseTime(value) {
@@ -136,12 +170,23 @@ function recalcSessionMission(mission) {
     };
     mission.status = deriveSessionStatus(mission);
 }
-export function readMissionBoardState(directory) {
-    return readJsonSafe(stateFilePath(directory));
+export function readMissionBoardState(directory, sessionId) {
+    const effectiveSessionId = sessionId ?? getProcessSessionId();
+    const paths = resolveSessionStatePaths('mission-state', effectiveSessionId, directory);
+    maybeMigrateLegacy(paths);
+    if (effectiveSessionId) {
+        // Session-scoped read: read sessionScoped path EXCLUSIVELY (no legacy fallback).
+        // Legacy fallback would leak missions from a pre-session file into a fresh session
+        // on its first read — the RMW path (read → mutate → write) would then bleed
+        // legacy data into the new session-scoped file.
+        return readJsonSafe(paths.sessionScoped);
+    }
+    return readJsonSafe(paths.effectiveRead);
 }
-export function recordMissionAgentStart(directory, input) {
+export function recordMissionAgentStart(directory, input, sessionId) {
+    const effectiveSessionId = sessionId ?? getProcessSessionId();
     const now = input.at || new Date().toISOString();
-    const state = readMissionBoardState(directory) || { updatedAt: now, missions: [] };
+    const state = readMissionBoardState(directory, effectiveSessionId) || { updatedAt: now, missions: [] };
     const mission = ensureSessionMission(state, input);
     const agentName = sessionAgentName(input.agentType, input.agentId);
     const agent = mission.agents.find((entry) => entry.ownership === input.agentId) || {
@@ -174,11 +219,12 @@ export function recordMissionAgentStart(directory, input) {
     mission.timeline = mission.timeline.slice(-DEFAULT_CONFIG.maxTimelineEvents);
     recalcSessionMission(mission);
     state.updatedAt = now;
-    return writeState(directory, state);
+    return writeState(directory, state, effectiveSessionId);
 }
-export function recordMissionAgentStop(directory, input) {
+export function recordMissionAgentStop(directory, input, sessionId) {
+    const effectiveSessionId = sessionId ?? getProcessSessionId();
     const now = input.at || new Date().toISOString();
-    const state = readMissionBoardState(directory) || { updatedAt: now, missions: [] };
+    const state = readMissionBoardState(directory, effectiveSessionId) || { updatedAt: now, missions: [] };
     const mission = state.missions
         .filter((entry) => entry.source === 'session' && entry.id.startsWith(`session:${input.sessionId}:`))
         .sort((left, right) => parseTime(right.updatedAt) - parseTime(left.updatedAt))[0];
@@ -205,7 +251,7 @@ export function recordMissionAgentStop(directory, input) {
     });
     recalcSessionMission(mission);
     state.updatedAt = now;
-    return writeState(directory, state);
+    return writeState(directory, state, effectiveSessionId);
 }
 function deriveTeamStatus(taskCounts, agents) {
     if (taskCounts.inProgress > 0 || agents.some((agent) => agent.status === 'running')) {
@@ -366,21 +412,99 @@ function mergeMissions(previous, teamMissions, config) {
     })
         .slice(0, config.maxMissions);
 }
-export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG) {
-    const config = resolveConfig(rawConfig);
-    const previous = readMissionBoardState(directory);
+function collectTeamMissions(directory, config) {
     const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
-    const teamMissions = existsSync(teamsRoot)
+    return existsSync(teamsRoot)
         ? readdirSync(teamsRoot, { withFileTypes: true })
             .filter((entry) => entry.isDirectory())
             .map((entry) => collectTeamMission(join(teamsRoot, entry.name), entry.name, config))
             .filter((mission) => Boolean(mission))
         : [];
+}
+/**
+ * Build a team-only board view without reading or persisting session snapshots.
+ * Used by readers that have no session ids to aggregate.
+ */
+export function discoverTeamMissionBoardState(directory, rawConfig = DEFAULT_CONFIG) {
+    const config = resolveConfig(rawConfig);
+    return mergeMissionBoardStates([{ updatedAt: new Date().toISOString(), missions: collectTeamMissions(directory, config) }], config);
+}
+export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
+    const effectiveSessionId = sessionId ?? getProcessSessionId();
+    const config = resolveConfig(rawConfig);
+    const previous = readMissionBoardState(directory, effectiveSessionId);
+    const teamMissions = collectTeamMissions(directory, config);
     const state = {
         updatedAt: new Date().toISOString(),
         missions: mergeMissions(previous, teamMissions, config),
     };
-    return writeState(directory, state);
+    return writeState(directory, state, effectiveSessionId);
+}
+/**
+ * List session ids that have a persisted mission board state, newest first.
+ *
+ * Process-scoped ids (`pid-<pid>-<timestamp>`) are excluded. Those come from
+ * `getProcessSessionId()`, which mints a fresh id per process, so their
+ * directories are per-process scratch files that never name a [CC] session.
+ */
+export function listMissionBoardSessionIds(directory) {
+    const sessionsRoot = join(getOmcRoot(directory), 'state', 'sessions');
+    if (!existsSync(sessionsRoot))
+        return [];
+    const sessions = [];
+    for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('pid-'))
+            continue;
+        try {
+            validateSessionId(entry.name);
+        }
+        catch {
+            // Ignore malformed directories rather than letting one break aggregation.
+            continue;
+        }
+        const file = join(sessionsRoot, entry.name, 'mission-state.json');
+        try {
+            sessions.push({ sessionId: entry.name, updatedAt: statSync(file).mtimeMs });
+        }
+        catch {
+            // No persisted mission state for this session (or it was removed mid-scan).
+        }
+    }
+    return sessions
+        .sort((left, right) => right.updatedAt - left.updatedAt)
+        .map((entry) => entry.sessionId);
+}
+/**
+ * Merge per-session mission board snapshots into a single view.
+ *
+ * Mission ids are already session-scoped (`session:<sessionId>:<parentMode>`), so
+ * concatenating them is lossless and no cross-session dedupe is needed. Completed
+ * missions older than `persistCompletedForMinutes` are dropped so snapshots from
+ * long-finished sessions do not linger on the board.
+ */
+export function mergeMissionBoardStates(states, rawConfig = DEFAULT_CONFIG) {
+    const config = resolveConfig(rawConfig);
+    const cutoff = Date.now() - (config.persistCompletedForMinutes * 60_000);
+    const byId = new Map();
+    for (const state of states) {
+        for (const mission of state.missions) {
+            if (mission.status === 'done' && parseTime(mission.updatedAt) < cutoff)
+                continue;
+            const existing = byId.get(mission.id);
+            if (!existing || parseTime(mission.updatedAt) >= parseTime(existing.updatedAt)) {
+                byId.set(mission.id, mission);
+            }
+        }
+    }
+    const missions = [...byId.values()]
+        .sort((left, right) => {
+        const statusDelta = STATUS_ORDER[left.status] - STATUS_ORDER[right.status];
+        if (statusDelta !== 0)
+            return statusDelta;
+        return parseTime(right.updatedAt) - parseTime(left.updatedAt);
+    })
+        .slice(0, config.maxMissions);
+    return { updatedAt: new Date().toISOString(), missions };
 }
 export function renderMissionBoard(state, rawConfig = DEFAULT_CONFIG) {
     if (!state || !Array.isArray(state.missions) || state.missions.length === 0)
@@ -423,4 +547,3 @@ export function renderMissionBoard(state, rawConfig = DEFAULT_CONFIG) {
     }
     return lines;
 }
-//# sourceMappingURL=mission-board.js.map

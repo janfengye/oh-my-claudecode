@@ -12,6 +12,8 @@ import { join } from 'path';
 
 import { registerBeadsContext } from '../beads-context/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { normalizeHooksDataForPlatform } from '../../../scripts/lib/hook-command-normalizer.mjs';
 
 // ============================================================================
 // Types
@@ -127,21 +129,18 @@ export function setEnvironmentVariables(): string[] {
 }
 
 /**
- * On Windows, replace sh+find-node.sh hook invocations with direct node calls.
+ * On Windows, rewrite hook invocations to `command: node` plus `args`.
  *
- * The sh->find-node.sh->node chain introduced in v4.3.4 (issue #892) is only
- * needed on Unix where nvm/fnm may not expose `node` on PATH in non-interactive
- * shells.  On Windows (MSYS2 / Git Bash) the same chain triggers Claude Code UI
- * bug #17088, which mislabels every successful hook as an error.
+ * The sh->find-node.sh->node chain (v4.3.4, issue #892) is only needed on
+ * Unix, where nvm/fnm may not expose `node` on PATH. On Windows that chain
+ * triggers Claude Code UI bug #17088. The later shell string
+ * `node "${CLAUDE_PLUGIN_ROOT}"/scripts/run.cjs ...` avoids #17088 and still
+ * breaks under PowerShell: the shell splits the quoted root from `/scripts`,
+ * and Node loads the plugin directory. Exec form spawns `node` with each
+ * path as one argument and no shell (#4042, Grok on Windows).
  *
- * This function reads the plugin's hooks.json and rewrites every command of the
- * form:
- *   sh "${CLAUDE_PLUGIN_ROOT}/scripts/find-node.sh" "${CLAUDE_PLUGIN_ROOT}/scripts/X.mjs" [args]
- * to:
- *   node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/X.mjs [args]
- *
- * The file is only written when at least one command was actually changed, so
- * the function is safe to call on every init (idempotent after first patch).
+ * Input may be find-node.sh, the split shell string, or exec form. Exec form
+ * is left unchanged. The file is written only when a command changed.
  */
 export function patchHooksJsonForWindows(pluginRoot: string): void {
   const hooksJsonPath = join(pluginRoot, 'hooks', 'hooks.json');
@@ -149,32 +148,9 @@ export function patchHooksJsonForWindows(pluginRoot: string): void {
 
   try {
     const content = readFileSync(hooksJsonPath, 'utf-8');
-    const data = JSON.parse(content) as {
-      hooks?: Record<string, Array<{ hooks?: Array<{ command?: string }> }>>;
-    };
-
-    // Matches: sh "${CLAUDE_PLUGIN_ROOT}/scripts/find-node.sh" "${CLAUDE_PLUGIN_ROOT}/scripts/X.mjs" [optional args]
-    const pattern =
-      /^sh "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/find-node\.sh" "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/([^"]+)"(.*)$/;
-
-    let patched = false;
-    for (const groups of Object.values(data.hooks ?? {})) {
-      for (const group of groups) {
-        for (const hook of group.hooks ?? []) {
-          if (typeof hook.command === 'string') {
-            const m = hook.command.match(pattern);
-            if (m) {
-              hook.command = `node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/${m[1]}${m[2]}`;
-              patched = true;
-            }
-          }
-        }
-      }
-    }
-
-    if (patched) {
-      writeFileSync(hooksJsonPath, JSON.stringify(data, null, 2) + '\n');
-    }
+    const data = JSON.parse(content) as { hooks?: Record<string, unknown[]> };
+    if (!normalizeHooksDataForPlatform(data, 'win32')) return;
+    writeFileSync(hooksJsonPath, JSON.stringify(data, null, 2) + '\n');
   } catch {
     // Non-fatal: hooks.json patching is best-effort
   }
@@ -194,7 +170,7 @@ export function patchHooksJsonForWindows(pluginRoot: string): void {
  */
 export function ensureStdinSymlink(pluginRoot: string): void {
   const libDstDir = join(getClaudeConfigDir(), 'hooks/lib');
-  const libSrc = join(pluginRoot, 'templates/hooks/lib');
+  const libSrc = join(pluginRoot, 'scripts/lib');
   const stdinSrc = join(libSrc, 'stdin.mjs');
   const stdinDst = join(libDstDir, 'stdin.mjs');
 
@@ -345,7 +321,7 @@ export async function processSetupInit(input: SetupInput): Promise<HookOutput> {
  * Prune old state files from .omc/state directory
  */
 export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAULT_STATE_MAX_AGE_DAYS): number {
-  const stateDir = join(directory, '.omc/state');
+  const stateDir = join(getOmcRoot(directory), 'state');
   if (!existsSync(stateDir)) {
     return 0;
   }
@@ -408,7 +384,7 @@ export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAU
  * Clean up orphaned state files (state files without corresponding active sessions)
  */
 export function cleanupOrphanedState(directory: string): number {
-  const stateDir = join(directory, '.omc/state');
+  const stateDir = join(getOmcRoot(directory), 'state');
   if (!existsSync(stateDir)) {
     return 0;
   }

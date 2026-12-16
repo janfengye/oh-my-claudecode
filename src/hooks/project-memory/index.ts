@@ -10,6 +10,7 @@ import {
   loadProjectMemory,
   saveProjectMemory,
   shouldRescan,
+  withProjectMemoryLock,
 } from "./storage.js";
 import { detectProjectEnvironment } from "./detector.js";
 import { formatContextSummary } from "./formatter.js";
@@ -27,9 +28,9 @@ function applyRescanMerge(
 ): ProjectMemory {
   const merged: ProjectMemory = {
     ...detected,
-    customNotes: existing.customNotes,
-    userDirectives: existing.userDirectives,
-    hotPaths: existing.hotPaths,
+    customNotes: Array.isArray(existing.customNotes) ? existing.customNotes : [],
+    userDirectives: Array.isArray(existing.userDirectives) ? existing.userDirectives : [],
+    hotPaths: Array.isArray(existing.hotPaths) ? existing.hotPaths : [],
   };
   for (const key of Object.keys(existing)) {
     if (!(key in merged)) {
@@ -52,6 +53,7 @@ const MAX_SESSIONS = 100;
 export async function registerProjectMemoryContext(
   sessionId: string,
   workingDirectory: string,
+  deadline = Infinity,
 ): Promise<boolean> {
   const projectRoot = findProjectRoot(workingDirectory);
   if (!projectRoot) {
@@ -80,10 +82,25 @@ export async function registerProjectMemoryContext(
     let memory = await loadProjectMemory(projectRoot);
 
     if (!memory || shouldRescan(memory)) {
+      if (Date.now() >= deadline) return false;
       const existing = memory;
       const detected = await detectProjectEnvironment(projectRoot);
-      memory = existing ? applyRescanMerge(detected, existing) : detected;
-      await saveProjectMemory(projectRoot, memory);
+      if (Date.now() >= deadline) return false;
+      // Detection is slow, so a locked writer (addCustomNote,
+      // learnFromToolOutput) may persist user data after the read above.
+      // Re-read the latest state and publish under the same lock those
+      // writers use, instead of overwriting their writes with the stale
+      // snapshot.
+      memory = await withProjectMemoryLock(projectRoot, async () => {
+        if (Date.now() >= deadline) return null;
+        const latest = await loadProjectMemory(projectRoot);
+        if (Date.now() >= deadline) return null;
+        const base = latest ?? existing;
+        const merged = base ? applyRescanMerge(detected, base) : detected;
+        await saveProjectMemory(projectRoot, merged);
+        return merged;
+      });
+      if (!memory) return false;
     }
 
     const content = formatContextSummary(memory, {
@@ -125,8 +142,15 @@ export async function rescanProjectEnvironment(
 ): Promise<void> {
   const existing = await loadProjectMemory(projectRoot);
   const detected = await detectProjectEnvironment(projectRoot);
-  const memory = existing ? applyRescanMerge(detected, existing) : detected;
-  await saveProjectMemory(projectRoot, memory);
+  // Same concurrency contract as registerProjectMemoryContext: detection runs
+  // unlocked, but the merge-and-save must re-read the latest state under the
+  // lock so concurrent locked writes survive.
+  await withProjectMemoryLock(projectRoot, async () => {
+    const latest = await loadProjectMemory(projectRoot);
+    const base = latest ?? existing;
+    const memory = base ? applyRescanMerge(detected, base) : detected;
+    await saveProjectMemory(projectRoot, memory);
+  });
 }
 
 function getScopeKey(projectRoot: string, workingDirectory: string): string {

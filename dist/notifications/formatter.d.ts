@@ -10,11 +10,6 @@ import type { NotificationPayload } from "./types.js";
  */
 export declare function formatSessionStart(payload: NotificationPayload): string;
 /**
- * Format session-stop notification message.
- * Sent when persistent mode blocks a stop (mode is still active).
- */
-export declare function formatSessionStop(payload: NotificationPayload): string;
-/**
  * Format session-end notification message.
  * Full summary with duration, agents, modes, and context.
  */
@@ -38,6 +33,11 @@ export declare function parseTmuxTail(raw: string, maxLines?: number): string;
  */
 export declare function formatAgentCall(payload: NotificationPayload): string;
 /**
+ * Format approval-request notification message.
+ * Notifies the user that a graph run is paused on a human approval gate.
+ */
+export declare function formatApprovalRequest(payload: NotificationPayload): string;
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -47,4 +47,3 @@ export declare function formatAskUserQuestion(payload: NotificationPayload): str
  * Returns a markdown-formatted string suitable for Discord/Telegram.
  */
 export declare function formatNotification(payload: NotificationPayload): string;
-//# sourceMappingURL=formatter.d.ts.map

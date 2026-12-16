@@ -16,6 +16,8 @@ export interface TscResult {
     diagnostics: TscDiagnostic[];
     errorCount: number;
     warningCount: number;
+    /** Raw compiler or invocation failure when no file-position diagnostic is available. */
+    error?: string;
 }
 /**
  * Run TypeScript compiler diagnostics on a directory
@@ -23,4 +25,3 @@ export interface TscResult {
  * @returns Result with diagnostics, error count, and warning count
  */
 export declare function runTscDiagnostics(directory: string): TscResult;
-//# sourceMappingURL=tsc-runner.d.ts.map

@@ -6,7 +6,9 @@
  * Intercepts Stop events to automatically delegate recently modified source files
  * to the code-simplifier agent for cleanup and simplification.
  *
- * Opt-in via ~/.omc/config.json: { "codeSimplifier": { "enabled": true } }
+ * Opt-in via the global OMC config.json: { "codeSimplifier": { "enabled": true } }
+ * ($OMC_HOME/config.json, else ${XDG_CONFIG_HOME:-~/.config}/omc/config.json on
+ * Linux/Unix, with legacy ~/.omc/config.json as the fallback)
  * Default: disabled (must explicitly opt in)
  */
 
@@ -19,12 +21,28 @@ import {
 } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { readStdin } from './lib/stdin.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
+import { jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
+import { loadContextText } from './lib/context-text-loader.mjs';
 
+// Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): file names from git are escaped, not cleaned, only when the switch is on.
+let contextText = null;
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs'];
 const DEFAULT_MAX_FILES = 10;
 const MARKER_FILENAME = 'code-simplifier-triggered.marker';
+const SIMPLIFIER_TRIGGER_QUESTIONS = JEV_POINTS['simplifier-trigger'].variants.script.questionSets[0];
+
+// OMC_JEV_SIMPLIFIER_APPLY=1 lets an active `simplifier-trigger` answer skip the reminder
+// when the probability of "yes" is below this value. Off by default.
+const SIMPLIFIER_SKIP_BELOW = 0.5;
+
+function isSimplifierApplyEnabled(env = process.env) {
+  return ['1', 'true'].includes(String(env.OMC_JEV_SIMPLIFIER_APPLY ?? '').trim().toLowerCase());
+}
 
 function readJsonFile(filePath) {
   try {
@@ -35,8 +53,28 @@ function readJsonFile(filePath) {
   }
 }
 
+// Mirrors src/utils/paths.ts:getGlobalOmcConfigCandidates('config.json'):
+// OMC_HOME alone when set; otherwise the XDG config root on Linux/Unix, then
+// the legacy ~/.omc fallback. The first file that exists wins.
+function getGlobalOmcConfigCandidates() {
+  const explicitRoot = process.env.OMC_HOME?.trim();
+  if (explicitRoot) return [join(explicitRoot, 'config.json')];
+
+  const home = process.platform === 'win32'
+    ? process.env.USERPROFILE || process.env.HOME || homedir()
+    : process.env.HOME || homedir();
+  const legacy = join(home, '.omc', 'config.json');
+  if (process.platform === 'win32' || process.platform === 'darwin') return [legacy];
+
+  const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return [...new Set([join(configHome, 'omc', 'config.json'), legacy])];
+}
+
 function readOmcConfig() {
-  return readJsonFile(join(homedir(), '.omc', 'config.json'));
+  for (const configPath of getGlobalOmcConfigCandidates()) {
+    if (existsSync(configPath)) return readJsonFile(configPath);
+  }
+  return null;
 }
 
 function isEnabled(config) {
@@ -45,11 +83,12 @@ function isEnabled(config) {
 
 function getModifiedFiles(cwd, extensions, maxFiles) {
   try {
-    const output = execSync('git diff HEAD --name-only', {
+    const output = execFileSync('git', ['diff', 'HEAD', '--name-only'], {
       cwd,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5000,
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+      windowsHide: true,
     });
 
     return output
@@ -64,15 +103,23 @@ function getModifiedFiles(cwd, extensions, maxFiles) {
 }
 
 function buildMessage(files) {
-  const fileList = files.map((f) => `  - ${f}`).join('\n');
-  const fileArgs = files.join('\\n');
+  // With the text cleaning switch on, a name that contains a character the cleaning removes is written as a double-quoted
+  // JSON string with \uXXXX escapes; every other name stays exactly as git printed it. A cleaned name would point the
+  // simplifier at a file that does not exist.
+  const shown = contextText ? files.map((f) => contextText.escapeIdentifier(f)) : files;
+  const escaped = shown.some((f, index) => f !== files[index]);
+  const decodeRule = 'a name in double quotes is a JSON string: its \\uXXXX escapes stand for characters that are not shown; decode them to get the exact name';
+  const escapedNote = escaped ? `Note: ${decodeRule}.\n\n` : '';
+  const fileList = shown.map((f) => `  - ${f}`).join('\n');
+  const fileArgs = shown.join('\\n');
   return (
     `[CODE SIMPLIFIER] Recently modified files detected. Delegate to the ` +
     `code-simplifier agent to simplify the following files for clarity, ` +
     `consistency, and maintainability (without changing behavior):\n\n` +
     `${fileList}\n\n` +
+    escapedNote +
     `Use: Task(subagent_type="oh-my-claudecode:code-simplifier", ` +
-    `prompt="Simplify the recently modified files:\\n${fileArgs}")`
+    `prompt="Simplify the recently modified files${escaped ? ` (${decodeRule})` : ''}:\\n${fileArgs}")`
   );
 }
 
@@ -86,9 +133,12 @@ async function main() {
       process.stdout.write(JSON.stringify({ continue: true }) + '\n');
       return;
     }
+    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
+    contextText = await loadContextText();
 
     const cwd = data.cwd || data.directory || process.cwd();
-    const stateDir = join(cwd, '.omc', 'state');
+    await setJevHookContext(data);
+    const stateDir = join(await resolveOmcStateRoot(cwd), 'state');
     const config = readOmcConfig();
 
     if (!isEnabled(config)) {
@@ -118,6 +168,29 @@ async function main() {
       return;
     }
 
+    const jevResult = recordJevShadow({
+      point: 'simplifier-trigger',
+      state: { ...jevStateIds({ cwd }), files, source: 'code-simplifier-stop' },
+      questions: SIMPLIFIER_TRIGGER_QUESTIONS,
+      heuristic: true,
+      permissionMode: data.permission_mode,
+      // The answer is read only with OMC_JEV_SIMPLIFIER_APPLY; without it the Stop does not wait for it.
+      waitForAnswer: isSimplifierApplyEnabled(),
+    });
+
+    // OMC_JEV_SIMPLIFIER_APPLY=1: an active answer below SIMPLIFIER_SKIP_BELOW skips the reminder.
+    // No trigger marker is written, so the next Stop asks again while the files stay modified.
+    if (isSimplifierApplyEnabled()) {
+      const noul = jevNoulOf(jevResult, 'simplification_worthy');
+      if (noul !== undefined && noul < SIMPLIFIER_SKIP_BELOW) {
+        recordJevApplied('simplifier-trigger', {
+          action: { from: 'remind', to: 'skip', noul },
+        });
+        process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+        return;
+      }
+    }
+
     // Write trigger marker to prevent re-triggering within this turn cycle
     try {
       if (!existsSync(stateDir)) {
@@ -129,7 +202,7 @@ async function main() {
     }
 
     process.stdout.write(
-      JSON.stringify({ continue: false, decision: 'block', reason: buildMessage(files) }) + '\n',
+      JSON.stringify({ decision: 'block', reason: buildMessage(files) }) + '\n',
     );
   } catch (error) {
     try {

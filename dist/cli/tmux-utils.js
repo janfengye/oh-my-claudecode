@@ -6,28 +6,52 @@ import { exec, execFile, execFileSync, execSync, spawnSync, } from 'child_proces
 import { basename, isAbsolute, win32 as win32Path } from 'path';
 import { promisify } from 'util';
 export function tmuxEnv() {
-    const { TMUX: _, ...env } = process.env;
+    // Strip both TMUX (real tmux) and PSMUX_SESSION (psmux's drop-in tmux on
+    // native Windows). psmux gates `new-session -d` nesting on PSMUX_SESSION,
+    // not TMUX, so dropping only TMUX leaves psmux silently no-op'ing detached
+    // session creation. See issue #3265.
+    const { TMUX: _, PSMUX_SESSION: __, ...env } = process.env;
     return env;
 }
 function resolveEnv(opts) {
     return opts?.stripTmux ? tmuxEnv() : process.env;
 }
 function isUnixLikeOnWindows() {
-    return process.platform === 'win32' &&
-        !!(process.env.MSYSTEM || process.env.MINGW_PREFIX);
+    if (process.platform !== 'win32')
+        return false;
+    // MSYSTEM is the discriminator exported by MSYS2 shells. SYSTEM is a
+    // Windows system variable and must not make a real POSIX tmux look native.
+    return Boolean(process.env.MSYSTEM?.trim() || process.env.MINGW_PREFIX?.trim());
 }
 export function isNativeWindowsShell() {
     return process.platform === 'win32' && !isUnixLikeOnWindows();
 }
-function quoteForCmd(arg) {
+export function quoteForCmd(arg) {
+    assertSafeCmdValue(arg);
     if (arg.length === 0)
         return '""';
     if (!/[\s"%^&|<>()]/.test(arg))
         return arg;
     return `"${arg.replace(/(["%])/g, '$1$1')}"`;
 }
-function escapeForCmdSet(value) {
-    return value.replace(/"/g, '""');
+export function escapeForCmdSet(value) {
+    assertSafeCmdValue(value);
+    // The set command is embedded in a command string which is then wrapped in
+    // a second cmd /c invocation. Percent signs therefore need one escaping
+    // layer here, in addition to quoteForCmd's outer layer.
+    return value.replace(/%/g, '%%').replace(/"/g, '""');
+}
+function assertSafeCmdValue(value) {
+    if (/[\0\r\n]/.test(value)) {
+        throw new Error('Native Windows tmux command values cannot contain NUL, CR, or LF characters');
+    }
+}
+// -u keeps -p/-F output locale-independent: a non-UTF-8 tmux client prints tabs as '_'.
+function tmuxGlobalArgs() {
+    return process.platform === 'win32' ? [] : ['-u'];
+}
+function tmuxShellCommand(command) {
+    return ['tmux', ...tmuxGlobalArgs(), command].join(' ');
 }
 function resolveTmuxInvocation(args) {
     const resolvedBinary = resolveTmuxBinaryPath();
@@ -41,7 +65,7 @@ function resolveTmuxInvocation(args) {
     }
     return {
         command: resolvedBinary,
-        args,
+        args: [...tmuxGlobalArgs(), ...args],
     };
 }
 export function tmuxExec(args, opts) {
@@ -59,11 +83,11 @@ export async function tmuxExecAsync(args, opts) {
 }
 export function tmuxShell(command, opts) {
     const { stripTmux: _, ...execOpts } = opts ?? {};
-    return execSync(`tmux ${command}`, { encoding: 'utf-8', ...execOpts, env: resolveEnv(opts) });
+    return execSync(tmuxShellCommand(command), { encoding: 'utf-8', ...execOpts, env: resolveEnv(opts) });
 }
 export async function tmuxShellAsync(command, opts) {
     const { stripTmux: _, timeout, ...rest } = opts ?? {};
-    return promisify(exec)(`tmux ${command}`, {
+    return promisify(exec)(tmuxShellCommand(command), {
         encoding: 'utf-8', env: resolveEnv(opts),
         ...(timeout !== undefined ? { timeout } : {}), ...rest,
     });
@@ -74,7 +98,7 @@ export function tmuxSpawn(args, opts) {
     return spawnSync(invocation.command, invocation.args, { encoding: 'utf-8', ...spawnOpts, env: resolveEnv(opts) });
 }
 export async function tmuxCmdAsync(args, opts) {
-    if (args.some(a => a.includes('#{'))) {
+    if (args.some(a => a.includes('#{')) && process.platform !== 'win32') {
         const escaped = args.map(a => "'" + a.replace(/'/g, "'\\''") + "'").join(' ');
         return tmuxShellAsync(escaped, opts);
     }
@@ -132,10 +156,20 @@ export function isTmuxAvailable() {
  */
 export function isClaudeAvailable() {
     try {
-        execFileSync('claude', ['--version'], {
-            stdio: 'ignore',
-            shell: process.platform === 'win32',
-        });
+        if (process.platform === 'win32') {
+            const comspec = process.env.COMSPEC || 'cmd.exe';
+            const commandLine = ['claude', '--version'].map(quoteForCmd).join(' ');
+            const result = spawnSync(comspec, ['/d', '/s', '/c', commandLine], {
+                stdio: 'ignore',
+                windowsVerbatimArguments: true,
+            });
+            return result.status === 0;
+        }
+        else {
+            execFileSync('claude', ['--version'], {
+                stdio: 'ignore',
+            });
+        }
         return true;
     }
     catch {
@@ -180,6 +214,7 @@ export function buildTmuxSessionName(cwd) {
             cwd,
             encoding: 'utf-8',
             stdio: ['ignore', 'pipe', 'ignore'],
+            windowsHide: true,
         }).trim();
         if (branch) {
             branchToken = sanitizeTmuxToken(branch);
@@ -337,4 +372,3 @@ export function killTmuxPane(paneId) {
         // Pane may already be gone; ignore
     }
 }
-//# sourceMappingURL=tmux-utils.js.map

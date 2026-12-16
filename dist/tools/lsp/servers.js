@@ -5,19 +5,81 @@
  * Supports auto-detection and installation hints.
  */
 import { spawnSync } from 'child_process';
-import { existsSync } from 'fs';
-import { extname, isAbsolute } from 'path';
+import { existsSync, readFileSync } from 'fs';
+import { dirname, extname, isAbsolute, join, parse, resolve } from 'path';
+const TYPESCRIPT_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
+const TYPESCRIPT_CLASSIC_SERVER = {
+    name: 'TypeScript Language Server',
+    command: 'typescript-language-server',
+    args: ['--stdio'],
+    extensions: TYPESCRIPT_EXTENSIONS,
+    installHint: 'npm install -g typescript-language-server typescript'
+};
+function getTypeScriptNativeBin(packageRoot) {
+    const packageNodeModules = dirname(packageRoot);
+    const workspaceRoot = dirname(packageNodeModules);
+    const executable = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
+    return join(workspaceRoot, 'node_modules', '.bin', executable);
+}
+export function findTypeScriptPackageRoot(workspaceRoot) {
+    let dir = resolve(workspaceRoot);
+    while (true) {
+        const packageJsonPath = join(dir, 'node_modules', 'typescript', 'package.json');
+        if (existsSync(packageJsonPath)) {
+            return dirname(packageJsonPath);
+        }
+        const parsed = parse(dir);
+        if (parsed.root === dir) {
+            return null;
+        }
+        dir = dirname(dir);
+    }
+}
+function readTypeScriptMajorVersion(packageRoot) {
+    try {
+        const packageJson = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
+        if (typeof packageJson.version !== 'string') {
+            return null;
+        }
+        const major = Number.parseInt(packageJson.version.split('.')[0] ?? '', 10);
+        return Number.isNaN(major) ? null : major;
+    }
+    catch {
+        return null;
+    }
+}
+function shouldUseNativeTypeScriptServer(packageRoot) {
+    const majorVersion = readTypeScriptMajorVersion(packageRoot);
+    if (majorVersion !== null && majorVersion >= 7) {
+        return true;
+    }
+    if (existsSync(join(packageRoot, 'lib', 'getExePath.js'))) {
+        return true;
+    }
+    return !existsSync(join(packageRoot, 'lib', 'tsserver.js'));
+}
+export function getTypeScriptServerForWorkspace(workspaceRoot) {
+    const packageRoot = findTypeScriptPackageRoot(workspaceRoot);
+    if (!packageRoot || !shouldUseNativeTypeScriptServer(packageRoot)) {
+        return TYPESCRIPT_CLASSIC_SERVER;
+    }
+    const localTsc = getTypeScriptNativeBin(packageRoot);
+    if (!existsSync(localTsc)) {
+        return TYPESCRIPT_CLASSIC_SERVER;
+    }
+    return {
+        name: 'TypeScript 7 Native Language Server (typescript-go)',
+        command: localTsc,
+        args: ['--lsp', '--stdio'],
+        extensions: TYPESCRIPT_EXTENSIONS,
+        installHint: 'Install TypeScript 7 locally so node_modules/.bin/tsc is available'
+    };
+}
 /**
  * Known LSP servers and their configurations
  */
 export const LSP_SERVERS = {
-    typescript: {
-        name: 'TypeScript Language Server',
-        command: 'typescript-language-server',
-        args: ['--stdio'],
-        extensions: ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'],
-        installHint: 'npm install -g typescript-language-server typescript'
-    },
+    typescript: TYPESCRIPT_CLASSIC_SERVER,
     python: {
         name: 'Python Language Server (ty)',
         command: 'ty',
@@ -73,6 +135,13 @@ export const LSP_SERVERS = {
         args: ['--stdio'],
         extensions: ['.css', '.scss', '.less'],
         installHint: 'npm install -g vscode-langservers-extracted'
+    },
+    vue: {
+        name: 'Vue Language Server (Volar)',
+        command: 'vue-language-server',
+        args: ['--stdio'],
+        extensions: ['.vue'],
+        installHint: 'npm install -g @vue/language-server'
     },
     yaml: {
         name: 'YAML Language Server',
@@ -146,6 +215,19 @@ export const LSP_SERVERS = {
         installHint: 'Download from https://github.com/chipsalliance/verible/releases'
     }
 };
+const BASEDPYRIGHT_SERVER = {
+    name: 'Python Language Server (basedpyright)',
+    command: 'basedpyright-langserver',
+    args: ['--stdio'],
+    extensions: ['.py', '.pyw'],
+    installHint: 'uv tool install basedpyright'
+};
+/** Resolve the supported Python language server. Only exact basedpyright opts in. */
+export function resolvePythonServer() {
+    return process.env.OMC_PYTHON_LSP === 'basedpyright'
+        ? BASEDPYRIGHT_SERVER
+        : LSP_SERVERS.python;
+}
 /**
  * Check if a command exists in PATH
  */
@@ -153,17 +235,22 @@ export function commandExists(command) {
     if (isAbsolute(command))
         return existsSync(command);
     const checkCommand = process.platform === 'win32' ? 'where' : 'which';
-    const result = spawnSync(checkCommand, [command], { stdio: 'ignore' });
+    const result = spawnSync(checkCommand, [command], { stdio: 'ignore', windowsHide: true });
     return result.status === 0;
 }
 /**
- * Get the LSP server config for a file based on its extension
+ * Get the LSP server config for a file based on its extension.
+ * When workspaceRoot is provided, TypeScript files prefer a project-local
+ * native TypeScript 7 language server (`tsc --lsp --stdio`) when available.
  */
-export function getServerForFile(filePath) {
+export function getServerForFile(filePath, workspaceRoot) {
     const ext = extname(filePath).toLowerCase();
-    for (const [_, config] of Object.entries(LSP_SERVERS)) {
+    if (TYPESCRIPT_EXTENSIONS.includes(ext) && workspaceRoot) {
+        return getTypeScriptServerForWorkspace(workspaceRoot);
+    }
+    for (const [key, config] of Object.entries(LSP_SERVERS)) {
         if (config.extensions.includes(ext)) {
-            return config;
+            return key === 'python' ? resolvePythonServer() : config;
         }
     }
     return null;
@@ -172,10 +259,13 @@ export function getServerForFile(filePath) {
  * Get all available servers (installed and not installed)
  */
 export function getAllServers() {
-    return Object.values(LSP_SERVERS).map(config => ({
-        ...config,
-        installed: commandExists(config.command)
-    }));
+    return Object.values(LSP_SERVERS).map(config => {
+        const selectedConfig = config === LSP_SERVERS.python ? resolvePythonServer() : config;
+        return {
+            ...selectedConfig,
+            installed: commandExists(selectedConfig.command)
+        };
+    });
 }
 /**
  * Get the appropriate server for a language
@@ -200,6 +290,7 @@ export function getServerForLanguage(language) {
         'css': 'css',
         'scss': 'css',
         'less': 'css',
+        'vue': 'vue',
         'yaml': 'yaml',
         'php': 'php',
         'phtml': 'php',
@@ -230,8 +321,7 @@ export function getServerForLanguage(language) {
     };
     const serverKey = langMap[language.toLowerCase()];
     if (serverKey && LSP_SERVERS[serverKey]) {
-        return LSP_SERVERS[serverKey];
+        return serverKey === 'python' ? resolvePythonServer() : LSP_SERVERS[serverKey];
     }
     return null;
 }
-//# sourceMappingURL=servers.js.map

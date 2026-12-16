@@ -46,6 +46,20 @@ This skill can be bounded to an explicit file list or changed-file scope when th
 - Preserve the same regression-safe workflow even when the scope is a short file list
 - Do not silently expand a changed-file scope into broader cleanup work unless the user explicitly asks for it
 
+## Branch-Delta Focus
+
+When invoked on a branch (the usual case for review-driven cleanup), the
+default surface is the slop **this branch introduced**, not the whole repo:
+
+- Diff the branch against its base: the PR's base branch, else the branch
+  this one was cut from, else the repository's default branch.
+- Include uncommitted changes in the surface.
+- Clean only what the diff touches unless the user explicitly widens the
+  scope — pre-existing slop outside the delta is reported, not edited.
+
+This bounds the pass to work whose review context is already open, and keeps
+unrelated legacy cleanup from riding in under an anti-slop flag.
+
 ## Ralph Integration
 
 Ralph can invoke this skill as a bounded post-review cleanup pass.
@@ -126,6 +140,14 @@ Use these as review prompts, not absolute bans. Keep intentional brand, accessib
    - **Simplifications**
    - **Behavior lock / verification run**
    - **Remaining risks**
+
+## Fallback Findings
+
+During any pass, keep a separate inventory of code that masks an error instead of fixing it:
+
+- **Masking fallback slop**: catch-and-suppress handlers, blanket try/catch, silently swallowed errors, default returns that hide failures, and workarounds ("skip this step", "retry until it passes") standing in for the root-cause fix. Intentional fail-open is not slop only when it has all three: a comment stating the reason, a logged signal, and a bounded scope; flag silent suppression that lacks any one of them.
+- Prefer the root-cause fix over any workaround; when a fallback is genuinely required, it must say so in a comment and must not silence the failure signal.
+- List them under **Fallback Findings** in the evidence-dense report (step 6): file:line, why it masks the failure, and the root cause to fix instead.
 
 ## Usage
 

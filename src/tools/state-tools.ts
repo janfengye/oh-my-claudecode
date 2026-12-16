@@ -4,26 +4,47 @@
  * Provides tools for reading, writing, and managing mode state files.
  * All paths are validated to stay within the worktree boundary.
  */
-
 import { z } from 'zod';
-import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { createHash } from 'crypto';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
+import { homedir } from 'os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import {
   resolveStatePath,
   ensureOmcDir,
-  validateWorkingDirectory,
+  resolveStateWorkingDirectory,
+  isSensitiveStateLocation,
+  probeGitTopLevel,
   resolveSessionStatePath,
+  resolveSessionStatePaths,
   ensureSessionStateDir,
   listSessionIds,
   validateSessionId,
   getOmcRoot,
+  findGitMetadataDir,
+  withWorktreePathRenderScope,
+  OmcPaths,
 } from '../lib/worktree-paths.js';
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { resolveSessionId } from '../lib/session-id.js';
 import { validatePayload } from '../lib/payload-limits.js';
 import {
   canClearStateForSession,
   findCompletedSessionStateFiles,
-  findSessionOwnedStateFiles,
+  findCompletedSessionStateCandidates,
+  findSessionOwnedStateCandidates,
+  findSessionOwnedStateCandidatesForSessions,
+  type StateFileDiscovery,
+  getStateSessionOwner,
+  writeStateFileLocked,
+  writeStateFileLockedIf,
+  writeStateFileLockedCreateIf,
+  withStateFileMutationLock,
+  clearStateFileLockedIf,
+  emergencyMutateStateFileIf,
+  recoverEmergencyStateFile,
+  getStateMutationLockDiagnostic,
+  getStateMutationLockFailureMessage,
+  observeStateFileActivation,
 } from '../lib/mode-state-io.js';
 import {
   isModeActive,
@@ -35,109 +56,524 @@ import {
   getActiveSessionsForMode,
   type ExecutionMode
 } from '../hooks/mode-registry/index.js';
+import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { ToolDefinition } from './types.js';
+import { namedWorkflowRuntimeSupported, validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
+import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../team/process-identity-lock.js';
+
+const MAX_MIGRATION_FILE_BYTES = 1_048_576;
+
+function ensureMigrationDirectoryTree(root: string, target: string): void {
+  const rootResolved = resolve(root);
+  const targetResolved = resolve(target);
+  const suffix = relative(rootResolved, targetResolved);
+  if (suffix.startsWith('..') || isAbsolute(suffix)) {
+    throw new Error('state_migrate_non_git refuses a destination outside the canonical root');
+  }
+  if (!existsSync(rootResolved)) mkdirSync(rootResolved, { recursive: true });
+  const rootStat = lstatSync(rootResolved);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error('state_migrate_non_git refuses symlinked migration roots');
+  }
+  let cursor = rootResolved;
+  for (const segment of suffix.split(/[\\/]+/).filter(Boolean)) {
+    cursor = join(cursor, segment);
+    if (existsSync(cursor)) {
+      const stat = lstatSync(cursor);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error('state_migrate_non_git refuses symlinked migration roots');
+      }
+      continue;
+    }
+    mkdirSync(cursor);
+    const created = lstatSync(cursor);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error('state_migrate_non_git refuses symlinked migration roots');
+    }
+  }
+}
+import type { AutopilotState } from '../hooks/autopilot/types.js';
 
 // Canonical execution modes from mode-registry (deep-interview and self-improve
 // are first-class modes with dedicated MODE_CONFIGS entries; ralplan remains an
 // extra state-only mode handled via the registry-fallback path).
 const EXECUTION_MODES: [string, ...string[]] = [
-  'autopilot', 'autoresearch', 'team', 'ralph', 'ultrawork', 'ultraqa', 'deep-interview', 'self-improve'
+  'autopilot', 'autoresearch', 'team', 'ralph', 'deep-interview', 'self-improve'
 ];
 
-// Extended type for state tools - includes state-bearing modes outside mode-registry
+// ultrawork and ultraqa were retired; their state stays read/clear-eligible for
+// bounded cleanup of pre-existing retired state, but is not write-eligible.
+const RETIRED_STATE_MODES: [string, ...string[]] = ['ultrawork', 'ultraqa'];
+
 const STATE_TOOL_MODES: [string, ...string[]] = [
+  ...EXECUTION_MODES,
+  ...RETIRED_STATE_MODES,
+  'ralplan',
+  'omc-teams',
+  'skill-active',
+  // Runtime guard mode for $ultragoal; not MODE_CONFIGS-backed (#3630).
+  'ultragoal',
+];
+const STATE_WRITE_MODES: [string, ...string[]] = [
   ...EXECUTION_MODES,
   'ralplan',
   'omc-teams',
   'skill-active'
 ];
-const EXTRA_STATE_ONLY_MODES = ['ralplan', 'omc-teams', 'skill-active'] as const;
+const EXTRA_STATE_ONLY_MODES = ['ralplan', 'omc-teams', 'skill-active', 'ultragoal'] as const;
 type StateToolMode = typeof STATE_TOOL_MODES[number];
 const CANCEL_SIGNAL_TTL_MS = 30_000;
+const MAX_REPORTED_STATE_CLEAR_PATHS = 10;
+const TEAM_RUNTIME_PRESERVATION_NOTE = 'Native team runtimes and cleanup evidence are not removed by state_clear; use instance-validated team shutdown/job cleanup.';
 const OWNER_SESSION_FALLBACK_MODES = new Set<StateToolMode>(['ralph']);
+const CONVERGED_STATE_PATH_MODES = new Set<StateToolMode>(['ralph', 'ultrawork']);
+const RETIRED_WORKFLOW_MODES = new Set<StateToolMode>(['ultrawork']);
 
-function readTeamNamesFromStateFile(statePath: string): string[] {
-  if (!existsSync(statePath)) return [];
+function isRetiredWorkflowMode(mode: string): boolean {
+  return RETIRED_WORKFLOW_MODES.has(mode as StateToolMode);
+}
+
+function getStateFileName(mode: StateToolMode): string {
+  const normalizedName = mode.endsWith('-state') ? mode : `${mode}-state`;
+  return `${normalizedName}.json`;
+}
+
+function readJsonRecord(filePath: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf-8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function omitUndefinedFields(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
+}
+
+type TeamStateMutationResult = 'written' | 'corrupt' | 'foreign' | 'failed';
+type TeamStateMutationOutcome = {
+  result: TeamStateMutationResult;
+  state?: Record<string, unknown>;
+  error?: unknown;
+};
+
+function teamStateLockPath(statePath: string): string {
+  return `${statePath}.team-state.lock`;
+}
+
+/**
+ * Team state is updated incrementally by the resume/monitor boundary. Keep
+ * that update inside the portable Team lock and the canonical mode-state
+ * mutation lock so a clear cannot remove the file between the read and
+ * publication, even on platforms without flock.
+ */
+async function writeTeamState(
+  statePath: string,
+  sessionId: string | undefined,
+  patch: Record<string, unknown>,
+): Promise<TeamStateMutationOutcome> {
+  return withProcessIdentityFileLock(teamStateLockPath(statePath), () => {
+    if (!recoverEmergencyStateFile(statePath)) {
+      const existing = existsSync(statePath) ? readJsonRecordStrict(statePath) : undefined;
+      if (existing === null) return { result: 'corrupt' };
+      if (sessionId && existing && getStateSessionOwner(existing) !== undefined && getStateSessionOwner(existing) !== sessionId) {
+        return { result: 'foreign' };
+      }
+      return { result: 'failed' };
+    }
+
+    const transaction = withStateFileMutationLock(statePath, () => {
+      if (!existsSync(statePath)) {
+        try {
+          atomicWriteJsonSync(statePath, patch);
+          observeStateFileActivation(statePath, null, patch);
+          return { result: 'written' as const, state: patch };
+        } catch (error) {
+          return { result: 'failed' as const, error };
+        }
+      }
+
+      const current = readJsonRecordStrict(statePath);
+      if (current === null) return { result: 'corrupt' as const };
+      if (sessionId) {
+        const ownerSessionId = getStateSessionOwner(current);
+        if (ownerSessionId && ownerSessionId !== sessionId) return { result: 'foreign' as const };
+      }
+
+      const merged = {
+        ...current,
+        ...patch,
+        _meta: {
+          ...(isJsonRecord(current._meta) ? current._meta : {}),
+          ...(isJsonRecord(patch._meta) ? patch._meta : {}),
+        },
+      };
+      try {
+        atomicWriteJsonSync(statePath, merged);
+        observeStateFileActivation(statePath, current, merged);
+        return { result: 'written' as const, state: merged };
+      } catch (error) {
+        return { result: 'failed' as const, error };
+      }
+    });
+
+    return transaction.acquired
+      ? transaction.value ?? { result: 'failed' }
+      : { result: 'failed' };
+  });
+}
+
+/** Distinguishes a missing file from malformed or non-object JSON. */
+function readJsonRecordStrict(filePath: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as unknown;
+    return isJsonRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const NAMED_WORKFLOW_MARKERS = ['workflow', 'workflowRunId', 'pipelineTracking'] as const;
+
+function hasOwnProperty(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+/** Any own named-workflow marker, including a falsy value, makes the record runtime-owned. */
+function hasNamedWorkflowMarker(record: Record<string, unknown> | null | undefined): boolean {
+  if (!record) return false;
+  return NAMED_WORKFLOW_MARKERS.some((marker) => hasOwnProperty(record, marker));
+}
+
+function hasValidatedNamedWorkflowTuple(record: Record<string, unknown>): boolean {
+  if (!NAMED_WORKFLOW_MARKERS.every((marker) => hasOwnProperty(record, marker))) return false;
+  const sessionId = getStateSessionOwner(record);
+  return typeof sessionId === 'string' && validateNamedWorkflowStateStructure(record as unknown as AutopilotState, sessionId) !== null;
+}
+
+/** The portable emergency path may only pause or clear an exact discovered run. */
+function isExactEmergencyNamedMutation(
+  record: Record<string, unknown>,
+  requestedRunId: string | undefined,
+): boolean {
+  return hasValidatedNamedWorkflowTuple(record) &&
+    typeof requestedRunId === 'string' &&
+    record.workflowRunId === requestedRunId;
+}
+
+/** A named pause request is an exact capability, not a state replay payload. */
+function isExactNamedPauseRequest(record: Record<string, unknown>): boolean {
+  const allowed = new Set(['active', 'workflowRunId', 'target_state_sha256']);
+  return record.active === false &&
+    typeof record.workflowRunId === 'string' &&
+    Object.keys(record).every((key) => allowed.has(key)) &&
+    (!hasOwnProperty(record, 'target_state_sha256') ||
+      (typeof record.target_state_sha256 === 'string' && /^[a-f0-9]{64}$/.test(record.target_state_sha256)));
+}
+
+function matchesNamedPauseTarget(
+  current: Record<string, unknown>,
+  sessionId: string | undefined,
+  workflowRunId: string,
+  stateDigest: string | undefined,
+): boolean {
+  return current.active === true &&
+    current.workflowRunId === workflowRunId &&
+    hasValidatedNamedWorkflowTuple(current) &&
+    getStateSessionOwner(current) === sessionId &&
+    (stateDigest === undefined || createHash('sha256').update(JSON.stringify(current)).digest('hex') === stateDigest);
+}
+function listSessionIdsUnderOmcRoot(omcRoot: string): string[] {
+  const sessionsDir = join(omcRoot, 'state', 'sessions');
+  if (!existsSync(sessionsDir)) {
+    return [];
+  }
 
   try {
-    const raw = JSON.parse(readFileSync(statePath, 'utf-8')) as Record<string, unknown>;
-    const teamName = typeof raw.team_name === 'string'
-      ? raw.team_name.trim()
-      : typeof raw.teamName === 'string'
-        ? raw.teamName.trim()
-        : '';
-    return teamName ? [teamName] : [];
+    return readdirSync(sessionsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .filter((name) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(name));
   } catch {
     return [];
   }
 }
 
-function pruneMissionBoardTeams(root: string, teamNames?: string[]): number {
-  const missionStatePath = join(getOmcRoot(root), 'state', 'mission-state.json');
-  if (!existsSync(missionStatePath)) return 0;
+function getConvergedOmcRoots(root: string): string[] {
+  const canonicalRoot = getOmcRoot(root);
+  if (process.env.OMC_STATE_DIR) return [canonicalRoot];
+  if (probeGitTopLevel(root).status !== 'ok') return [canonicalRoot];
 
-  try {
-    const parsed = JSON.parse(readFileSync(missionStatePath, 'utf-8')) as {
-      updatedAt?: string;
-      missions?: Array<Record<string, unknown>>;
-    };
-    if (!Array.isArray(parsed.missions)) return 0;
+  const roots = new Set<string>([canonicalRoot]);
+  roots.add(join(root, OmcPaths.ROOT));
+  roots.add(join(homedir(), OmcPaths.ROOT));
+  return [...roots];
+}
 
-    const shouldRemoveAll = teamNames == null;
-    const teamNameSet = new Set(teamNames ?? []);
-    const remainingMissions = parsed.missions.filter((mission) => {
-      if (mission.source !== 'team') return true;
-      if (shouldRemoveAll) return false;
-      const missionTeamName = typeof mission.teamName === 'string'
-        ? mission.teamName.trim()
-        : typeof mission.name === 'string'
-          ? mission.name.trim()
-          : '';
-      return !missionTeamName || !teamNameSet.has(missionTeamName);
-    });
+function getConvergedStateCandidates(
+  mode: StateToolMode,
+  root: string,
+  sessionId?: string,
+): string[] {
+  if (!CONVERGED_STATE_PATH_MODES.has(mode)) {
+    return [];
+  }
 
-    const removed = parsed.missions.length - remainingMissions.length;
-    if (removed > 0) {
-      writeFileSync(missionStatePath, JSON.stringify({
-        ...parsed,
-        updatedAt: new Date().toISOString(),
-        missions: remainingMissions,
-      }, null, 2));
+  const filename = getStateFileName(mode);
+  const paths = new Set<string>();
+
+  for (const omcRoot of getConvergedOmcRoots(root)) {
+    const stateDir = join(omcRoot, 'state');
+    if (sessionId) {
+      paths.add(join(stateDir, 'sessions', sessionId, filename));
+      for (const sid of listSessionIdsUnderOmcRoot(omcRoot)) {
+        const candidatePath = join(stateDir, 'sessions', sid, filename);
+        const raw = readJsonRecord(candidatePath);
+        if (raw && getStateSessionOwner(raw) === sessionId) {
+          paths.add(candidatePath);
+        }
+      }
+    } else {
+      for (const sid of listSessionIdsUnderOmcRoot(omcRoot)) {
+        paths.add(join(stateDir, 'sessions', sid, filename));
+      }
     }
 
-    return removed;
+    paths.add(join(stateDir, filename));
+    paths.add(join(omcRoot, filename));
+  }
+
+  return [...paths];
+}
+
+function isConvergedCandidateActiveForSession(statePath: string, sessionId?: string): boolean {
+  const raw = readJsonRecord(statePath);
+  if (!raw || raw.active !== true) {
+    return false;
+  }
+  if (!sessionId) {
+    return true;
+  }
+  return canClearStateForSession(raw, sessionId);
+}
+function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
+  if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
+  return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };
+}
+
+function clearDiscoveredStateCandidate(
+  candidate: StateFileDiscovery,
+  predicate: (state: Record<string, unknown>) => boolean,
+  recoveryOptions?: { authorizeState: (state: Record<string, unknown>) => boolean },
+  teamState = false,
+): 'cleared' | 'skipped' | 'failed' {
+  const sessionPathMatch = candidate.path.replaceAll('\\', '/').match(/\/state\/sessions\/([^/]+)\/[^/]+$/);
+  const pathSessionId = sessionPathMatch?.[1];
+  const ownerSessionId = candidate.completedSessionId ?? candidate.ownerSessionId;
+  const ownerRecovery = ownerSessionId && ownerSessionId !== pathSessionId
+    ? { authorizeState: (state: Record<string, unknown>) => getStateSessionOwner(state) === ownerSessionId }
+    : undefined;
+  const effectiveRecovery = ownerRecovery && recoveryOptions
+    ? { authorizeState: (state: Record<string, unknown>) => ownerRecovery.authorizeState(state) && recoveryOptions.authorizeState(state) }
+    : ownerRecovery ?? recoveryOptions;
+  const clear = (): 'cleared' | 'skipped' | 'failed' => clearStateFileLockedIf(
+    candidate.path,
+    (current) => predicate(current) && JSON.stringify(current) === candidate.snapshot,
+    effectiveRecovery,
+  );
+  if (!teamState) return clear();
+  try {
+    return withProcessIdentityFileLockSync(teamStateLockPath(candidate.path), clear);
   } catch {
-    return 0;
+    return 'failed';
   }
 }
 
-function cleanupTeamRuntimeState(root: string, teamNames?: string[]): number {
-  const teamStateRoot = join(getOmcRoot(root), 'state', 'team');
-  if (!existsSync(teamStateRoot)) return 0;
+function isStateCandidateForMode(mode: StateToolMode, candidate: StateFileDiscovery): boolean {
+  // mode-state-io intentionally keeps its historical permissive JSON cast.
+  // Team state has a stricter publication contract: arrays and null are
+  // corrupt bytes, never deletion candidates.
+  return mode !== 'team' || isJsonRecord(candidate.state);
+}
 
-  const shouldRemoveAll = teamNames == null;
-  let removed = 0;
+function clearAutopilotMarkerCandidate(candidate: StateFileDiscovery, root: string): boolean {
+  // A marker-bearing record may be malformed, but a clear is an exact deletion
+  // capability over the discovered bytes after ownership/project filtering.
+  // It must never become a pause, resume, or replacement write.
+  const predicate = (current: Record<string, unknown>) =>
+    isStateCandidateForProject('autopilot', candidate.path, current, root) &&
+    JSON.stringify(current) === candidate.snapshot;
+  const sessionPathMatch = candidate.path.replaceAll('\\', '/').match(/\/state\/sessions\/([^/]+)\/[^/]+$/);
+  const pathSessionId = sessionPathMatch?.[1];
+  const ownerSessionId = candidate.completedSessionId ?? candidate.ownerSessionId;
+  const projectRecovery = emergencyRecoveryOptionsForProject('autopilot', candidate.path, root);
+  const recoveryOptions = ownerSessionId && ownerSessionId !== pathSessionId
+    ? { authorizeState: (state: Record<string, unknown>) => isStateCandidateForProject('autopilot', candidate.path, state, root) && getStateSessionOwner(state) === ownerSessionId }
+    : projectRecovery;
 
-  if (shouldRemoveAll) {
-    try {
-      rmSync(teamStateRoot, { recursive: true, force: true });
-      return 1;
-    } catch {
-      return 0;
-    }
+  if (!namedWorkflowRuntimeSupported()) {
+    return emergencyMutateStateFileIf(
+      candidate.path,
+      predicate,
+      null,
+      recoveryOptions,
+    );
   }
 
-  for (const teamName of teamNames ?? []) {
-    if (!teamName) continue;
-    try {
-      rmSync(join(teamStateRoot, teamName), { recursive: true, force: true });
-      removed += 1;
-    } catch {
-      // best effort
+  return clearStateFileLockedIf(
+    candidate.path,
+    predicate,
+    recoveryOptions,
+  ) === 'cleared';
+}
+
+function discoverStatePaths(paths: string[], mode?: StateToolMode): StateFileDiscovery[] {
+  const discovered: StateFileDiscovery[] = [];
+  for (const path of paths) {
+    const state = readJsonRecord(path);
+    if (!state || (mode === 'team' && !isJsonRecord(state))) continue;
+    discovered.push({
+      path,
+      state,
+      snapshot: JSON.stringify(state),
+      ownerSessionId: getStateSessionOwner(state),
+      workflowRunId: typeof state.workflowRunId === 'string' ? state.workflowRunId : undefined,
+    });
+  }
+  return discovered;
+}
+
+type CandidateClearPredicate = (
+  candidate: StateFileDiscovery,
+  current: Record<string, unknown>,
+) => boolean;
+
+type CandidateRecovery = (
+  candidate: StateFileDiscovery,
+) => { authorizeState: (state: Record<string, unknown>) => boolean } | undefined;
+
+type TeamCleanupBookkeeping = {
+  blocked: boolean;
+  clearedSessions: Set<string>;
+  requesterSessionId?: string;
+};
+
+function teamSessionIdForCandidate(
+  candidate: StateFileDiscovery,
+  fallbackSessionId?: string,
+): string | undefined {
+  const pathSessionId = candidate.path.replaceAll('\\', '/').match(/\/state\/sessions\/([^/]+)\/[^/]+$/)?.[1];
+  if (candidate.completedSessionId || candidate.completionEvidencePath) {
+    return candidate.completedSessionId ?? candidate.ownerSessionId ?? pathSessionId ?? fallbackSessionId;
+  }
+  return fallbackSessionId ?? pathSessionId ?? candidate.ownerSessionId;
+}
+
+function clearStateCandidates(
+  mode: StateToolMode,
+  discovered: StateFileDiscovery[],
+  predicate: CandidateClearPredicate,
+  recovery: CandidateRecovery | undefined,
+  teamCleanup?: TeamCleanupBookkeeping,
+): { cleared: number; hadFailure: boolean } {
+  let cleared = 0;
+  let hadFailure = false;
+  for (const candidate of discovered) {
+    if (!isStateCandidateForMode(mode, candidate)) continue;
+    const result = clearDiscoveredStateCandidate(
+      candidate,
+      (current) => predicate(candidate, current),
+      recovery?.(candidate),
+      mode === 'team',
+    );
+    if (result === 'cleared') {
+      if (mode === 'team' && teamCleanup) {
+        const ownerSessionId = teamSessionIdForCandidate(candidate, teamCleanup.requesterSessionId);
+        if (ownerSessionId) teamCleanup.clearedSessions.add(ownerSessionId);
+      }
+      cleared++;
+    } else {
+      if (result === 'failed') hadFailure = true;
+      recordTeamClearFailure(mode, candidate, result, teamCleanup);
     }
   }
+  return { cleared, hadFailure };
+}
 
-  return removed;
+function clearConvergedStateCandidates(
+  mode: StateToolMode,
+  root: string,
+  sessionId?: string,
+  discovered = discoverStatePaths(getConvergedStateCandidates(mode, root, sessionId), mode),
+  teamCleanup?: TeamCleanupBookkeeping,
+): { cleared: number; hadFailure: boolean } {
+  return clearStateCandidates(
+    mode,
+    discovered,
+    (candidate, current) => isStateCandidateForProject(mode, candidate.path, current, root) &&
+      (!sessionId || canClearStateForSession(current, sessionId)),
+    undefined,
+    teamCleanup,
+  );
+}
+
+function hasActiveConvergedState(mode: StateToolMode, root: string, sessionId?: string): boolean {
+  return getConvergedStateCandidates(mode, root, sessionId)
+    .some((statePath) => isConvergedCandidateActiveForSession(statePath, sessionId));
+}
+
+function recordTeamClearFailure(
+  mode: StateToolMode,
+  candidate: StateFileDiscovery,
+  result: 'cleared' | 'skipped' | 'failed',
+  teamCleanup?: TeamCleanupBookkeeping,
+): void {
+  if (mode !== 'team' || !teamCleanup || result === 'cleared' || !existsSync(candidate.path)) return;
+  // A surviving Team state must prevent broad cleanup of shared artifacts.
+  // Native team runtime records are never owned by this state tool.
+  teamCleanup.blocked = true;
+}
+
+function blockForeignTeamPrimary(
+  root: string,
+  requesterSessionId: string | undefined,
+  teamCleanup: TeamCleanupBookkeeping,
+): void {
+  // Candidate discovery intentionally omits a foreign canonical primary;
+  // observe it separately so shared artifact cleanup remains conservative.
+  if (!requesterSessionId) return;
+  const statePath = getSessionStatePath('team', root, requesterSessionId);
+  const state = readJsonRecordStrict(statePath);
+  if (!state) return;
+  const ownerSessionId = getStateSessionOwner(state);
+  if (ownerSessionId && ownerSessionId !== requesterSessionId) {
+    teamCleanup.blocked = true;
+  }
+}
+
+function formatStateClearCleanupNote(
+  legacyCleared: number,
+  completedCleared: number,
+  sessionCleared: number,
+  localCleared: number,
+  convergedCleared: number,
+  runtimeCleared: number,
+  ownerSessionId?: string,
+): string {
+  const parts = [
+    legacyCleared > 0 ? 'ghost legacy file also removed' : '',
+    completedCleared > 0 ? `removed ${completedCleared} completed-session orphan file${completedCleared === 1 ? '' : 's'}` : '',
+    sessionCleared > 0 ? `removed ${sessionCleared} recovered session file${sessionCleared === 1 ? '' : 's'}` : '',
+    localCleared > 0 ? `removed ${localCleared} workingDirectory-local state file${localCleared === 1 ? '' : 's'}` : '',
+    convergedCleared > 0 ? `removed ${convergedCleared} converged state file${convergedCleared === 1 ? '' : 's'}` : '',
+    runtimeCleared > 0 ? `removed ${runtimeCleared} runtime artifact${runtimeCleared === 1 ? '' : 's'}` : '',
+    ownerSessionId ? `cleared owning session: ${ownerSessionId}` : '',
+  ].filter(Boolean);
+  return parts.length > 0 ? ` (${parts.join(', ')})` : '';
 }
 
 /**
@@ -148,7 +584,33 @@ function cleanupTeamRuntimeState(root: string, teamNames?: string[]): number {
  *
  * This handles swarm's SQLite (.db) file transparently.
  */
+function getSessionStatePath(mode: StateToolMode, root: string, sessionId: string): string {
+  return mode === 'team'
+    ? resolveSessionStatePaths('team', sessionId, root).sessionScoped
+    : MODE_CONFIGS[mode as ExecutionMode]
+      ? getStateFilePath(root, mode as ExecutionMode, sessionId)
+      : resolveSessionStatePath(mode, sessionId, root);
+}
+
+function clearModePrimaryWithTeamLock(
+  mode: StateToolMode,
+  statePath: string,
+  clear: () => boolean,
+  captured = true,
+): boolean {
+  if (mode !== 'team') return clear();
+  try {
+    return withProcessIdentityFileLockSync(teamStateLockPath(statePath), () =>
+      captured ? clear() : !existsSync(statePath));
+  } catch {
+    // A busy Team primary is reported as a partial clear; other captured
+    // session candidates may still be cleaned safely.
+    return false;
+  }
+}
+
 function getStatePath(mode: StateToolMode, root: string): string {
+  if (mode === 'team') return resolveSessionStatePaths('team', undefined, root).legacy;
   if (MODE_CONFIGS[mode as ExecutionMode]) {
     return getStateFilePath(root, mode as ExecutionMode);
   }
@@ -162,84 +624,165 @@ function getLegacyStateFileCandidates(mode: StateToolMode, root: string): string
     getStatePath(mode, root),
     join(getOmcRoot(root), `${normalizedName}.json`),
   ];
+  if (mode === 'autopilot' && probeGitTopLevel(root).status === 'ok') candidates.push(join(homedir(), '.omc', 'state', 'autopilot-state.json'));
 
   return [...new Set(candidates)];
+}
+
+function isSharedHomeAutopilotCandidate(path: string, root: string): boolean {
+  const sharedHomeStateRoot = resolve(homedir(), '.omc', 'state');
+  const candidatePath = resolve(path);
+  const canonicalStateRoot = resolve(getOmcRoot(root), 'state');
+  const isDescendant = (ancestor: string, descendant: string): boolean => {
+    const fromAncestor = relative(ancestor, descendant);
+    return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
+  };
+  return !isDescendant(canonicalStateRoot, candidatePath) && isDescendant(sharedHomeStateRoot, candidatePath);
+}
+
+function isStateCandidateForProject(mode: StateToolMode, path: string, state: Record<string, unknown>, root: string): boolean {
+  if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return true;
+  return typeof state.project_path === 'string' && resolve(state.project_path) === resolve(root);
+}
+
+function isAutopilotRecoveryCandidateForProject(path: string, root: string): boolean {
+  if (!isSharedHomeAutopilotCandidate(path, root)) return true;
+
+  const primary = readJsonRecord(path);
+  if (primary) return isStateCandidateForProject('autopilot', path, primary, root);
+
+  const artifactPrefix = `${basename(path)}.emergency-quarantine.`;
+  let artifacts: string[];
+  try {
+    artifacts = readdirSync(dirname(path)).filter((name) =>
+      name.startsWith(artifactPrefix) && (name.endsWith('.payload') || /^[0-9a-f-]{36}$/i.test(name.slice(artifactPrefix.length))),
+    );
+  } catch {
+    return false;
+  }
+  if (artifacts.length === 0) return false;
+
+  return artifacts.every((name) => {
+    const state = readJsonRecord(join(dirname(path), name));
+    return state !== null && isStateCandidateForProject('autopilot', path, state, root);
+  });
+}
+
+function getWorkingDirectoryLocalOmcRoot(root: string): string {
+  return join(root, OmcPaths.ROOT);
+}
+
+function shouldCheckWorkingDirectoryLocalState(root: string): boolean {
+  // Non-git state uses a canonical user/central root. Do not probe or mutate
+  // `{workingDirectory}/.omc` implicitly; legacy recovery requires an explicit
+  // migration path so unrelated directories cannot be swept together.
+  if (probeGitTopLevel(root).status !== 'ok') return false;
+  return getWorkingDirectoryLocalOmcRoot(root) !== getOmcRoot(root);
+}
+
+function getWorkingDirectoryLocalSessionStatePath(mode: StateToolMode, root: string, sessionId: string): string {
+  const normalizedName = mode.endsWith('-state') ? mode : `${mode}-state`;
+  return join(getWorkingDirectoryLocalOmcRoot(root), 'state', 'sessions', sessionId, `${normalizedName}.json`);
+}
+
+function getWorkingDirectoryLocalLegacyStateFileCandidates(mode: StateToolMode, root: string): string[] {
+  const normalizedName = mode.endsWith('-state') ? mode : `${mode}-state`;
+  return [
+    join(getWorkingDirectoryLocalOmcRoot(root), 'state', `${normalizedName}.json`),
+    join(getWorkingDirectoryLocalOmcRoot(root), `${normalizedName}.json`),
+  ];
+}
+
+function getWorkingDirectoryLocalStateClearCandidates(
+  mode: StateToolMode,
+  root: string,
+  sessionId?: string,
+): string[] {
+  if (!shouldCheckWorkingDirectoryLocalState(root)) {
+    return [];
+  }
+
+  const paths = new Set<string>();
+  if (sessionId) {
+    paths.add(getWorkingDirectoryLocalSessionStatePath(mode, root, sessionId));
+  }
+
+  for (const legacyPath of getWorkingDirectoryLocalLegacyStateFileCandidates(mode, root)) {
+    paths.add(legacyPath);
+  }
+
+  return [...paths];
+}
+
+function clearWorkingDirectoryLocalStateCandidates(
+  mode: StateToolMode,
+  root: string,
+  sessionId?: string,
+  discovered = discoverStatePaths(getWorkingDirectoryLocalStateClearCandidates(mode, root, sessionId), mode),
+  teamCleanup?: TeamCleanupBookkeeping,
+): { cleared: number; hadFailure: boolean } {
+  const localLegacyPaths = new Set(getWorkingDirectoryLocalLegacyStateFileCandidates(mode, root));
+  return clearStateCandidates(
+    mode,
+    discovered,
+    (candidate, current) => !sessionId || !localLegacyPaths.has(candidate.path) || canClearStateForSession(current, sessionId),
+    undefined,
+    teamCleanup,
+  );
 }
 
 function clearLegacyStateCandidates(
   mode: StateToolMode,
   root: string,
   sessionId?: string,
+  discovered = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode),
+  teamCleanup?: TeamCleanupBookkeeping,
 ): { cleared: number; hadFailure: boolean } {
-  let cleared = 0;
-  let hadFailure = false;
-
-  for (const legacyPath of getLegacyStateFileCandidates(mode, root)) {
-    if (!existsSync(legacyPath)) {
-      continue;
-    }
-
-    try {
-      if (sessionId) {
-        const raw = JSON.parse(readFileSync(legacyPath, 'utf-8')) as Record<string, unknown>;
-        if (!canClearStateForSession(raw, sessionId)) {
-          continue;
-        }
-      }
-
-      unlinkSync(legacyPath);
-      cleared++;
-    } catch {
-      hadFailure = true;
-    }
-  }
-
-  return { cleared, hadFailure };
+  return clearStateCandidates(
+    mode,
+    discovered,
+    (candidate, current) => isStateCandidateForProject(mode, candidate.path, current, root) &&
+      (!sessionId || canClearStateForSession(current, sessionId)),
+    (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root),
+    teamCleanup,
+  );
 }
 
 function clearSessionOwnedStateCandidates(
   mode: StateToolMode,
   root: string,
   sessionId: string,
-): { cleared: number; hadFailure: boolean; paths: string[] } {
-  let cleared = 0;
-  let hadFailure = false;
-  const paths = findSessionOwnedStateFiles(mode, sessionId, root);
-
-  for (const statePath of paths) {
-    try {
-      unlinkSync(statePath);
-      cleared++;
-    } catch {
-      hadFailure = true;
-    }
-  }
-
-  return { cleared, hadFailure, paths };
+  discovered = findSessionOwnedStateCandidates(mode, sessionId, root),
+  teamCleanup?: TeamCleanupBookkeeping,
+): { cleared: number; hadFailure: boolean } {
+  return clearStateCandidates(
+    mode,
+    discovered,
+    (candidate, current) => isStateCandidateForProject(mode, candidate.path, current, root) &&
+      canClearStateForSession(current, sessionId),
+    (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root),
+    teamCleanup,
+  );
 }
 
 function clearCompletedSessionStateCandidates(
   mode: StateToolMode,
   root: string,
   requesterSessionId?: string,
-): { cleared: number; hadFailure: boolean; paths: string[] } {
-  let cleared = 0;
-  let hadFailure = false;
-  const paths = findCompletedSessionStateFiles(mode, root, requesterSessionId);
-
-  for (const statePath of paths) {
-    try {
-      unlinkSync(statePath);
-      cleared++;
-    } catch {
-      hadFailure = true;
-    }
-  }
-
-  return { cleared, hadFailure, paths };
+  discovered = findCompletedSessionStateCandidates(mode, root, requesterSessionId),
+  teamCleanup?: TeamCleanupBookkeeping,
+): { cleared: number; hadFailure: boolean } {
+  return clearStateCandidates(
+    mode,
+    discovered,
+    (candidate, current) => current.active === true &&
+      candidate.ownerSessionId === candidate.completedSessionId &&
+      getStateSessionOwner(current) === candidate.completedSessionId &&
+      Boolean(candidate.completionEvidencePath && existsSync(candidate.completionEvidencePath)),
+    (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root),
+    teamCleanup,
+  );
 }
-
-
 function getStateClearCheckedPaths(
   mode: StateToolMode,
   root: string,
@@ -248,22 +791,29 @@ function getStateClearCheckedPaths(
   const paths = new Set<string>();
 
   if (sessionId) {
-    paths.add(MODE_CONFIGS[mode as ExecutionMode]
-      ? getStateFilePath(root, mode as ExecutionMode, sessionId)
-      : resolveSessionStatePath(mode, sessionId, root));
-  } else {
-    paths.add(getStatePath(mode, root));
+    paths.add(getSessionStatePath(mode, root, sessionId));
+    if (CONVERGED_STATE_PATH_MODES.has(mode)) {
+      for (const omcRoot of getConvergedOmcRoots(root)) {
+        paths.add(join(omcRoot, 'state', 'sessions', sessionId, getStateFileName(mode)));
+      }
+    }
+    if (shouldCheckWorkingDirectoryLocalState(root)) {
+      paths.add(getWorkingDirectoryLocalSessionStatePath(mode, root, sessionId));
+    }
+    return [...paths];
   }
 
+  paths.add(getStatePath(mode, root));
   for (const legacyPath of getLegacyStateFileCandidates(mode, root)) {
     paths.add(legacyPath);
   }
 
-  const sessionIds = sessionId ? [sessionId, ...listSessionIds(root)] : listSessionIds(root);
-  for (const sid of new Set(sessionIds)) {
-    paths.add(MODE_CONFIGS[mode as ExecutionMode]
-      ? getStateFilePath(root, mode as ExecutionMode, sid)
-      : resolveSessionStatePath(mode, sid, root));
+  for (const localPath of getWorkingDirectoryLocalStateClearCandidates(mode, root)) {
+    paths.add(localPath);
+  }
+
+  for (const sid of listSessionIds(root)) {
+    paths.add(getSessionStatePath(mode, root, sid));
   }
 
   return [...paths];
@@ -276,19 +826,55 @@ function formatStateClearNoopMessage(
 ): string {
   const scope = sessionId ? ` in session: ${sessionId}` : '';
   const checkedPaths = getStateClearCheckedPaths(mode, root, sessionId);
+  const displayedPaths = checkedPaths.slice(0, MAX_REPORTED_STATE_CLEAR_PATHS);
+  const omittedPathCount = checkedPaths.length - displayedPaths.length;
   const checked = checkedPaths.length > 0
-    ? `\n- Checked paths:\n${checkedPaths.map((statePath) => `  - ${statePath}`).join('\n')}`
+    ? `\n- Checked paths:\n${displayedPaths.map((statePath) => `  - ${statePath}`).join('\n')}${omittedPathCount > 0 ? `\n  - ... and ${omittedPathCount} more checked paths` : ''}`
     : '';
 
   return `No state found to clear for mode: ${mode}${scope}${checked}`;
 }
 
-function getModeRuntimeArtifactNames(mode: StateToolMode): string[] {
-  return [
-    `${mode}-stop-breaker.json`,
-    `${mode}-last-steer-at`,
-    `${mode}-continue-steer.lock`,
-  ];
+type RuntimeArtifactSnapshot = { bytes: Buffer; identity: string };
+
+function getModeRuntimeArtifactPaths(mode: StateToolMode, root: string, sessionIds?: Iterable<string>, includeLegacy = true): string[] {
+  const stateRoot = join(getOmcRoot(root), 'state');
+  const names = [`${mode}-stop-breaker.json`, `${mode}-last-steer-at`, `${mode}-continue-steer.lock`];
+  const dirs = new Set([
+    ...(includeLegacy ? [stateRoot] : []),
+    ...[...(sessionIds ?? listSessionIds(root))].map((sid) => join(stateRoot, 'sessions', sid)),
+  ]);
+  return [...dirs].flatMap((dir) => names.map((name) => join(dir, name)));
+}
+
+function captureTeamRuntimeArtifacts(root: string): Map<string, RuntimeArtifactSnapshot> {
+  const captured = new Map<string, RuntimeArtifactSnapshot>();
+  for (const path of getModeRuntimeArtifactPaths('team', root)) try {
+    const stat = lstatSync(path);
+    if (stat.isFile()) captured.set(path, { bytes: readFileSync(path), identity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` });
+  } catch {
+    // Missing or unreadable artifacts are not cleanup targets.
+  }
+  return captured;
+}
+function clearRuntimeArtifactPaths(paths: string[], captured?: Map<string, RuntimeArtifactSnapshot>): { cleared: number; hadFailure: boolean } {
+  let cleared = 0, hadFailure = false;
+  for (const artifactPath of paths) {
+    const expected = captured?.get(artifactPath);
+    if (!existsSync(artifactPath) || (captured && !expected)) continue;
+    if (expected) {
+      try {
+        const stat = lstatSync(artifactPath);
+        if (!stat.isFile() ||
+          `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` !== expected.identity ||
+          !readFileSync(artifactPath).equals(expected.bytes)) continue;
+      } catch {
+        continue;
+      }
+    }
+    try { unlinkSync(artifactPath); cleared++; } catch { hadFailure = true; }
+  }
+  return { cleared, hadFailure };
 }
 
 function clearModeRuntimeArtifacts(
@@ -296,52 +882,43 @@ function clearModeRuntimeArtifacts(
   root: string,
   sessionId?: string,
 ): { cleared: number; hadFailure: boolean } {
-  let cleared = 0;
-  let hadFailure = false;
-  const stateRoot = join(getOmcRoot(root), 'state');
-  const candidateDirs = new Set<string>([stateRoot]);
-
-  if (sessionId) {
-    candidateDirs.add(join(stateRoot, 'sessions', sessionId));
-  } else {
-    for (const sid of listSessionIds(root)) {
-      candidateDirs.add(join(stateRoot, 'sessions', sid));
-    }
-  }
-
-  for (const dir of candidateDirs) {
-    for (const artifactName of getModeRuntimeArtifactNames(mode)) {
-      const artifactPath = join(dir, artifactName);
-      if (!existsSync(artifactPath)) {
-        continue;
-      }
-
-      try {
-        unlinkSync(artifactPath);
-        cleared++;
-      } catch {
-        hadFailure = true;
-      }
-    }
-  }
-
-  return { cleared, hadFailure };
+  return clearRuntimeArtifactPaths(getModeRuntimeArtifactPaths(mode, root, sessionId ? [sessionId] : undefined));
 }
 
+function clearTeamRuntimeArtifacts(
+  root: string,
+  sessionIds: Iterable<string>,
+  captured: Map<string, RuntimeArtifactSnapshot>,
+  includeLegacy = false,
+): { cleared: number; hadFailure: boolean } {
+  // These are session marker artifacts (stop breakers/steer locks), not the
+  // native Team state tree or provider cleanup evidence.
+  return clearRuntimeArtifactPaths(
+    getModeRuntimeArtifactPaths('team', root, sessionIds, includeLegacy),
+    captured,
+  );
+}
 function writeSessionCancelSignal(
   root: string,
   sessionId: string,
   mode: StateToolMode,
+  candidate?: StateFileDiscovery,
 ): void {
+  ensureSessionStateDir(sessionId, root);
   const now = Date.now();
   const cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, root);
-  atomicWriteJsonSync(cancelSignalPath, {
+  const payload = {
     active: true,
     requested_at: new Date(now).toISOString(),
     expires_at: new Date(now + CANCEL_SIGNAL_TTL_MS).toISOString(),
     mode,
-    source: 'state_clear'
-  });
+    source: 'state_clear',
+    ...(candidate?.workflowRunId ? { target_workflow_run_id: candidate.workflowRunId } : {}),
+    ...(candidate ? { target_state_sha256: createHash('sha256').update(candidate.snapshot).digest('hex') } : {}),
+  };
+  if (!writeStateFileLocked(cancelSignalPath, payload)) {
+    throw new Error(`${getStateMutationLockFailureMessage()} for cancel signal: ${cancelSignalPath}`);
+  }
 }
 
 function isSessionModeActive(
@@ -378,6 +955,90 @@ function findSingleOwningSessionForMode(
   return owningSessions.length === 1 ? owningSessions[0] : undefined;
 }
 
+interface WorkflowPublicState {
+  name: string;
+  workflowRunId?: string;
+  version: number;
+  shortHash: string;
+  stages: string[];
+  currentStage: string | null;
+  status: string | null;
+  progress: string;
+}
+
+function canonicalWorkflowJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalWorkflowJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalWorkflowJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function isValidPublicWorkflowDescriptor(descriptor: Record<string, unknown>): boolean {
+  const stages = descriptor.stages;
+  if (descriptor.descriptorVersion !== 1 || descriptor.profileVersion !== 1 || typeof descriptor.workflowName !== 'string' || !Array.isArray(stages) || !stages.every(stage => typeof stage === 'string') || typeof descriptor.profileHash !== 'string') return false;
+  const allowed = new Set(['ralplan,execution', 'ralplan,execution,ralph', 'ralplan,execution,qa', 'ralplan,execution,ralph,qa']);
+  if (!allowed.has(stages.join(','))) return false;
+  const canonical = canonicalWorkflowJson({ descriptorVersion: 1, workflowName: descriptor.workflowName, profileVersion: 1, stages });
+  return createHash('sha256').update(canonical).digest('hex') === descriptor.profileHash;
+}
+export function redactAutopilotPublicState(state: unknown): unknown {
+  if (!state || typeof state !== 'object') {
+    return state;
+  }
+  const record = state as Record<string, unknown>;
+  if (!hasNamedWorkflowMarker(record)) {
+    return state;
+  }
+  const workflow = record.workflow;
+  if (!hasValidatedNamedWorkflowTuple(record) || !workflow || typeof workflow !== 'object') {
+    return { name: 'invalid', version: 1, shortHash: 'invalid', stages: [], currentStage: null, status: 'workflow_descriptor_integrity_failed', progress: '0/0' } satisfies WorkflowPublicState;
+  }
+  const descriptor = workflow as Record<string, unknown>;
+  if (!isValidPublicWorkflowDescriptor(descriptor)) {
+    return { name: 'invalid', version: 1, shortHash: 'invalid', stages: [], currentStage: null, status: 'workflow_descriptor_integrity_failed', progress: '0/0' } satisfies WorkflowPublicState;
+  }
+  const stages = Array.isArray(descriptor.stages) && descriptor.stages.every((stage) => typeof stage === 'string')
+    ? descriptor.stages as string[]
+    : [];
+  const pipelineTracking = record.pipelineTracking && typeof record.pipelineTracking === 'object'
+    ? record.pipelineTracking as Record<string, unknown>
+    : undefined;
+  const currentStageIndex = typeof pipelineTracking?.currentStageIndex === 'number'
+    ? pipelineTracking.currentStageIndex
+    : -1;
+  const pipelineStages = Array.isArray(pipelineTracking?.stages) ? pipelineTracking.stages : [];
+  const terminal = record.active === false && record.phase === 'complete' && currentStageIndex === stages.length;
+  const currentPipelineStage = terminal ? undefined : pipelineStages[currentStageIndex];
+  const currentStage = currentPipelineStage && typeof currentPipelineStage === 'object'
+    && typeof (currentPipelineStage as Record<string, unknown>).id === 'string'
+    ? (currentPipelineStage as Record<string, unknown>).id as string
+    : null;
+  const currentStageStatus = currentPipelineStage && typeof currentPipelineStage === 'object'
+    && typeof (currentPipelineStage as Record<string, unknown>).status === 'string'
+    ? (currentPipelineStage as Record<string, unknown>).status as string
+    : null;
+  const safeState: WorkflowPublicState = {
+    name: typeof descriptor.workflowName === 'string' ? descriptor.workflowName.slice(0, 32) : 'invalid',
+    workflowRunId: record.workflowRunId as string,
+    version: typeof descriptor.profileVersion === 'number' ? descriptor.profileVersion : 1,
+    shortHash: typeof descriptor.profileHash === 'string' ? descriptor.profileHash.slice(0, 12) : 'invalid',
+    stages,
+    currentStage,
+    status: terminal ? 'complete' : currentStageStatus,
+    progress: currentStageIndex >= 0 ? `${Math.min(currentStageIndex + 1, stages.length)}/${stages.length}` : `0/${stages.length}`,
+  };
+  return safeState;
+}
+
+function publicStateForMode(mode: StateToolMode, state: unknown): unknown {
+  if (mode === 'autopilot') {
+    return redactAutopilotPublicState(state);
+  }
+  return state;
+}
+
 // ============================================================================
 // state_read - Read state for a mode
 // ============================================================================
@@ -395,19 +1056,20 @@ export const stateReadTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
   },
-  handler: async (args) => {
+  // The aggregate branch resolves a state path per session twice (existence check, then the read).
+  // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
+  // The scope memoizes git probes and project ids for this call only.
+  handler: (args) => withWorktreePathRenderScope(async () => {
     const { mode, workingDirectory, session_id } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveStateWorkingDirectory(workingDirectory);
       const sessionId = session_id as string | undefined;
 
       // If session_id provided, read from session-scoped path
       if (sessionId) {
         validateSessionId(sessionId);
-        const statePath = MODE_CONFIGS[mode as ExecutionMode]
-          ? getStateFilePath(root, mode as ExecutionMode, sessionId)
-          : resolveSessionStatePath(mode, sessionId, root);
+        const statePath = getSessionStatePath(mode, root, sessionId);
 
         if (!existsSync(statePath)) {
           const completedSessionPaths = findCompletedSessionStateFiles(mode, root, sessionId);
@@ -439,12 +1101,30 @@ export const stateReadTool: ToolDefinition<{
         }
 
         const content = readFileSync(statePath, 'utf-8');
-        const state = JSON.parse(content);
+        let state: unknown;
+        try {
+          state = JSON.parse(content);
+        } catch (error) {
+          if (mode === 'team') throw new Error('team state is corrupt; existing bytes preserved');
+          throw error;
+        }
+        if (mode === 'team' && !isJsonRecord(state)) {
+          throw new Error('team state is corrupt; expected a JSON object; existing bytes preserved');
+        }
+        const ownerSessionId = getStateSessionOwner(isJsonRecord(state) ? state : null);
+        if (ownerSessionId && ownerSessionId !== sessionId) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `No state found for mode: ${mode} in session: ${sessionId}\nExpected path: ${statePath}`
+            }]
+          };
+        }
 
         return {
           content: [{
             type: 'text' as const,
-            text: `## State for ${mode} (session: ${sessionId})\n\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(state, null, 2)}\n\`\`\``
+            text: `## State for ${mode} (session: ${sessionId})\n\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(publicStateForMode(mode, state), null, 2)}\n\`\`\``
           }]
         };
       }
@@ -456,9 +1136,7 @@ export const stateReadTool: ToolDefinition<{
       const activeSessions: string[] = [];
 
       for (const sid of sessionIds) {
-        const sessionStatePath = MODE_CONFIGS[mode as ExecutionMode]
-          ? getStateFilePath(root, mode as ExecutionMode, sid)
-          : resolveSessionStatePath(mode, sid, root);
+        const sessionStatePath = getSessionStatePath(mode, root, sid);
 
         if (existsSync(sessionStatePath)) {
           activeSessions.push(sid);
@@ -475,15 +1153,20 @@ export const stateReadTool: ToolDefinition<{
       }
 
       let output = `## State for ${mode}\n\nNote: Reading from legacy/aggregate path (no session_id). This may include state from other sessions.\n\n`;
+      let teamReadError = false;
 
       // Show legacy state if exists
       if (legacyExists) {
         try {
           const content = readFileSync(statePath, 'utf-8');
           const state = JSON.parse(content);
-          output += `### Legacy Path (shared)\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(state, null, 2)}\n\`\`\`\n\n`;
-        } catch {
-          output += `### Legacy Path (shared)\nPath: ${statePath}\n*Error reading state file*\n\n`;
+          if (mode === 'team' && !isJsonRecord(state)) {
+            throw new Error('team state is corrupt; expected a JSON object');
+          }
+          output += `### Legacy Path (shared)\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(publicStateForMode(mode, state), null, 2)}\n\`\`\`\n\n`;
+        } catch (error) {
+          if (mode === 'team') teamReadError = true;
+          output += `### Legacy Path (shared)\nPath: ${statePath}\n*Error reading state file${mode === 'team' ? `: ${error instanceof Error ? error.message : String(error)}` : ''}*\n\n`;
         }
       }
 
@@ -491,16 +1174,18 @@ export const stateReadTool: ToolDefinition<{
       if (activeSessions.length > 0) {
         output += `### Active Sessions (${activeSessions.length})\n\n`;
         for (const sid of activeSessions) {
-          const sessionStatePath = MODE_CONFIGS[mode as ExecutionMode]
-            ? getStateFilePath(root, mode as ExecutionMode, sid)
-            : resolveSessionStatePath(mode, sid, root);
+          const sessionStatePath = getSessionStatePath(mode, root, sid);
 
           try {
             const content = readFileSync(sessionStatePath, 'utf-8');
             const state = JSON.parse(content);
-            output += `**Session: ${sid}**\nPath: ${sessionStatePath}\n\n\`\`\`json\n${JSON.stringify(state, null, 2)}\n\`\`\`\n\n`;
-          } catch {
-            output += `**Session: ${sid}**\nPath: ${sessionStatePath}\n*Error reading state file*\n\n`;
+            if (mode === 'team' && !isJsonRecord(state)) {
+              throw new Error('team state is corrupt; expected a JSON object');
+            }
+            output += `**Session: ${sid}**\nPath: ${sessionStatePath}\n\n\`\`\`json\n${JSON.stringify(publicStateForMode(mode, state), null, 2)}\n\`\`\`\n\n`;
+          } catch (error) {
+            if (mode === 'team') teamReadError = true;
+            output += `**Session: ${sid}**\nPath: ${sessionStatePath}\n*Error reading state file${mode === 'team' ? `: ${error instanceof Error ? error.message : String(error)}` : ''}*\n\n`;
           }
         }
       }
@@ -509,7 +1194,8 @@ export const stateReadTool: ToolDefinition<{
         content: [{
           type: 'text' as const,
           text: output
-        }]
+        }],
+        ...(teamReadError ? { isError: true } : {}),
       };
     } catch (error) {
       return {
@@ -520,7 +1206,7 @@ export const stateReadTool: ToolDefinition<{
         isError: true
       };
     }
-  }
+  }),
 };
 
 // ============================================================================
@@ -528,7 +1214,7 @@ export const stateReadTool: ToolDefinition<{
 // ============================================================================
 
 export const stateWriteTool: ToolDefinition<{
-  mode: z.ZodEnum<typeof STATE_TOOL_MODES>;
+  mode: z.ZodEnum<typeof STATE_WRITE_MODES>;
   active: z.ZodOptional<z.ZodBoolean>;
   iteration: z.ZodOptional<z.ZodNumber>;
   max_iterations: z.ZodOptional<z.ZodNumber>;
@@ -546,7 +1232,7 @@ export const stateWriteTool: ToolDefinition<{
   description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
-    mode: z.enum(STATE_TOOL_MODES).describe('The mode to write state for'),
+    mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
     active: z.boolean().optional().describe('Whether the mode is currently active'),
     iteration: z.number().optional().describe('Current iteration number'),
     max_iterations: z.number().optional().describe('Maximum iterations allowed'),
@@ -578,7 +1264,7 @@ export const stateWriteTool: ToolDefinition<{
     } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveStateWorkingDirectory(workingDirectory);
       const sessionId = session_id as string | undefined;
 
       // Validate custom state payload size if provided
@@ -600,12 +1286,18 @@ export const stateWriteTool: ToolDefinition<{
       if (sessionId) {
         validateSessionId(sessionId);
         ensureSessionStateDir(sessionId, root);
-        statePath = MODE_CONFIGS[mode as ExecutionMode]
-          ? getStateFilePath(root, mode as ExecutionMode, sessionId)
-          : resolveSessionStatePath(mode, sessionId, root);
+        statePath = getSessionStatePath(mode, root, sessionId);
       } else {
         ensureOmcDir('state', root);
         statePath = getStatePath(mode, root);
+      }
+
+      if (mode !== 'team' && sessionId && existsSync(statePath)) {
+        const existingState = readJsonRecord(statePath);
+        const ownerSessionId = existingState ? getStateSessionOwner(existingState) : undefined;
+        if (ownerSessionId && ownerSessionId !== sessionId) {
+          throw new Error(`state is owned by session '${ownerSessionId}' and cannot be modified by session '${sessionId}'`);
+        }
       }
 
       // Build state from explicit params + custom state
@@ -631,6 +1323,17 @@ export const stateWriteTool: ToolDefinition<{
         }
       }
 
+      if (isRetiredWorkflowMode(mode) && builtState.active === true) {
+        throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
+      }
+
+      const requestedRunId = typeof builtState.workflowRunId === 'string' ? builtState.workflowRunId : undefined;
+      const requestedStateDigest = typeof builtState.target_state_sha256 === 'string' ? builtState.target_state_sha256 : undefined;
+      const isExactNamedPause = isExactNamedPauseRequest(builtState);
+      if (mode === 'autopilot' && (hasNamedWorkflowMarker(builtState) || hasOwnProperty(builtState, 'target_state_sha256')) && !isExactNamedPause) {
+        throw new Error('named autopilot workflow markers are runtime-owned; only active:false with an exact workflowRunId and optional state digest may pause a run');
+      }
+
       // Add metadata
       const stateWithMeta = {
         ...builtState,
@@ -641,15 +1344,105 @@ export const stateWriteTool: ToolDefinition<{
           updatedBy: 'state_write_tool'
         }
       };
-
-      atomicWriteJsonSync(statePath, stateWithMeta);
+      let writtenState: Record<string, unknown> = stateWithMeta;
+      let namedPauseCommitted = false;
+      if (mode === 'team') {
+        const teamMutation = await writeTeamState(statePath, sessionId, omitUndefinedFields(stateWithMeta));
+        if (teamMutation.result !== 'written') {
+          const message = teamMutation.result === 'corrupt'
+            ? 'team state is corrupt; existing bytes preserved'
+            : teamMutation.result === 'foreign'
+              ? `state is owned by another session and cannot be modified by session '${sessionId ?? 'legacy'}'`
+              : teamMutation.error
+                ? `state publication failed: ${teamMutation.error instanceof Error ? teamMutation.error.message : String(teamMutation.error)}`
+              : 'state mutation lock unavailable';
+          throw new Error(message);
+        }
+        writtenState = teamMutation.state ?? stateWithMeta;
+      } else if (mode === 'autopilot' && builtState.active === false) {
+        let currentState: Record<string, unknown> | null = null;
+        try { currentState = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>; } catch { /* missing or malformed state is handled below */ }
+        if (hasNamedWorkflowMarker(currentState ?? {})) {
+          if (!isExactNamedPause || !requestedRunId) {
+            throw new Error('named autopilot workflow state requires active:false with its exact workflowRunId');
+          }
+          if (namedWorkflowRuntimeSupported()) {
+            const result = writeStateFileLockedIf(
+              statePath,
+              (current) => matchesNamedPauseTarget(current, sessionId, requestedRunId, requestedStateDigest),
+              (current) => ({ ...current, active: false }),
+            );
+            if (result !== 'written') {
+              throw new Error(result === 'failed'
+                ? getStateMutationLockFailureMessage()
+                : 'named autopilot run changed, is stale, or failed integrity validation');
+            }
+            namedPauseCommitted = true;
+          } else {
+            const snapshot = JSON.stringify(currentState);
+            const written = emergencyMutateStateFileIf(
+              statePath,
+              (current) => JSON.stringify(current) === snapshot &&
+                isExactEmergencyNamedMutation(current, requestedRunId) &&
+                (requestedStateDigest === undefined || createHash('sha256').update(JSON.stringify(current)).digest('hex') === requestedStateDigest),
+              (current) => ({ ...current, active: false }),
+            );
+            if (!written) throw new Error('autopilot run changed before deactivation');
+            namedPauseCommitted = true;
+          }
+        } else {
+          const result = writeStateFileLockedCreateIf(
+            statePath,
+            (current) => (!sessionId || !current || canClearStateForSession(current, sessionId)) && !hasNamedWorkflowMarker(current),
+            (current) => {
+              writtenState = { ...(current ?? {}), ...stateWithMeta };
+              return writtenState;
+            },
+          );
+          if (result !== 'written') throw new Error(result === 'failed' ? getStateMutationLockFailureMessage() : 'autopilot run changed before deactivation');
+        }
+      } else if (mode === 'autopilot') {
+        let namedWorkflowExists = false;
+        const result = writeStateFileLockedCreateIf(
+          statePath,
+          (current) => {
+            if (sessionId && current && !canClearStateForSession(current, sessionId)) return false;
+            if (!hasNamedWorkflowMarker(current)) return true;
+            namedWorkflowExists = true;
+            return false;
+          },
+          (current) => {
+            writtenState = { ...(current ?? {}), ...stateWithMeta };
+            return writtenState;
+          },
+        );
+        if (result !== 'written') {
+          if (namedWorkflowExists) throw new Error('named autopilot workflow state is runtime-owned; only exact-run deactivation is allowed');
+          throw new Error(result === 'failed' ? getStateMutationLockFailureMessage() : 'autopilot state changed before write');
+        }
+      } else {
+        const result = writeStateFileLockedCreateIf(
+          statePath,
+          (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
+          () => stateWithMeta,
+        );
+        if (result !== 'written') {
+          throw new Error(result === 'failed'
+            ? getStateMutationLockFailureMessage()
+            : `state is owned by another session and cannot be modified by session '${sessionId ?? 'legacy'}'`);
+        }
+      }
 
       const sessionInfo = sessionId ? ` (session: ${sessionId})` : ' (legacy path)';
       const warningMessage = sessionId ? '' : '\n\nWARNING: No session_id provided. State written to legacy shared path which may leak across parallel sessions. Pass session_id for session-scoped isolation.';
+      const nativeBindingWarning = getStateMutationLockDiagnostic();
+      const nativeBindingWarningMessage = nativeBindingWarning ? `\n\nWARNING: ${nativeBindingWarning}` : '';
       return {
         content: [{
           type: 'text' as const,
-          text: `Successfully wrote state for ${mode}${sessionInfo}\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(stateWithMeta, null, 2)}\n\`\`\`${warningMessage}`
+          text: namedPauseCommitted
+            ? `Paused named autopilot workflow${sessionInfo}. Resume state is preserved.${nativeBindingWarningMessage}`
+            : `Successfully wrote state for ${mode}${sessionInfo}\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(writtenState, null, 2)}\n\`\`\`${warningMessage}${nativeBindingWarningMessage}`
         }]
       };
     } catch (error) {
@@ -668,221 +1461,317 @@ export const stateWriteTool: ToolDefinition<{
 // state_clear - Clear state for a mode
 // ============================================================================
 
+function getAllRootSessionStatePaths(mode: StateToolMode, root: string): string[] {
+  const paths = new Set<string>();
+  const roots = new Set(getConvergedOmcRoots(root));
+  if (shouldCheckWorkingDirectoryLocalState(root)) roots.add(getWorkingDirectoryLocalOmcRoot(root));
+  roots.add(getOmcRoot(root));
+  for (const omcRoot of roots) {
+    for (const sid of listSessionIdsUnderOmcRoot(omcRoot)) {
+      paths.add(join(omcRoot, 'state', 'sessions', sid, getStateFileName(mode)));
+    }
+  }
+  return [...paths];
+}
+
+function discoverAllRootSessionStateCandidates(mode: StateToolMode, root: string): StateFileDiscovery[] {
+  return discoverStatePaths(getAllRootSessionStatePaths(mode, root), mode);
+}
+
+function findUnresolvedTeamStatePaths(paths: string[]): string[] {
+  return [...new Set(paths)].filter((path) => {
+    if (!existsSync(path)) return false;
+    if (readJsonRecordStrict(path) !== null) return false;
+    return existsSync(path);
+  });
+}
+
+function recoverAutopilotEmergencyTransactions(root: string, sessionId?: string): void {
+  const broadPaths = new Set<string>([
+    ...getLegacyStateFileCandidates('autopilot', root),
+    ...getWorkingDirectoryLocalStateClearCandidates('autopilot', root),
+    ...getConvergedStateCandidates('autopilot', root),
+  ]);
+  if (shouldCheckWorkingDirectoryLocalState(root)) {
+    const localOmcRoot = getWorkingDirectoryLocalOmcRoot(root);
+    for (const sid of listSessionIdsUnderOmcRoot(localOmcRoot)) {
+      broadPaths.add(join(localOmcRoot, 'state', 'sessions', sid, getStateFileName('autopilot')));
+    }
+  }
+  for (const omcRoot of getConvergedOmcRoots(root)) {
+    for (const sid of listSessionIdsUnderOmcRoot(omcRoot)) {
+      broadPaths.add(join(omcRoot, 'state', 'sessions', sid, getStateFileName('autopilot')));
+    }
+  }
+  const directSessionPaths = new Set<string>();
+  if (sessionId) {
+    directSessionPaths.add(resolveSessionStatePath('autopilot', sessionId, root));
+    if (shouldCheckWorkingDirectoryLocalState(root)) directSessionPaths.add(getWorkingDirectoryLocalSessionStatePath('autopilot', root, sessionId));
+    for (const omcRoot of getConvergedOmcRoots(root)) {
+      directSessionPaths.add(join(omcRoot, 'state', 'sessions', sessionId, getStateFileName('autopilot')));
+    }
+    for (const path of directSessionPaths) broadPaths.add(path);
+  }
+  for (const path of broadPaths) {
+    let recoveryOptions = emergencyRecoveryOptionsForProject('autopilot', path, root);
+    if (!isAutopilotRecoveryCandidateForProject(path, root)) continue;
+    if (!directSessionPaths.has(path)) {
+      const visibleOwner = getStateSessionOwner(readJsonRecord(path) ?? {});
+      const journal = readJsonRecord(`${path}.emergency-journal.json`);
+      const journalOwner = typeof journal?.sessionOwner === 'string' ? journal.sessionOwner : undefined;
+      const pathSessionId = path.replaceAll('\\', '/').match(/\/state\/sessions\/([^/]+)\/[^/]+$/)?.[1];
+      const ownerSessionId = sessionId ?? visibleOwner ?? journalOwner;
+      if (sessionId && visibleOwner !== sessionId && journalOwner !== sessionId) continue;
+      if (ownerSessionId && ownerSessionId !== pathSessionId) {
+        recoveryOptions = {
+          authorizeState: (state) => isStateCandidateForProject('autopilot', path, state, root)
+            && getStateSessionOwner(state) === ownerSessionId,
+        };
+      }
+    }
+    if (!recoverEmergencyStateFile(path, recoveryOptions)) throw new Error(`workflow_emergency_recovery_failed: ${path}`);
+    if (recoveryOptions && !isAutopilotRecoveryCandidateForProject(path, root)) continue;
+    const artifactPrefix = `${basename(path)}.emergency-`;
+    let artifacts: string[];
+    try { artifacts = readdirSync(dirname(path)).filter((name) => name.startsWith(artifactPrefix) && !name.endsWith('.recovery.guard')); }
+    catch { artifacts = []; }
+    if (artifacts.length > 0) throw new Error(`workflow_emergency_recovery_failed: ${path}`);
+  }
+}
+
 export const stateClearTool: ToolDefinition<{
   mode: z.ZodEnum<typeof STATE_TOOL_MODES>;
   workingDirectory: z.ZodOptional<z.ZodString>;
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_clear',
-  description: 'Clear/delete state for a specific mode. Removes the state file and any associated marker files.',
+  description: 'Clear/delete orchestration state for a specific mode. Removes the state file and any associated marker files, but does not remove native Team runtimes or cleanup evidence.',
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_TOOL_MODES).describe('The mode to clear state for'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
   },
-  handler: async (args) => {
+  // Both clear branches resolve a state path per session (the broad branch per session x session).
+  // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
+  // The scope memoizes git probes and project ids for this call only.
+  handler: (args) => withWorktreePathRenderScope(async () => {
     const { mode, workingDirectory, session_id } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveStateWorkingDirectory(workingDirectory);
       const sessionId = session_id as string | undefined;
-      const cleanedTeamNames = new Set<string>();
-
-      const collectTeamNamesForCleanup = (statePath: string): void => {
-        if (mode !== 'team') return;
-        for (const teamName of readTeamNamesFromStateFile(statePath)) {
-          cleanedTeamNames.add(teamName);
+      if (mode === 'ultrawork') {
+        try {
+          if (lstatSync(join(resolve(root), OmcPaths.ROOT)).isSymbolicLink()) {
+            return { content: [{ type: 'text' as const, text: `No state found to clear for mode: ${mode}` }] };
+          }
+        } catch {
+          // Missing roots follow the normal no-state path.
         }
+      }
+
+      if (mode === 'autopilot') recoverAutopilotEmergencyTransactions(root, sessionId);
+      const teamCleanup: TeamCleanupBookkeeping = {
+        blocked: false,
+        clearedSessions: new Set(),
+        requesterSessionId: sessionId,
       };
+      const teamRuntimeSnapshots = mode === 'team'
+        ? captureTeamRuntimeArtifacts(root)
+        : undefined;
+      let teamLegacyCleared = false;
 
       // If session_id provided, clear only session-specific state
       if (sessionId) {
         validateSessionId(sessionId);
-        const requestedSessionOwnedPaths = findSessionOwnedStateFiles(mode, sessionId, root);
-        for (const teamStatePath of findSessionOwnedStateFiles('team', sessionId, root)) {
-          collectTeamNamesForCleanup(teamStatePath);
+        if (mode === 'team') blockForeignTeamPrimary(root, sessionId, teamCleanup);
+        const requestedSessionCandidates = findSessionOwnedStateCandidates(mode, sessionId, root)
+          .filter((candidate) => isStateCandidateForMode(mode, candidate) &&
+            isStateCandidateForProject(mode, candidate.path, candidate.state, root) &&
+            canClearStateForSession(candidate.state, sessionId));
+        const requestedSessionOwnedPaths = requestedSessionCandidates.map((candidate) => candidate.path);
+        const completedCandidates = findCompletedSessionStateCandidates(mode, root, sessionId)
+          .filter((candidate) => isStateCandidateForMode(mode, candidate) &&
+            isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+        const legacyCandidates = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode)
+          .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+        const localCandidates = discoverStatePaths(getWorkingDirectoryLocalStateClearCandidates(mode, root, sessionId), mode)
+          .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+        const convergedCandidates = discoverStatePaths(getConvergedStateCandidates(mode, root, sessionId), mode)
+          .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+        const operationCandidates = [...new Map([
+          ...requestedSessionCandidates,
+          ...completedCandidates,
+          ...legacyCandidates.filter((candidate) => canClearStateForSession(candidate.state, sessionId)),
+          ...localCandidates.filter((candidate) => canClearStateForSession(candidate.state, sessionId)),
+          ...convergedCandidates.filter((candidate) => canClearStateForSession(candidate.state, sessionId)),
+        ].map((candidate) => [candidate.path, candidate])).values()];
+        const directStatePath = getSessionStatePath(mode, root, sessionId);
+        const directCandidate = requestedSessionCandidates.find((candidate) => candidate.path === directStatePath) ?? requestedSessionCandidates[0];
+        const namedPrimaries = mode === 'autopilot' ? operationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
+        const namedPrimaryPaths = new Set(namedPrimaries.map((candidate) => candidate.path));
+        let directCleared = 0;
+        for (const candidate of namedPrimaries) {
+          const success = clearAutopilotMarkerCandidate(candidate, root);
+          if (!success || existsSync(candidate.path)) throw new Error(`primary state mutation failed; dependent state preserved: ${candidate.path}`);
+          directCleared += 1;
         }
-        if (mode === 'team') {
-          for (const teamStatePath of findCompletedSessionStateFiles('team', root, sessionId)) {
-            collectTeamNamesForCleanup(teamStatePath);
-          }
+        const completedSessionCleanup = clearCompletedSessionStateCandidates(
+          mode,
+          root,
+          sessionId,
+          completedCandidates.filter((candidate) => !namedPrimaryPaths.has(candidate.path)),
+          teamCleanup,
+        );
+        const runtimeCleanup = mode === 'team'
+          ? { cleared: 0, hadFailure: false }
+          : clearModeRuntimeArtifacts(mode, root, sessionId);
+        const sessionSignalCandidates = operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+        const signaledCandidateDirs = new Set<string>();
+        for (const candidate of sessionSignalCandidates) {
+          const signalDir = dirname(candidate.path);
+          if (signaledCandidateDirs.has(signalDir)) continue;
+          signaledCandidateDirs.add(signalDir);
+          const now = Date.now();
+          const signalPath = join(signalDir, 'cancel-signal-state.json');
+          const payload = {
+            active: true,
+            requested_at: new Date(now).toISOString(),
+            expires_at: new Date(now + CANCEL_SIGNAL_TTL_MS).toISOString(),
+            mode,
+            source: 'state_clear' as const,
+            ...(candidate.workflowRunId ? { target_workflow_run_id: candidate.workflowRunId } : {}),
+            target_state_sha256: createHash('sha256').update(candidate.snapshot).digest('hex'),
+          };
+          try { writeStateFileLocked(signalPath, payload); } catch { /* best-effort */ }
         }
-        const completedSessionCleanup = clearCompletedSessionStateCandidates(mode, root, sessionId);
-        const runtimeCleanup = clearModeRuntimeArtifacts(mode, root, sessionId);
-        writeSessionCancelSignal(root, sessionId, mode);
+        if (sessionSignalCandidates.length === 0 && namedPrimaries.length === 0) writeSessionCancelSignal(root, sessionId, mode, directCandidate);
+
+        const sessionCleanup = clearSessionOwnedStateCandidates(
+          mode,
+          root,
+          sessionId,
+          requestedSessionCandidates,
+          teamCleanup,
+        );
+        const legacyCleanup = clearLegacyStateCandidates(
+          mode,
+          root,
+          sessionId,
+          legacyCandidates,
+          teamCleanup,
+        );
+        const shouldUseLocalFallback = requestedSessionOwnedPaths.length === 0 &&
+          completedSessionCleanup.cleared === 0 &&
+          sessionCleanup.cleared === 0 &&
+          legacyCleanup.cleared === 0;
+        const workingDirectoryLocalCleanup = shouldUseLocalFallback
+          ? clearWorkingDirectoryLocalStateCandidates(mode, root, sessionId, localCandidates, teamCleanup)
+          : { cleared: 0, hadFailure: false };
+        const convergedCleanup = clearConvergedStateCandidates(mode, root, sessionId, convergedCandidates, teamCleanup);
+        let primarySuccess = true;
+        let ownerSessionId: string | undefined;
+        let ownerSessionCleanup = { cleared: 0, hadFailure: false };
+        let ownerLegacyCleanup = { cleared: 0, hadFailure: false };
 
         if (MODE_CONFIGS[mode as ExecutionMode]) {
-          const success = clearModeState(mode as ExecutionMode, root, sessionId);
-          const sessionCleanup = clearSessionOwnedStateCandidates(mode, root, sessionId);
-          const legacyCleanup = clearLegacyStateCandidates(mode, root, sessionId);
-          let ownerSessionId: string | undefined;
-          let ownerSessionCleanup = { cleared: 0, hadFailure: false, paths: [] as string[] };
-          let ownerLegacyCleanup = { cleared: 0, hadFailure: false };
+          const expectedDirectState = directCandidate?.state;
+          const clearPrimary = (): boolean => clearModeState(mode as ExecutionMode, root, sessionId, expectedDirectState);
+          const directCaptured = directCandidate?.path === directStatePath;
+          primarySuccess = clearModePrimaryWithTeamLock(mode, directStatePath, clearPrimary, directCaptured);
+          if (directCaptured && primarySuccess && !existsSync(directStatePath)) {
+            directCleared = 1;
+            if (mode === 'team' && directCandidate) teamCleanup.clearedSessions.add(sessionId);
+          } else if (mode === 'team' && directCaptured && directCandidate) {
+            recordTeamClearFailure(mode, directCandidate, primarySuccess ? 'skipped' : 'failed', teamCleanup);
+          }
 
           if (
             OWNER_SESSION_FALLBACK_MODES.has(mode) &&
             requestedSessionOwnedPaths.length === 0 &&
+            completedCandidates.length === 0 &&
+            legacyCandidates.length === 0 &&
             completedSessionCleanup.cleared === 0 &&
             sessionCleanup.cleared === 0 &&
-            legacyCleanup.cleared === 0
+            legacyCleanup.cleared === 0 &&
+            convergedCleanup.cleared === 0 &&
+            workingDirectoryLocalCleanup.cleared === 0
           ) {
             ownerSessionId = findSingleOwningSessionForMode(mode, root, sessionId);
+            if (ownerSessionId !== sessionId) ownerSessionId = undefined;
             if (ownerSessionId) {
-              if (mode === 'team') {
-                for (const teamStatePath of findSessionOwnedStateFiles('team', ownerSessionId, root)) {
-                  collectTeamNamesForCleanup(teamStatePath);
-                }
+              const ownerCandidates = findSessionOwnedStateCandidates(mode, ownerSessionId, root)
+                .filter((candidate) => isStateCandidateForMode(mode, candidate));
+              const ownerStatePath = getSessionStatePath(mode, root, ownerSessionId);
+              const ownerDirectCandidate = ownerCandidates.find((candidate) => candidate.path === ownerStatePath) ?? ownerCandidates[0];
+              const ownerNamedPrimary = mode === 'autopilot' && ownerDirectCandidate && hasNamedWorkflowMarker(ownerDirectCandidate.state) ? ownerDirectCandidate : undefined;
+              if (ownerNamedPrimary) {
+                const success = clearAutopilotMarkerCandidate(ownerNamedPrimary, root);
+                if (!success || existsSync(ownerNamedPrimary.path)) throw new Error('primary state mutation failed; dependent state preserved');
+              } else {
+                writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
+                clearModeState(mode as ExecutionMode, root, ownerSessionId, ownerDirectCandidate?.state);
               }
-              writeSessionCancelSignal(root, ownerSessionId, mode);
               const ownerRuntimeCleanup = clearModeRuntimeArtifacts(mode, root, ownerSessionId);
               runtimeCleanup.cleared += ownerRuntimeCleanup.cleared;
               runtimeCleanup.hadFailure ||= ownerRuntimeCleanup.hadFailure;
-              clearModeState(mode as ExecutionMode, root, ownerSessionId);
-              ownerSessionCleanup = clearSessionOwnedStateCandidates(mode, root, ownerSessionId);
+              ownerSessionCleanup = clearSessionOwnedStateCandidates(mode, root, ownerSessionId, ownerCandidates.filter((candidate) => candidate.path !== ownerNamedPrimary?.path));
               ownerLegacyCleanup = clearLegacyStateCandidates(mode, root, ownerSessionId);
             }
           }
 
-          const ghostNoteParts: string[] = [];
-          if (legacyCleanup.cleared > 0) {
-            ghostNoteParts.push('ghost legacy file also removed');
-          }
-          if (completedSessionCleanup.cleared > 0) {
-            ghostNoteParts.push(`removed ${completedSessionCleanup.cleared} completed-session orphan file${completedSessionCleanup.cleared === 1 ? '' : 's'}`);
-          }
-          if (sessionCleanup.cleared > 0) {
-            ghostNoteParts.push(`removed ${sessionCleanup.cleared} recovered session file${sessionCleanup.cleared === 1 ? '' : 's'}`);
-          }
-          if (runtimeCleanup.cleared > 0) {
-            ghostNoteParts.push(`removed ${runtimeCleanup.cleared} runtime artifact${runtimeCleanup.cleared === 1 ? '' : 's'}`);
-          }
-          if (ownerSessionId) {
-            ghostNoteParts.push(`cleared owning session: ${ownerSessionId}`);
-          }
-          const ghostNote = ghostNoteParts.length > 0 ? ` (${ghostNoteParts.join(', ')})` : '';
-          const runtimeCleanupNote = (() => {
-            if (mode !== 'team') return '';
-            const teamNames = [...cleanedTeamNames];
-            const removedRoots = cleanupTeamRuntimeState(root, teamNames);
-            const prunedMissions = pruneMissionBoardTeams(root, teamNames);
-            const details: string[] = [];
-            if (removedRoots > 0) details.push(`removed ${removedRoots} team runtime root(s)`);
-            if (prunedMissions > 0) details.push(`pruned ${prunedMissions} HUD mission entry(ies)`);
-            return details.length > 0 ? ` (${details.join(', ')})` : '';
-          })();
-          const clearedStateOrArtifacts = requestedSessionOwnedPaths.length +
-            completedSessionCleanup.cleared +
-            sessionCleanup.cleared +
-            legacyCleanup.cleared +
-            ownerSessionCleanup.cleared +
-            ownerLegacyCleanup.cleared +
-            runtimeCleanup.cleared;
-          if (!ownerSessionId && clearedStateOrArtifacts === 0 && success &&
-            !legacyCleanup.hadFailure &&
-            !sessionCleanup.hadFailure &&
-            !completedSessionCleanup.hadFailure &&
-            !ownerSessionCleanup.hadFailure &&
-            !ownerLegacyCleanup.hadFailure &&
-            !runtimeCleanup.hadFailure
-          ) {
-            return {
-              content: [{
-                type: 'text' as const,
-                text: formatStateClearNoopMessage(mode, root, sessionId)
-              }]
-            };
-          }
-          if (
-            success &&
-            !legacyCleanup.hadFailure &&
-            !sessionCleanup.hadFailure &&
-            !completedSessionCleanup.hadFailure &&
-            !ownerSessionCleanup.hadFailure &&
-            !ownerLegacyCleanup.hadFailure &&
-            !runtimeCleanup.hadFailure
-          ) {
-            return {
-              content: [{
-                type: 'text' as const,
-                text: `Successfully cleared state for mode: ${mode} in session: ${sessionId}${ghostNote}${runtimeCleanupNote}`
-              }]
-            };
-          } else {
-            return {
-              content: [{
-                type: 'text' as const,
-                text: `Warning: Some files could not be removed for mode: ${mode} in session: ${sessionId}${ghostNote}${runtimeCleanupNote}`
-              }]
-            };
-          }
         }
 
-        // Fallback for modes not in registry (e.g., ralplan)
-        const sessionCleanup = clearSessionOwnedStateCandidates(mode, root, sessionId);
-        const legacyCleanup = clearLegacyStateCandidates(mode, root, sessionId);
-        let ownerSessionId: string | undefined;
-        let ownerSessionCleanup = { cleared: 0, hadFailure: false, paths: [] as string[] };
-        let ownerLegacyCleanup = { cleared: 0, hadFailure: false };
-
-        if (
-          OWNER_SESSION_FALLBACK_MODES.has(mode) &&
-          requestedSessionOwnedPaths.length === 0 &&
-          completedSessionCleanup.cleared === 0 &&
-          sessionCleanup.cleared === 0 &&
-          legacyCleanup.cleared === 0
-        ) {
-          ownerSessionId = findSingleOwningSessionForMode(mode, root, sessionId);
-          if (ownerSessionId) {
-            if (mode === 'team') {
-              for (const teamStatePath of findSessionOwnedStateFiles('team', ownerSessionId, root)) {
-                collectTeamNamesForCleanup(teamStatePath);
-              }
-            }
-            writeSessionCancelSignal(root, ownerSessionId, mode);
-            const ownerRuntimeCleanup = clearModeRuntimeArtifacts(mode, root, ownerSessionId);
-            runtimeCleanup.cleared += ownerRuntimeCleanup.cleared;
-            runtimeCleanup.hadFailure ||= ownerRuntimeCleanup.hadFailure;
-            ownerSessionCleanup = clearSessionOwnedStateCandidates(mode, root, ownerSessionId);
-            ownerLegacyCleanup = clearLegacyStateCandidates(mode, root, ownerSessionId);
-          }
+        if (mode === 'team' && teamRuntimeSnapshots) {
+          const safeTeamSessions = new Set([...teamCleanup.clearedSessions].filter((sid) =>
+            !operationCandidates.some((candidate) =>
+              teamSessionIdForCandidate(candidate, sessionId) === sid && existsSync(candidate.path),
+            )));
+          const eligibleTeamSessions = new Set([...safeTeamSessions].filter((sid) =>
+            !existsSync(getSessionStatePath('team', root, sid))));
+          const teamRuntimeCleanup = clearTeamRuntimeArtifacts(root, eligibleTeamSessions, teamRuntimeSnapshots);
+          runtimeCleanup.cleared += teamRuntimeCleanup.cleared;
+          runtimeCleanup.hadFailure ||= teamRuntimeCleanup.hadFailure;
         }
 
-        const ghostNoteParts: string[] = [];
-        if (legacyCleanup.cleared > 0) {
-          ghostNoteParts.push('ghost legacy file also removed');
-        }
-        if (completedSessionCleanup.cleared > 0) {
-          ghostNoteParts.push(`removed ${completedSessionCleanup.cleared} completed-session orphan file${completedSessionCleanup.cleared === 1 ? '' : 's'}`);
-        }
-        if (sessionCleanup.cleared > 0) {
-          ghostNoteParts.push(`removed ${sessionCleanup.cleared} recovered session file${sessionCleanup.cleared === 1 ? '' : 's'}`);
-        }
-        if (runtimeCleanup.cleared > 0) {
-          ghostNoteParts.push(`removed ${runtimeCleanup.cleared} runtime artifact${runtimeCleanup.cleared === 1 ? '' : 's'}`);
-        }
-        if (ownerSessionId) {
-          ghostNoteParts.push(`cleared owning session: ${ownerSessionId}`);
-        }
-        const ghostNote = ghostNoteParts.length > 0 ? ` (${ghostNoteParts.join(', ')})` : '';
-        const runtimeCleanupNote = (() => {
-          if (mode !== 'team') return '';
-          const teamNames = [...cleanedTeamNames];
-          const removedRoots = cleanupTeamRuntimeState(root, teamNames);
-          const prunedMissions = pruneMissionBoardTeams(root, teamNames);
-          const details: string[] = [];
-          if (removedRoots > 0) details.push(`removed ${removedRoots} team runtime root(s)`);
-          if (prunedMissions > 0) details.push(`pruned ${prunedMissions} HUD mission entry(ies)`);
-          return details.length > 0 ? ` (${details.join(', ')})` : '';
-        })();
-        const clearedStateOrArtifacts = requestedSessionOwnedPaths.length +
-          completedSessionCleanup.cleared +
+        // Re-check after candidate clears so a canonical replacement cannot
+        // authorize cleanup of foreign Team state.
+        if (mode === 'team') blockForeignTeamPrimary(root, sessionId, teamCleanup);
+        const ghostNote = formatStateClearCleanupNote(
+          legacyCleanup.cleared,
+          completedSessionCleanup.cleared,
+          sessionCleanup.cleared,
+          workingDirectoryLocalCleanup.cleared,
+          convergedCleanup.cleared,
+          runtimeCleanup.cleared,
+          ownerSessionId,
+        );
+        const clearedStateOrArtifacts = directCleared + completedSessionCleanup.cleared +
           sessionCleanup.cleared +
           legacyCleanup.cleared +
+          convergedCleanup.cleared +
+          workingDirectoryLocalCleanup.cleared +
           ownerSessionCleanup.cleared +
           ownerLegacyCleanup.cleared +
           runtimeCleanup.cleared;
-        const hadFailure = legacyCleanup.hadFailure || sessionCleanup.hadFailure ||
+        // Every mode needs this backstop: a captured candidate can be skipped
+        // without any cleanup reporting a failure (its owning cleanup never
+        // runs, or its snapshot predicate no longer matches) and still be left
+        // on disk. Reporting success there hides a half-cancelled mode. The one
+        // survivor that is not this caller's failure is a path another session
+        // now owns: those bytes are a replacement run, not leftover state.
+        const capturedCleanupIncomplete = operationCandidates.some((candidate) => {
+          if (!existsSync(candidate.path)) return false;
+          if (mode === 'team') return true;
+          const current = readJsonRecordStrict(candidate.path);
+          if (!current) return true;
+          const survivorOwner = getStateSessionOwner(current);
+          return !(survivorOwner !== undefined && survivorOwner !== sessionId);
+        });
+        const hadFailure = !primarySuccess || capturedCleanupIncomplete ||
+          legacyCleanup.hadFailure || sessionCleanup.hadFailure ||
+          workingDirectoryLocalCleanup.hadFailure || convergedCleanup.hadFailure ||
           completedSessionCleanup.hadFailure || ownerSessionCleanup.hadFailure ||
           ownerLegacyCleanup.hadFailure || runtimeCleanup.hadFailure;
         if (!ownerSessionId && clearedStateOrArtifacts === 0 && !hadFailure) {
@@ -896,8 +1785,9 @@ export const stateClearTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: `${hadFailure ? 'Warning: Some files could not be removed' : 'Successfully cleared state'} for mode: ${mode} in session: ${sessionId}${ghostNote}${runtimeCleanupNote}`
-          }]
+            text: `${hadFailure ? 'Warning: Some files could not be removed' : 'Successfully cleared state'} for mode: ${mode} in session: ${sessionId}${ghostNote}${mode === 'team' ? ` (${TEAM_RUNTIME_PRESERVATION_NOTE})` : ''}`
+          }],
+          ...(hadFailure ? { isError: true } : {}),
         };
       }
 
@@ -905,7 +1795,37 @@ export const stateClearTool: ToolDefinition<{
       // Write cancel signals FIRST (before deleting files) so the stop hook's
       // isSessionCancelInProgress check sees the signal during the deletion window.
       // Mirrors the session_id path at line ~403. (patch: fix missing cancel signal)
-      {
+      const broadUnresolvedTeamStatePaths = mode === 'team'
+        ? findUnresolvedTeamStatePaths([
+          ...getLegacyStateFileCandidates(mode, root),
+          ...getWorkingDirectoryLocalStateClearCandidates(mode, root),
+          ...getConvergedStateCandidates(mode, root),
+          ...getAllRootSessionStatePaths(mode, root),
+        ])
+        : [];
+      const broadLegacyCandidates = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode)
+        .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+      const broadSessionCandidates = [...new Map([
+        ...findSessionOwnedStateCandidatesForSessions(mode, listSessionIds(root), root),
+        ...discoverAllRootSessionStateCandidates(mode, root),
+      ].map((candidate) => [candidate.path, candidate])).values()]
+        .filter((candidate) => isStateCandidateForMode(mode, candidate) &&
+          isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+      const broadConvergedCandidates = discoverStatePaths(getConvergedStateCandidates(mode, root), mode)
+        .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
+      const broadOperationCandidates = [...new Map([
+        ...broadLegacyCandidates,
+        ...broadSessionCandidates,
+        ...broadConvergedCandidates,
+      ].map((candidate) => [candidate.path, candidate])).values()];
+      const broadNamedPrimaries = mode === 'autopilot' ? broadOperationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
+      for (const candidate of broadNamedPrimaries) {
+        const success = clearAutopilotMarkerCandidate(candidate, root);
+        if (!success || existsSync(candidate.path)) throw new Error(`primary state mutation failed; dependent state preserved: ${candidate.path}`);
+      }
+      const broadLegacySignalCandidates = broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+      const broadSessionSignalCandidates = broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+      if (broadLegacySignalCandidates.length > 0 || broadSessionSignalCandidates.length > 0) {
         const now = Date.now();
         const cancelSignalPayload = {
           active: true,
@@ -914,85 +1834,143 @@ export const stateClearTool: ToolDefinition<{
           mode,
           source: 'state_clear' as const,
         };
-        // Write to legacy path (checked by stop hook fallback)
-        const legacySignalPath = join(getOmcRoot(root), 'state', 'cancel-signal-state.json');
-        try { atomicWriteJsonSync(legacySignalPath, cancelSignalPayload); } catch { /* best-effort */ }
-        // Write to each session path (checked by stop hook primary check)
-        for (const sid of listSessionIds(root)) {
-          try {
-            const sessionSignalPath = resolveSessionStatePath('cancel-signal', sid, root);
-            atomicWriteJsonSync(sessionSignalPath, cancelSignalPayload);
-          } catch { /* best-effort */ }
+        const signaledLegacyDirs = new Set<string>();
+        for (const legacyCandidate of broadLegacySignalCandidates) {
+          const signalDir = dirname(legacyCandidate.path);
+          if (signaledLegacyDirs.has(signalDir)) continue;
+          signaledLegacyDirs.add(signalDir);
+          const legacySignalPath = join(signalDir, 'cancel-signal-state.json');
+          const legacyPayload = {
+            ...cancelSignalPayload,
+            ...(legacyCandidate.workflowRunId ? { target_workflow_run_id: legacyCandidate.workflowRunId } : {}),
+            target_state_sha256: createHash('sha256').update(legacyCandidate.snapshot).digest('hex'),
+          };
+          try { writeStateFileLocked(legacySignalPath, legacyPayload); } catch { /* best-effort */ }
+        }
+        const signaledOwners = new Set<string>();
+        for (const candidate of broadSessionSignalCandidates) {
+          const owner = candidate.ownerSessionId;
+          if (!owner || signaledOwners.has(owner)) continue;
+          signaledOwners.add(owner);
+          try { writeSessionCancelSignal(root, owner, mode, candidate); } catch { /* best-effort */ }
         }
       }
-      const runtimeCleanup = clearModeRuntimeArtifacts(mode, root);
+      const runtimeCleanup = mode === 'team'
+        ? { cleared: 0, hadFailure: false }
+        : clearModeRuntimeArtifacts(mode, root);
       let clearedCount = 0;
-      const errors: string[] = [];
-      if (mode === 'team') {
-        collectTeamNamesForCleanup(getStateFilePath(root, 'team'));
-      }
-
+      const errors: string[] = broadUnresolvedTeamStatePaths.map((path) => `unresolved Team state: ${path}`);
       // Clear legacy path
       if (MODE_CONFIGS[mode as ExecutionMode]) {
-        const primaryLegacyStatePath = getStateFilePath(root, mode as ExecutionMode);
-        if (existsSync(primaryLegacyStatePath)) {
-          if (clearModeState(mode as ExecutionMode, root)) {
+        const primaryLegacyStatePath = getStatePath(mode, root);
+        const primaryCandidate = broadLegacyCandidates.find((candidate) => candidate.path === primaryLegacyStatePath);
+        if (primaryCandidate) {
+          const clearPrimary = (): boolean => clearModeState(mode as ExecutionMode, root, undefined, primaryCandidate.state);
+          const success = clearModePrimaryWithTeamLock(mode, primaryLegacyStatePath, clearPrimary);
+          if (success && !existsSync(primaryCandidate.path)) {
             clearedCount++;
-          } else {
+            if (mode === 'team') {
+              teamLegacyCleared = true;
+              const ownerSessionId = teamSessionIdForCandidate(primaryCandidate);
+              if (ownerSessionId) teamCleanup.clearedSessions.add(ownerSessionId);
+            }
+          } else if (existsSync(primaryCandidate.path)) {
+            if (mode === 'team') {
+              recordTeamClearFailure(mode, primaryCandidate, success ? 'skipped' : 'failed', teamCleanup);
+            }
+            errors.push('legacy path skipped');
+          } else if (!success) {
             errors.push('legacy path');
           }
         }
       }
 
-      const extraLegacyCleanup = clearLegacyStateCandidates(mode, root);
+      const extraLegacyCleanup = clearLegacyStateCandidates(
+        mode,
+        root,
+        undefined,
+        broadLegacyCandidates,
+        teamCleanup,
+      );
       clearedCount += extraLegacyCleanup.cleared;
       if (extraLegacyCleanup.hadFailure) {
         errors.push('legacy path');
+      }
+      const convergedCleanup = clearConvergedStateCandidates(
+        mode,
+        root,
+        undefined,
+        broadConvergedCandidates,
+        teamCleanup,
+      );
+      clearedCount += convergedCleanup.cleared;
+      if (convergedCleanup.hadFailure) {
+        errors.push('converged paths');
       }
       clearedCount += runtimeCleanup.cleared;
       if (runtimeCleanup.hadFailure) {
         errors.push('runtime artifacts');
       }
+      const processedBroadPaths = new Set([
+        ...broadLegacyCandidates.map((candidate) => candidate.path),
+        ...broadConvergedCandidates.map((candidate) => candidate.path),
+      ]);
 
-      // Clear all session-scoped state files
-      const sessionIds = listSessionIds(root);
-      for (const sid of sessionIds) {
-        if (mode === 'team') {
-          collectTeamNamesForCleanup(resolveSessionStatePath('team', sid, root));
-        }
-        if (MODE_CONFIGS[mode as ExecutionMode]) {
-          // Only clear if state file exists - avoid false counts for missing files
-          const sessionStatePath = getStateFilePath(root, mode as ExecutionMode, sid);
-          if (existsSync(sessionStatePath)) {
-            if (clearModeState(mode as ExecutionMode, root, sid)) {
-              clearedCount++;
-            } else {
-              errors.push(`session: ${sid}`);
-            }
+      // Clear each captured session candidate by its exact discovered path.
+      for (const candidate of broadSessionCandidates) {
+        if (processedBroadPaths.has(candidate.path)) continue;
+        processedBroadPaths.add(candidate.path);
+        const result = clearDiscoveredStateCandidate(
+          candidate,
+          (current) => isStateCandidateForProject(mode, candidate.path, current, root),
+          emergencyRecoveryOptionsForProject(mode, candidate.path, root),
+          mode === 'team',
+        );
+        if (result === 'cleared') {
+          clearedCount++;
+          if (mode === 'team') {
+            const ownerSessionId = teamSessionIdForCandidate(candidate);
+            if (ownerSessionId) teamCleanup.clearedSessions.add(ownerSessionId);
           }
-        } else {
-          const statePath = resolveSessionStatePath(mode, sid, root);
-          if (existsSync(statePath)) {
-            try {
-              unlinkSync(statePath);
-              clearedCount++;
-            } catch {
-              errors.push(`session: ${sid}`);
-            }
-          }
+        } else if (result === 'failed' || existsSync(candidate.path)) {
+          recordTeamClearFailure(mode, candidate, result, teamCleanup);
+          errors.push(`session candidate: ${candidate.path}`);
         }
       }
-
-      let removedTeamRoots = 0;
-      let prunedMissionEntries = 0;
-      if (mode === 'team') {
-        const teamNames = [...cleanedTeamNames];
-        const removeSelector = teamNames.length > 0 ? teamNames : undefined;
-        removedTeamRoots = cleanupTeamRuntimeState(root, removeSelector);
-        prunedMissionEntries = pruneMissionBoardTeams(root, removeSelector);
+      const broadCapturedCandidates = [...new Map([
+        ...broadLegacyCandidates,
+        ...broadConvergedCandidates,
+        ...broadSessionCandidates,
+      ].map((candidate) => [candidate.path, candidate])).values()];
+      const capturedCleanupIncomplete = broadCapturedCandidates.some((candidate) => existsSync(candidate.path));
+      if (mode === 'team' && teamRuntimeSnapshots) {
+        const safeTeamSessions = new Set([...teamCleanup.clearedSessions].filter((sid) =>
+          !broadCapturedCandidates.some((candidate) =>
+            teamSessionIdForCandidate(candidate) === sid && existsSync(candidate.path),
+          )));
+        const eligibleTeamSessions = new Set([...safeTeamSessions].filter((sid) =>
+          !existsSync(getSessionStatePath('team', root, sid))));
+        const teamRuntimeCleanup = clearTeamRuntimeArtifacts(root, eligibleTeamSessions, teamRuntimeSnapshots);
+        runtimeCleanup.cleared += teamRuntimeCleanup.cleared;
+        runtimeCleanup.hadFailure ||= teamRuntimeCleanup.hadFailure;
+        if ((teamLegacyCleared || broadCapturedCandidates.length > 0) &&
+          !teamCleanup.blocked && errors.length === 0 && !capturedCleanupIncomplete) {
+          const sharedRuntimeCleanup = clearTeamRuntimeArtifacts(root, [], teamRuntimeSnapshots, true);
+          runtimeCleanup.cleared += sharedRuntimeCleanup.cleared;
+          runtimeCleanup.hadFailure ||= sharedRuntimeCleanup.hadFailure;
+        }
       }
+      if (runtimeCleanup.hadFailure && !errors.includes('runtime artifacts')) {
+        errors.push('runtime artifacts');
+      }
+      for (const candidate of broadCapturedCandidates) {
+        if (existsSync(candidate.path) && !errors.some((error) => error.includes(candidate.path))) {
+          errors.push(`captured candidate survived: ${candidate.path}`);
+        }
+      }
+      clearedCount = broadCapturedCandidates.filter((candidate) => !existsSync(candidate.path)).length + runtimeCleanup.cleared;
 
-      if (clearedCount === 0 && errors.length === 0 && removedTeamRoots === 0 && prunedMissionEntries === 0) {
+      if (clearedCount === 0 && errors.length === 0) {
         return {
           content: [{
             type: 'text' as const,
@@ -1006,12 +1984,7 @@ export const stateClearTool: ToolDefinition<{
         message += `\n- Errors: ${errors.join(', ')}`;
       }
       if (mode === 'team') {
-        if (removedTeamRoots > 0) {
-          message += `\n- Team runtime roots removed: ${removedTeamRoots}`;
-        }
-        if (prunedMissionEntries > 0) {
-          message += `\n- HUD mission entries pruned: ${prunedMissionEntries}`;
-        }
+        message += `\n- ${TEAM_RUNTIME_PRESERVATION_NOTE}`;
       }
       message += '\nWARNING: No session_id provided. Cleared legacy plus all session-scoped state; this is a broad operation that may affect other sessions.';
 
@@ -1019,7 +1992,8 @@ export const stateClearTool: ToolDefinition<{
         content: [{
           type: 'text' as const,
           text: message
-        }]
+        }],
+        ...(errors.length > 0 ? { isError: true } : {})
       };
     } catch (error) {
       return {
@@ -1030,7 +2004,7 @@ export const stateClearTool: ToolDefinition<{
         isError: true
       };
     }
-  }
+  }),
 };
 
 // ============================================================================
@@ -1040,27 +2014,41 @@ export const stateClearTool: ToolDefinition<{
 export const stateListActiveTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
   session_id: z.ZodOptional<z.ZodString>;
+  all: z.ZodOptional<z.ZodBoolean>;
 }> = {
   name: 'state_list_active',
-  description: 'List all currently active modes. Returns which modes have active state files.',
+  description: 'List all currently active modes. By default, scopes to the current session (OMC_SESSION_ID). Pass all:true to list active modes across all sessions.',
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
-    session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
+    session_id: z.string().optional().describe('Explicit session ID to scope the listing. Overrides OMC_SESSION_ID when provided.'),
+    all: z.boolean().optional().describe('When true, list active modes across all sessions (legacy + every session-scoped dir). Overrides the default current-session scope.'),
   },
-  handler: async (args) => {
-    const { workingDirectory, session_id } = args;
+  // Aggregate reads resolve a state path per session x mode. getGitTopLevel caches only hits, so a
+  // non-git cwd re-runs `git rev-parse` per resolution. The scope memoizes git probes and project ids
+  // for this call only.
+  handler: (args) => withWorktreePathRenderScope(async () => {
+    const { workingDirectory, session_id, all } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
-      const sessionId = session_id as string | undefined;
+      const root = resolveStateWorkingDirectory(workingDirectory);
 
-      // If session_id provided, show modes active for that specific session
+      // Resolve the effective session ID:
+      //   1. Explicit session_id arg wins (back-compat for callers that pass it directly).
+      //   2. all:true opts out of session scoping entirely → show everything.
+      //   3. Otherwise default to the current session via resolveSessionId({context:'cli'}).
+      const explicitSessionId = session_id as string | undefined;
+      const showAll = all === true;
+      const sessionId: string | undefined = explicitSessionId
+        ?? (showAll ? undefined : resolveSessionId({ context: 'cli' }));
+
+      // If session_id resolved (explicit or current session), show modes for that session
       if (sessionId) {
         validateSessionId(sessionId);
 
         // Get active modes from registry for this session
-        const activeModes: string[] = [...getActiveModes(root, sessionId)];
+        const activeModes: string[] = [...getActiveModes(root, sessionId)]
+          .filter((activeMode) => !isRetiredWorkflowMode(activeMode));
 
         for (const mode of EXTRA_STATE_ONLY_MODES) {
           try {
@@ -1068,12 +2056,19 @@ export const stateListActiveTool: ToolDefinition<{
             if (existsSync(statePath)) {
               const content = readFileSync(statePath, 'utf-8');
               const state = JSON.parse(content);
-              if (state.active) {
+              if (state.active && canClearStateForSession(state, sessionId)) {
                 activeModes.push(mode);
               }
             }
           } catch {
             // Ignore parse errors
+          }
+        }
+
+        for (const mode of CONVERGED_STATE_PATH_MODES) {
+          if (isRetiredWorkflowMode(mode)) continue;
+          if (!activeModes.includes(mode) && hasActiveConvergedState(mode, root, sessionId)) {
+            activeModes.push(mode);
           }
         }
 
@@ -1100,7 +2095,8 @@ export const stateListActiveTool: ToolDefinition<{
       const modeSessionMap = new Map<string, string[]>();
 
       // Check legacy paths
-      const legacyActiveModes: string[] = [...getActiveModes(root)];
+      const legacyActiveModes: string[] = [...getActiveModes(root)]
+        .filter((activeMode) => !isRetiredWorkflowMode(activeMode));
       for (const mode of EXTRA_STATE_ONLY_MODES) {
         const statePath = getStatePath(mode, root);
         if (existsSync(statePath)) {
@@ -1116,6 +2112,13 @@ export const stateListActiveTool: ToolDefinition<{
         }
       }
 
+      for (const mode of CONVERGED_STATE_PATH_MODES) {
+        if (isRetiredWorkflowMode(mode)) continue;
+        if (!legacyActiveModes.includes(mode) && hasActiveConvergedState(mode, root)) {
+          legacyActiveModes.push(mode);
+        }
+      }
+
       for (const mode of legacyActiveModes) {
         if (!modeSessionMap.has(mode)) {
           modeSessionMap.set(mode, []);
@@ -1126,7 +2129,8 @@ export const stateListActiveTool: ToolDefinition<{
       // Check all sessions
       const sessionIds = listSessionIds(root);
       for (const sid of sessionIds) {
-        const sessionActiveModes: string[] = [...getActiveModes(root, sid)];
+        const sessionActiveModes: string[] = [...getActiveModes(root, sid)]
+          .filter((activeMode) => !isRetiredWorkflowMode(activeMode));
 
         for (const mode of EXTRA_STATE_ONLY_MODES) {
           try {
@@ -1134,7 +2138,7 @@ export const stateListActiveTool: ToolDefinition<{
             if (existsSync(statePath)) {
               const content = readFileSync(statePath, 'utf-8');
               const state = JSON.parse(content);
-              if (state.active) {
+              if (state.active && canClearStateForSession(state, sid)) {
                 sessionActiveModes.push(mode);
               }
             }
@@ -1180,7 +2184,7 @@ export const stateListActiveTool: ToolDefinition<{
         isError: true
       };
     }
-  }
+  })
 };
 
 // ============================================================================
@@ -1200,11 +2204,12 @@ export const stateGetStatusTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
   },
-  handler: async (args) => {
+  // Same per-call git probe memo as state_list_active.
+  handler: (args) => withWorktreePathRenderScope(async () => {
     const { mode, workingDirectory, session_id } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveStateWorkingDirectory(workingDirectory);
       const sessionId = session_id as string | undefined;
 
       if (mode) {
@@ -1214,26 +2219,27 @@ export const stateGetStatusTool: ToolDefinition<{
         if (sessionId) {
           // Session-specific status
           validateSessionId(sessionId);
-          const statePath = MODE_CONFIGS[mode as ExecutionMode]
-            ? getStateFilePath(root, mode as ExecutionMode, sessionId)
-            : resolveSessionStatePath(mode, sessionId, root);
+          const statePath = getSessionStatePath(mode, root, sessionId);
 
-          const active = MODE_CONFIGS[mode as ExecutionMode]
+          const active = !isRetiredWorkflowMode(mode) && (MODE_CONFIGS[mode as ExecutionMode]
             ? isModeActive(mode as ExecutionMode, root, sessionId)
             : existsSync(statePath) && (() => {
                 try {
                   const content = readFileSync(statePath, 'utf-8');
                   const state = JSON.parse(content);
-                  return state.active === true;
+                  return state.active === true && canClearStateForSession(state, sessionId);
                 } catch { return false; }
-              })();
+              })());
 
           let statePreview = 'No state file';
           if (existsSync(statePath)) {
             try {
               const content = readFileSync(statePath, 'utf-8');
               const state = JSON.parse(content);
-              statePreview = JSON.stringify(state, null, 2).slice(0, 500);
+              const owner = getStateSessionOwner(state);
+              if (!owner || owner === sessionId) {
+                statePreview = JSON.stringify(publicStateForMode(mode, state), null, 2).slice(0, 500);
+              }
               if (statePreview.length >= 500) statePreview += '\n...(truncated)';
             } catch {
               statePreview = 'Error reading state file';
@@ -1241,9 +2247,10 @@ export const stateGetStatusTool: ToolDefinition<{
           }
 
           lines.push(`### Session: ${sessionId}`);
-          lines.push(`- **Active:** ${active ? 'Yes' : 'No'}`);
+          const visible = !existsSync(statePath) || statePreview !== 'No state file' && !statePreview.includes('Error reading state file');
+          lines.push(`- **Active:** ${visible && active ? 'Yes' : 'No'}`);
           lines.push(`- **State Path:** ${statePath}`);
-          lines.push(`- **Exists:** ${existsSync(statePath) ? 'Yes' : 'No'}`);
+          lines.push(`- **Exists:** ${visible && existsSync(statePath) ? 'Yes' : 'No'}`);
           lines.push(`\n### State Preview\n\`\`\`json\n${statePreview}\n\`\`\``);
 
           return {
@@ -1256,7 +2263,7 @@ export const stateGetStatusTool: ToolDefinition<{
 
         // No session_id: show all sessions + legacy
         const legacyPath = getStatePath(mode, root);
-        const legacyActive = MODE_CONFIGS[mode as ExecutionMode]
+        const legacyActive = !isRetiredWorkflowMode(mode) && (MODE_CONFIGS[mode as ExecutionMode]
           ? isModeActive(mode as ExecutionMode, root)
           : existsSync(legacyPath) && (() => {
               try {
@@ -1264,7 +2271,7 @@ export const stateGetStatusTool: ToolDefinition<{
                 const state = JSON.parse(content);
                 return state.active === true;
               } catch { return false; }
-            })();
+            })());
 
         lines.push(`### Legacy Path`);
         lines.push(`- **Active:** ${legacyActive ? 'Yes' : 'No'}`);
@@ -1272,7 +2279,7 @@ export const stateGetStatusTool: ToolDefinition<{
         lines.push(`- **Exists:** ${existsSync(legacyPath) ? 'Yes' : 'No'}\n`);
 
         // Show active sessions for this mode
-        const activeSessions = MODE_CONFIGS[mode as ExecutionMode]
+        const activeSessions = isRetiredWorkflowMode(mode) ? [] : MODE_CONFIGS[mode as ExecutionMode]
           ? getActiveSessionsForMode(mode as ExecutionMode, root)
           : listSessionIds(root).filter(sid => {
               try {
@@ -1280,7 +2287,7 @@ export const stateGetStatusTool: ToolDefinition<{
                 if (existsSync(sessionPath)) {
                   const content = readFileSync(sessionPath, 'utf-8');
                   const state = JSON.parse(content);
-                  return state.active === true;
+                  return state.active === true && canClearStateForSession(state, sid);
                 }
                 return false;
               } catch {
@@ -1306,7 +2313,9 @@ export const stateGetStatusTool: ToolDefinition<{
       }
 
       // All modes status
-      const statuses = getAllModeStatuses(root, sessionId);
+      const statuses = getAllModeStatuses(root, sessionId).map((status) =>
+        isRetiredWorkflowMode(status.mode) ? { ...status, active: false } : status,
+      );
       const lines = sessionId
         ? [`## All Mode Statuses (session: ${sessionId})\n`]
         : ['## All Mode Statuses\n'];
@@ -1317,7 +2326,7 @@ export const stateGetStatusTool: ToolDefinition<{
         lines.push(`   Path: \`${status.stateFilePath}\``);
 
         // Show active sessions if no specific session_id
-        if (!sessionId && MODE_CONFIGS[status.mode]) {
+        if (!sessionId && !isRetiredWorkflowMode(status.mode) && MODE_CONFIGS[status.mode]) {
           const activeSessions = getActiveSessionsForMode(status.mode, root);
           if (activeSessions.length > 0) {
             lines.push(`   Active sessions: ${activeSessions.join(', ')}`);
@@ -1335,7 +2344,7 @@ export const stateGetStatusTool: ToolDefinition<{
           try {
             const content = readFileSync(statePath, 'utf-8');
             const state = JSON.parse(content);
-            active = state.active === true;
+            active = state.active === true && (!sessionId || canClearStateForSession(state, sessionId));
           } catch {
             // Ignore parse errors
           }
@@ -1360,7 +2369,114 @@ export const stateGetStatusTool: ToolDefinition<{
         isError: true
       };
     }
-  }
+  })
+};
+
+const stateMigrateNonGitTool: ToolDefinition<any> = {
+  name: 'state_migrate_non_git',
+  description: 'Explicitly copy session-owned JSON state from a legacy non-git .omc root into the canonical non-git state root without overwriting or deleting source files.',
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  schema: {
+    workingDirectory: z.string().optional().describe('Legacy non-git working directory containing .omc/state/sessions/<session_id>'),
+    session_id: z.string().describe('Exact session owner to migrate'),
+  },
+  handler: async (args: { workingDirectory?: string; session_id?: string }) => {
+    try {
+      if (!args.session_id) throw new Error('session_id is required');
+      validateSessionId(args.session_id);
+      const sourceRoot = realpathSync(resolve(args.workingDirectory || process.cwd()));
+      const trustedWorkingDirectory = realpathSync(resolve(process.cwd()));
+      const sourceFromTrustedCwd = relative(trustedWorkingDirectory, sourceRoot);
+      if (sourceFromTrustedCwd === '..' || sourceFromTrustedCwd.startsWith(`..${sep}`) || isAbsolute(sourceFromTrustedCwd)) {
+        throw new Error('state_migrate_non_git refuses a source outside the trusted session working directory');
+      }
+      const gitProbe = probeGitTopLevel(sourceRoot);
+      if (gitProbe.status === 'ok') throw new Error('state_migrate_non_git only accepts a non-git source directory');
+      if (findGitMetadataDir(sourceRoot)) throw new Error('state_migrate_non_git refuses a directory with Git metadata');
+      if (gitProbe.status !== 'not_a_repository') throw new Error('state_migrate_non_git refused a failed Git probe');
+      const authorizedHome = realpathSync(homedir());
+      const sourceFromHome = relative(authorizedHome, sourceRoot);
+      if (sourceFromHome === '..' || sourceFromHome.startsWith(`..${sep}`) || isAbsolute(sourceFromHome)) {
+        throw new Error('state_migrate_non_git refuses a source outside the authorized home boundary');
+      }
+      if (isSensitiveStateLocation(sourceRoot)) throw new Error('state_migrate_non_git refuses sensitive source directories');
+
+      // Keep the validated non-Git source as the identity input. Replacing it
+      // with HOME would let a Git checkout at HOME change the centralized
+      // namespace on the second root-resolution pass.
+      const canonicalOmc = getOmcRoot(sourceRoot);
+      const sourceDir = join(sourceRoot, OmcPaths.ROOT, 'state', 'sessions', args.session_id);
+      const destinationDir = join(canonicalOmc, 'state', 'sessions', args.session_id);
+      const report = { source: sourceDir, destination: destinationDir, copied: [] as string[], skipped: [] as string[], rejected: [] as string[] };
+
+      const sourceOmc = join(sourceRoot, OmcPaths.ROOT);
+      if (!existsSync(sourceOmc)) {
+        return { content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }] };
+      }
+      const sourceState = join(sourceOmc, 'state');
+      const sourceSessions = join(sourceState, 'sessions');
+      for (const path of [sourceOmc, sourceState, sourceSessions]) {
+        if (!existsSync(path)) {
+          return { content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }] };
+        }
+        if (lstatSync(path).isSymbolicLink()) throw new Error('state_migrate_non_git refuses symlinked legacy state paths');
+      }
+      if (!existsSync(sourceDir)) {
+        return { content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }] };
+      }
+      const destinationState = join(canonicalOmc, 'state');
+      const destinationSessions = join(destinationState, 'sessions');
+      const migrationRoots = [canonicalOmc, destinationState, destinationSessions, destinationDir];
+      if (lstatSync(sourceDir).isSymbolicLink() || migrationRoots.some((path) => existsSync(path) && lstatSync(path).isSymbolicLink())) {
+        throw new Error('state_migrate_non_git refuses symlinked migration roots');
+      }
+      ensureMigrationDirectoryTree(canonicalOmc, destinationDir);
+      for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const sourcePath = join(sourceDir, entry.name);
+        const sourceFd = openSync(sourcePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        let sourceBytes: Buffer;
+        try {
+          const sourceStat = fstatSync(sourceFd);
+          if (!sourceStat.isFile()) throw new Error('state_migrate_non_git refuses a non-file source entry');
+          if (sourceStat.size > MAX_MIGRATION_FILE_BYTES) {
+            report.rejected.push(entry.name);
+            continue;
+          }
+          sourceBytes = Buffer.alloc(sourceStat.size);
+          const bytesRead = sourceStat.size === 0 ? 0 : readSync(sourceFd, sourceBytes, 0, sourceStat.size, 0);
+          if (bytesRead !== sourceStat.size) {
+            report.rejected.push(entry.name);
+            continue;
+          }
+        } finally {
+          closeSync(sourceFd);
+        }
+        let state: Record<string, unknown> | null = null;
+        try { state = JSON.parse(sourceBytes.toString('utf8')) as Record<string, unknown>; } catch { /* rejected below */ }
+        if (!state || getStateSessionOwner(state) !== args.session_id) {
+          report.rejected.push(entry.name);
+          continue;
+        }
+        const destinationPath = join(destinationDir, entry.name);
+        ensureMigrationDirectoryTree(canonicalOmc, destinationDir);
+        if (existsSync(destinationPath)) {
+          report.skipped.push(entry.name);
+          continue;
+        }
+        try {
+          writeFileSync(destinationPath, sourceBytes, { flag: 'wx', mode: 0o600 });
+          report.copied.push(entry.name);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') report.skipped.push(entry.name);
+          else throw error;
+        }
+      }
+      return { content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text' as const, text: `Error migrating non-git state: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
+    }
+  },
 };
 
 /**
@@ -1372,4 +2488,5 @@ export const stateTools = [
   stateClearTool,
   stateListActiveTool,
   stateGetStatusTool,
+  stateMigrateNonGitTool,
 ];

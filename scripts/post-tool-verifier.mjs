@@ -6,22 +6,99 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, unlinkSync } from 'fs';
-import { closeSync, openSync, readSync, statSync } from 'fs';
 import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
+import { encodeProjectPath } from './lib/encode-project-path.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { resolveContextPercent } from './lib/context-usage.mjs';
+import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
+import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
+import { loadContextText } from './lib/context-text-loader.mjs';
 
-const AGENT_OUTPUT_ANALYSIS_LIMIT = parseInt(process.env.OMC_AGENT_OUTPUT_ANALYSIS_LIMIT || '12000', 10);
-const AGENT_OUTPUT_SUMMARY_LIMIT = parseInt(process.env.OMC_AGENT_OUTPUT_SUMMARY_LIMIT || '360', 10);
-const PREEMPTIVE_WARNING_THRESHOLD_PERCENT = parseInt(process.env.OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT || '70', 10);
-const PREEMPTIVE_CRITICAL_THRESHOLD_PERCENT = parseInt(process.env.OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT || '90', 10);
-const PREEMPTIVE_COOLDOWN_MS = parseInt(process.env.OMC_PREEMPTIVE_COMPACTION_COOLDOWN_MS || '60000', 10);
-const PREEMPTIVE_TRANSCRIPT_TAIL_BYTES = 4096;
+const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
+
+// Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true). The module is loaded by main() only when the switch is on,
+// so with the switch off the messages below are the ones this hook always produced.
+let contextText = null;
+const HOOK_DISABLED =
+  process.env.DISABLE_OMC === '1' ||
+  process.env.DISABLE_OMC === 'true' ||
+  SKIP_HOOKS.includes('post-tool-use');
+
+const DEFAULT_AGENT_OUTPUT_ANALYSIS_LIMIT = 12_000;
+const DEFAULT_AGENT_OUTPUT_SUMMARY_LIMIT = 360;
+const DEFAULT_PREEMPTIVE_COOLDOWN_MS = 60_000;
+
+const CONTEXT_PRUNING_QUESTIONS = JEV_POINTS['context-pruning'].variants.script.questionSets[0];
+
+const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteria);
+
+/**
+ * Staleness label from a Jev answer. Only a score answer counts; another
+ * answer type yields no label, even when it carries a `choice`. A score answer
+ * carries only `score` (0 = fresh ... 3 = stale), so it is rounded to the
+ * nearest label; a score outside 0..3 or a non-number yields no label. A
+ * string `choice` that names one of the labels (case-insensitively) wins.
+ */
+function stalenessLabelOf(answer) {
+  if (answer?.type !== 'score') return undefined;
+  const choice = choiceOf(answer);
+  if (choice !== undefined && STALENESS_LABELS.includes(choice)) return choice;
+  const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
+  return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
+}
+
+function readPositiveIntegerEnv(name, fallback) {
+  const raw = process.env[name];
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) return fallback;
+
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : fallback;
+}
+
+function readPercentThresholdEnv(name, fallback) {
+  const raw = process.env[name];
+  if (typeof raw !== 'string' || raw.trim() === '') return fallback;
+  const trimmed = raw.trim();
+  // parseInt('1e2', 10) is 1 and parseInt('85.9', 10) is 85. Either spelling
+  // moved the compaction warning to a percent the user did not set.
+  if (!/^[+-]?\d+$/.test(trimmed)) return fallback;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : fallback;
+}
+
+const AGENT_OUTPUT_ANALYSIS_LIMIT = readPositiveIntegerEnv(
+  'OMC_AGENT_OUTPUT_ANALYSIS_LIMIT',
+  DEFAULT_AGENT_OUTPUT_ANALYSIS_LIMIT,
+);
+const AGENT_OUTPUT_SUMMARY_LIMIT = readPositiveIntegerEnv(
+  'OMC_AGENT_OUTPUT_SUMMARY_LIMIT',
+  DEFAULT_AGENT_OUTPUT_SUMMARY_LIMIT,
+);
+const PREEMPTIVE_WARNING_THRESHOLD_PERCENT = readPercentThresholdEnv(
+  'OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT',
+  70,
+);
+const PREEMPTIVE_CRITICAL_THRESHOLD_PERCENT = readPercentThresholdEnv(
+  'OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT',
+  90,
+);
+// Unlike the two percent thresholds above, this value has no clamp downstream:
+// `now - lastWarningTime >= NaN` is false, so a malformed override made the
+// cooldown never expire and suppressed preemptive warnings for the session.
+const PREEMPTIVE_COOLDOWN_MS = readPositiveIntegerEnv(
+  'OMC_PREEMPTIVE_COMPACTION_COOLDOWN_MS',
+  DEFAULT_PREEMPTIVE_COOLDOWN_MS,
+);
 const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'taskcreate', 'taskupdate', 'taskoutput']);
 const QUIET_LEVEL = getQuietLevel();
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
@@ -30,6 +107,67 @@ function getQuietLevel() {
   const parsed = Number.parseInt(process.env.OMC_QUIET || '0', 10);
   if (Number.isNaN(parsed)) return 0;
   return Math.max(0, parsed);
+}
+
+/**
+ * Resolve the .omc root directory for a given starting directory.
+ *
+ * Resolution order (mirrors src/lib/worktree-paths.ts getOmcRoot):
+ *   1) OMC_STATE_DIR env — log a warning and fall through (full project-id
+ *      derivation lives in the TS layer; .mjs scripts use resolveOmcStateRoot
+ *      for the async TS-backed path when they need OMC_STATE_DIR honoring).
+ *   2) Walk up from startDir looking for a .omc-workspace marker file.
+ *      The first directory containing that file is the workspace anchor.
+ *   3) git rev-parse --show-toplevel from startDir.
+ *   4) Fallback to startDir itself.
+ *
+ * @param {string} startDir - Directory to resolve from (usually cwd from hook payload)
+ * @returns {string} Absolute path to the .omc root directory
+ */
+function resolveOmcRoot(startDir) {
+  const dir = startDir || process.cwd();
+
+  // 1) OMC_STATE_DIR: full project-id derivation is TS-only; warn and fall through.
+  if (process.env.OMC_STATE_DIR) {
+    process.stderr.write(
+      '[omc] OMC_STATE_DIR is set; resolveOmcRoot() falling through to workspace-marker ' +
+      'resolution. Use resolveOmcStateRoot() for full OMC_STATE_DIR support.\n'
+    );
+  }
+
+  // 2) Walk up looking for .omc-workspace marker
+  try {
+    let cursor = resolve(dir);
+    const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
+    while (true) {
+      if (existsSync(join(cursor, '.omc-workspace'))) {
+        return join(cursor, '.omc');
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      if (home && cursor === home) break;
+      cursor = parent;
+    }
+  } catch {
+    // walk failed — continue to git fallback
+  }
+
+  // 3) git rev-parse --show-toplevel
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: dir,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+      windowsHide: true,
+    }).trim();
+    if (top) return join(top, '.omc');
+  } catch {
+    // not in a git repo — fall through
+  }
+
+  // 4) Fallback to startDir
+  return join(dir, '.omc');
 }
 
 function clampPercent(percent, fallback) {
@@ -53,12 +191,14 @@ const distDir = join(__dirname, '..', 'dist', 'hooks', 'notepad');
 // Try to import notepad functions (may fail if not built)
 let setPriorityContext = null;
 let addWorkingMemoryEntry = null;
-try {
-  const notepadModule = await import(pathToFileURL(join(distDir, 'index.js')).href);
-  setPriorityContext = notepadModule.setPriorityContext;
-  addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
-} catch {
-  // Notepad module not available - remember tags will be silently ignored
+if (!HOOK_DISABLED) {
+  try {
+    const notepadModule = await import(pathToFileURL(join(distDir, 'index.js')).href);
+    setPriorityContext = notepadModule.setPriorityContext;
+    addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
+  } catch {
+    // Notepad module not available - remember tags will be silently ignored
+  }
 }
 
 // Debug logging helper - gated behind OMC_DEBUG env var
@@ -69,25 +209,44 @@ const debugLog = (...args) => {
 // State file for session tracking
 const cfgDir = getClaudeConfigDir();
 const STATE_FILE = join(cfgDir, '.session-stats.json');
+const MAX_SESSION_STATS = 100;
 
 // Ensure state directory exists
-try {
-  const stateDir = cfgDir;
-  if (!existsSync(stateDir)) {
-    mkdirSync(stateDir, { recursive: true });
-  }
-} catch {}
+if (!HOOK_DISABLED) {
+  try {
+    const stateDir = cfgDir;
+    if (!existsSync(stateDir)) {
+      mkdirSync(stateDir, { recursive: true });
+    }
+  } catch {}
+}
+
+// Maps keyed by ids from the hook payload (session ids, tool names) have no prototype, and an entry is read as an own key only:
+// an id such as __proto__, constructor or toString is an entry of its own, and a write never changes Object.prototype.
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function plainMap(value) {
+  return Object.assign(Object.create(null), isRecord(value) ? value : {});
+}
 
 // Load session statistics
 function loadStats() {
   try {
     if (existsSync(STATE_FILE)) {
-      return JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const stats = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const sessions = plainMap(stats.sessions);
+      // An entry that is not an object stays as it is: updateStats starts that session afresh, as it did before.
+      for (const id of Object.keys(sessions)) {
+        if (isRecord(sessions[id])) sessions[id] = { ...sessions[id], tool_counts: plainMap(sessions[id].tool_counts) };
+      }
+      return { ...stats, sessions };
     }
   } catch (e) {
     debugLog('Failed to load stats:', e.message);
   }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 // Save session statistics
@@ -106,9 +265,9 @@ function saveStats(stats) {
 function updateStats(toolName, sessionId) {
   const stats = loadStats();
 
-  if (!stats.sessions[sessionId]) {
+  if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
     stats.sessions[sessionId] = {
-      tool_counts: {},
+      tool_counts: Object.create(null),
       last_tool: '',
       total_calls: 0,
       started_at: Math.floor(Date.now() / 1000)
@@ -116,10 +275,21 @@ function updateStats(toolName, sessionId) {
   }
 
   const session = stats.sessions[sessionId];
-  session.tool_counts[toolName] = (session.tool_counts[toolName] || 0) + 1;
+  session.tool_counts[toolName] = (Object.hasOwn(session.tool_counts, toolName) ? session.tool_counts[toolName] : 0) + 1;
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
+
+  const sessionEntries = Object.entries(stats.sessions);
+  if (sessionEntries.length > MAX_SESSION_STATS) {
+    sessionEntries
+      .filter(([id]) => id !== sessionId)
+      .sort(([, left], [, right]) =>
+        (right?.updated_at || right?.started_at || 0) - (left?.updated_at || left?.started_at || 0)
+      )
+      .slice(MAX_SESSION_STATS - 1)
+      .forEach(([id]) => delete stats.sessions[id]);
+  }
 
   saveStats(stats);
   return session.tool_counts[toolName];
@@ -287,18 +457,26 @@ export function detectBashFailure(output) {
     .some(line => linePatterns.some(pattern => pattern.test(line)));
 }
 
-// Detect background operation
-function detectBackgroundOperation(output) {
-  const bgPatterns = [
-    /started/i,
-    /running/i,
-    /background/i,
-    /async/i,
-    /task_id/i,
-    /spawned/i,
-  ];
+// Detect whether a tool call was actually backgrounded.
+//
+// The PostToolUse payload carries the tool's own `tool_input`, and Bash/Task
+// expose `run_in_background` — that flag, not the command output, is what
+// determines background execution. Substring-matching words like "running" or
+// "async" against arbitrary output misreports ordinary foreground calls
+// (issue #3578).
+export function isBackgroundToolInvocation(toolInput) {
+  if (!toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) return false;
+  return toolInput.run_in_background === true;
+}
 
-  return bgPatterns.some(pattern => pattern.test(output));
+// Anchored fallback for the harness's own background-launch announcement.
+// Deliberately case-sensitive and anchored to the start of the output: text
+// that merely quotes the phrase elsewhere is not a launch (same rule as
+// src/hud/transcript.ts). Only the Task family gets this fallback — Bash has
+// no equivalent announcement, so it relies on the input flag alone.
+export function detectAnnouncedBackgroundLaunch(output) {
+  if (typeof output !== 'string') return false;
+  return /^(?:Async agent launched|Background task (?:launched|resumed))\b/.test(output.trimStart());
 }
 
 function resolveTranscriptPath(transcriptPath, cwd) {
@@ -318,17 +496,21 @@ function resolveTranscriptPath(transcriptPath, cwd) {
 
   const effectiveCwd = cwd || process.cwd();
   try {
-    const gitCommonDir = execSync('git rev-parse --git-common-dir', {
+    const gitCommonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd: effectiveCwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+      windowsHide: true,
     }).trim();
 
     const mainRepoRoot = dirname(resolve(effectiveCwd, gitCommonDir));
-    const worktreeTop = execSync('git rev-parse --show-toplevel', {
+    const worktreeTop = execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd: effectiveCwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+      windowsHide: true,
     }).trim();
 
     if (mainRepoRoot !== worktreeTop) {
@@ -336,7 +518,7 @@ function resolveTranscriptPath(transcriptPath, cwd) {
       if (sessionFile) {
         const projectsDir = join(getClaudeConfigDir(), 'projects');
         if (existsSync(projectsDir)) {
-          const encodedMain = mainRepoRoot.replace(/[/\\]/g, '-');
+          const encodedMain = encodeProjectPath(mainRepoRoot);
           const resolvedPath = join(projectsDir, encodedMain, sessionFile);
           if (existsSync(resolvedPath)) return resolvedPath;
         }
@@ -347,79 +529,6 @@ function resolveTranscriptPath(transcriptPath, cwd) {
   return transcriptPath;
 }
 
-function readTranscriptUsage(transcriptPath) {
-  if (!transcriptPath) return null;
-
-  let fd = -1;
-  try {
-    const stat = statSync(transcriptPath);
-    if (stat.size === 0) return null;
-
-    fd = openSync(transcriptPath, 'r');
-    const readSize = Math.min(PREEMPTIVE_TRANSCRIPT_TAIL_BYTES, stat.size);
-    const buffer = Buffer.alloc(readSize);
-    readSync(fd, buffer, 0, readSize, stat.size - readSize);
-    closeSync(fd);
-    fd = -1;
-
-    const tail = buffer.toString('utf-8');
-    const windowMatches = tail.match(/"context_window"\s{0,5}:\s{0,5}(\d+)/g);
-    const inputMatches = tail.match(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g);
-    if (!windowMatches || !inputMatches) return null;
-
-    const lastWindow = Number.parseInt(
-      windowMatches[windowMatches.length - 1].match(/(\d+)/)?.[1] || '0',
-      10,
-    );
-    const lastInput = Number.parseInt(
-      inputMatches[inputMatches.length - 1].match(/(\d+)/)?.[1] || '0',
-      10,
-    );
-    if (!Number.isFinite(lastWindow) || lastWindow <= 0) return null;
-    if (!Number.isFinite(lastInput) || lastInput < 0) return null;
-
-    return Math.round((lastInput / lastWindow) * 100);
-  } catch {
-    return null;
-  } finally {
-    if (fd !== -1) {
-      try { closeSync(fd); } catch {}
-    }
-  }
-}
-
-function readContextUsageFromHookInput(data) {
-  const contextWindow = data?.context_window;
-  if (!contextWindow || typeof contextWindow !== 'object') {
-    return null;
-  }
-
-  const usedPercentage = contextWindow.used_percentage;
-  if (Number.isFinite(usedPercentage) && usedPercentage >= 0) {
-    return Math.min(100, Math.max(0, Math.round(usedPercentage)));
-  }
-
-  const size = contextWindow.context_window_size;
-  if (!Number.isFinite(size) || size <= 0) {
-    return null;
-  }
-
-  const usage = contextWindow.current_usage;
-  if (!usage || typeof usage !== 'object') {
-    return null;
-  }
-
-  const inputTokens = Number(usage.input_tokens || 0);
-  const cacheCreationTokens = Number(usage.cache_creation_input_tokens || 0);
-  const cacheReadTokens = Number(usage.cache_read_input_tokens || 0);
-
-  const totalTokens = inputTokens + cacheCreationTokens + cacheReadTokens;
-  if (!Number.isFinite(totalTokens) || totalTokens < 0) {
-    return null;
-  }
-
-  return Math.min(100, Math.max(0, Math.round((totalTokens / size) * 100)));
-}
 
 function getPreemptiveCooldownFilePath(directory, sessionId) {
   const cooldownScope =
@@ -471,16 +580,17 @@ function buildPreemptiveContextMessage(percentUsed, severity) {
   return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Plan a /compact soon to preserve room for the next large tool output.`;
 }
 
-function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) {
+async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) {
   if (!PREEMPTIVE_LARGE_OUTPUT_TOOLS.has(String(toolName || '').toLowerCase())) {
     return '';
   }
 
-  const percentFromTranscript = readTranscriptUsage(
+  const percentUsed = await resolveContextPercent(
+    data,
     resolveTranscriptPath(data.transcript_path || data.transcriptPath, directory),
+    directory,
   );
-  const percentUsed =
-    percentFromTranscript ?? readContextUsageFromHookInput(data);
+
   const warningThreshold = getPreemptiveWarningThreshold();
   const criticalThreshold = getPreemptiveCriticalThreshold();
 
@@ -488,15 +598,68 @@ function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) {
     return '';
   }
 
-  const severity = percentUsed >= criticalThreshold ? 'critical' : 'warning';
+  let action = percentUsed >= criticalThreshold ? 'compact' : 'warn';
+  const rawResponse = data.tool_response || data.toolOutput || '';
+  const toolResponse = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+  const firstLine = toolResponse.split(/\r?\n/, 1)[0] || '';
+  
+  const jevResult = recordJevShadow({
+    point: 'context-pruning',
+    state: {
+      action,
+      context_percent: percentUsed,
+      candidateCount: 1,
+      candidates: [{
+        tool: String(toolName || '').toLowerCase(),
+        tokens: Math.ceil(toolResponse.length / 4),
+        excerpt: firstLine,
+      }],
+    },
+    questions: CONTEXT_PRUNING_QUESTIONS,
+    heuristic: action,
+    permissionMode: data.permission_mode,
+  });
+  
+  // In active mode, use Jev's action instead of heuristic, but only below the
+  // critical threshold: at or above it the hook always asks for /compact.
+  // The Jev call above still runs there so the shadow log keeps the
+  // comparison; it is the rare case and is bounded by OMC_JEV_TIMEOUT_MS.
+  // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
+  let appliedPruning;
+  if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
+    const label = stalenessLabelOf(jevResult.answer);
+    const heuristicAction = action;
+    // Map staleness to action: fresh/recent -> none, aging -> warn, stale -> compact
+    if (label === 'fresh' || label === 'recent') {
+      action = 'none';
+    } else if (label === 'aging') {
+      action = 'warn';
+    } else if (label === 'stale') {
+      action = 'compact';
+    }
+    // Otherwise keep the heuristic action
+    if (action !== heuristicAction) {
+      appliedPruning = { action: { from: heuristicAction, to: action }, staleness: label };
+    }
+  }
+
+  // Build message based on the computed action
+  if (action === 'none') {
+    if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'none' });
+    return '';
+  }
+
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
+  const severity = action === 'compact' ? 'critical' : 'warning';
 
   if (shouldSuppressPreemptiveWarning(directory, sessionId, severity, now)) {
+    if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'suppressed' });
     return '';
   }
 
   writePreemptiveCooldownState(directory, sessionId, severity, now);
+  if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: severity });
   return buildPreemptiveContextMessage(percentUsed, severity);
 }
 
@@ -538,7 +701,7 @@ function isConsensusPlanningSkillInvocation(skillName, toolInput) {
 }
 
 function getSkillActiveStatePaths(directory, sessionId) {
-  const stateDir = join(directory, '.omc', 'state');
+  const stateDir = join(resolveOmcRoot(directory), 'state');
   const safeSessionId = sessionId && SESSION_ID_ALLOWLIST.test(sessionId) ? sessionId : '';
   return [
     safeSessionId ? join(stateDir, 'sessions', safeSessionId, 'skill-active-state.json') : null,
@@ -570,7 +733,7 @@ function clearSkillActiveState(directory, sessionId) {
 }
 
 function getRalplanStatePaths(directory, sessionId) {
-  const stateDir = join(directory, '.omc', 'state');
+  const stateDir = join(resolveOmcRoot(directory), 'state');
   const safeSessionId = sessionId && SESSION_ID_ALLOWLIST.test(sessionId) ? sessionId : '';
   return [
     safeSessionId ? join(stateDir, 'sessions', safeSessionId, 'ralplan-state.json') : null,
@@ -858,11 +1021,22 @@ function hasStructuredWriteFailure(rawResponse) {
   return hasExplicitStructuredFailureIndicator(rawResponse);
 }
 
-// Get agent completion summary from tracking state
-function getAgentCompletionSummary(directory, quietLevel = QUIET_LEVEL) {
-  const trackingFile = join(directory, '.omc', 'state', 'subagent-tracking.json');
-  try {
-    if (existsSync(trackingFile)) {
+// Get agent completion summary from tracking state.
+// Checks session-scoped path first (Wave A migration), falls back to legacy path.
+// sessionId is extracted from the hook payload; when absent only the legacy path is tried.
+function getAgentCompletionSummary(directory, quietLevel = QUIET_LEVEL, sessionId = '') {
+  const stateDir = join(resolveOmcRoot(directory), 'state');
+  const safeSessionId = sessionId && SESSION_ID_ALLOWLIST.test(sessionId) ? sessionId : '';
+
+  // Build candidate paths: session-scoped first, then legacy fallback
+  const candidates = [
+    safeSessionId ? join(stateDir, 'sessions', safeSessionId, 'subagent-tracking-state.json') : null,
+    join(stateDir, 'subagent-tracking.json'),
+  ].filter(Boolean);
+
+  for (const trackingFile of candidates) {
+    try {
+      if (!existsSync(trackingFile)) continue;
       const data = JSON.parse(readFileSync(trackingFile, 'utf-8'));
       const agents = data.agents || [];
       const running = agents.filter(a => a.status === 'running');
@@ -873,14 +1047,23 @@ function getAgentCompletionSummary(directory, quietLevel = QUIET_LEVEL) {
 
       const parts = [];
       if (quietLevel < 2 && running.length > 0) {
-        parts.push(`Running: ${running.length} [${running.map(a => a.agent_type.replace('oh-my-claudecode:', '')).join(', ')}]`);
+        if (contextText) {
+          // Names are identifiers: each is written exactly (escaped, not cleaned; a written form over 80 characters is replaced by
+          // a notice). At most 10 are listed, the rest as "+N more".
+          const names = running.map(a => contextText.escapeIdentifier(String(a.agent_type ?? '').replace('oh-my-claudecode:', ''), 80) || 'unknown');
+          const shown = names.slice(0, 10);
+          const more = names.length > shown.length ? `, +${names.length - shown.length} more` : '';
+          parts.push(`Running: ${running.length} [${shown.join(', ')}${more}]`);
+        } else {
+          parts.push(`Running: ${running.length} [${running.map(a => String(a.agent_type ?? '').replace('oh-my-claudecode:', '') || 'unknown').join(', ')}]`);
+        }
       }
-      if (quietLevel < 2 && completed > 0) parts.push(`Completed: ${completed}`);
-      if (failed > 0) parts.push(`Failed: ${failed}`);
+      if (quietLevel < 2 && completed > 0) parts.push(`Completed: ${contextText ? contextText.cleanHostText(completed, 20) : completed}`);
+      if (failed > 0) parts.push(`Failed: ${contextText ? contextText.cleanHostText(failed, 20) : failed}`);
 
       return parts.join(' | ');
-    }
-  } catch {}
+    } catch {}
+  }
   return '';
 }
 
@@ -891,6 +1074,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     rawLength = 0,
     structuredWriteSuccess = false,
     structuredWriteFailure = false,
+    toolInput = {},
   } = options;
   let message = '';
 
@@ -903,7 +1087,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = `Command exited with code ${code} but produced valid output. This may be expected behavior.`;
       } else if (detectBashFailure(toolOutput)) {
         message = 'Command failed. Please investigate the error and fix before continuing.';
-      } else if (QUIET_LEVEL < 2 && detectBackgroundOperation(toolOutput)) {
+      } else if (QUIET_LEVEL < 2 && isBackgroundToolInvocation(toolInput)) {
         message = 'Background operation detected. Remember to verify results before proceeding.';
       }
       break;
@@ -911,11 +1095,14 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     case 'Task':
     case 'TaskCreate':
     case 'TaskUpdate': {
-      const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL);
+      const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL, sessionId);
       if (detectWriteFailure(toolOutput)) {
         message = 'Task delegation failed. Verify agent name and parameters.';
-      } else if (QUIET_LEVEL < 2 && detectBackgroundOperation(toolOutput)) {
-        message = 'Background task launched. Use TaskOutput to check results when needed.';
+      } else if (
+        QUIET_LEVEL < 2 &&
+        (isBackgroundToolInvocation(toolInput) || detectAnnouncedBackgroundLaunch(toolOutput))
+      ) {
+        message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
       } else if (QUIET_LEVEL < 2 && toolCount > 5) {
         message = `Multiple tasks delegated (${toolCount} total). Track their completion status.`;
       }
@@ -932,7 +1119,9 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     case 'TaskOutput': {
       const summary = summarizeAgentResult(toolOutput);
       if (QUIET_LEVEL < 2 && summary) {
-        message = `TaskOutput summary: ${summary}`;
+        message = contextText
+          ? `TaskOutput summary:\n${contextText.untrustedEnvelope(summary, 'process-output')}`
+          : `TaskOutput summary: ${summary}`;
       }
       if (wasTruncated) {
         const truncationNote = `TaskOutput clipped (${rawLength} chars). Continue with concise synthesis and defer full logs to files.`;
@@ -994,9 +1183,7 @@ function combineMessages(...messages) {
 }
 
 async function main() {
-  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
-  const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
-  if (process.env.DISABLE_OMC === '1' || _skipHooks.includes('post-tool-use')) {
+  if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
     return;
   }
@@ -1004,6 +1191,19 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    contextText = await loadContextText();
+    await setJevHookContext(data);
+
+    // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
+    if (process.env.OMC_SHELL_CHECKS === '1' && (data?.tool_name === 'Bash' || data?.tool_name === 'PowerShell')) {
+      try {
+        const { hasShellToolError, recordShellToolErrors } = await import('./lib/shell-checks.mjs');
+        if (hasShellToolError(data)) {
+          const stateRoot = await resolveOmcStateRoot(data.cwd || data.directory || process.cwd());
+          recordShellToolErrors('post-tool-verifier', data, { logDir: join(stateRoot, 'state', 'shell-checks') });
+        }
+      } catch { /* best-effort */ }
+    }
 
     const toolName = data.tool_name || data.toolName || '';
     const rawResponse = data.tool_response || data.toolOutput || '';
@@ -1014,14 +1214,22 @@ async function main() {
     const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
+    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
+    const toolInput = data.tool_input || data.toolInput || {};
+
+    // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
+    if ((process.env.OMC_JEV || '').includes('compaction')) {
+      try {
+        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data);
+      } catch { /* never breaks the hook */ }
+    }
 
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
-      const toolInput = data.tool_input || data.toolInput || {};
       const command = typeof toolInput === 'string' ? toolInput : (toolInput.command || '');
       appendToBashHistory(command);
     }
@@ -1037,12 +1245,23 @@ async function main() {
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
-      const toolInput = data.tool_input || data.toolInput || {};
       const skillName = getInvokedSkillName(toolInput);
-      const currentState = readSkillActiveState(directory, sessionId);
-      const completingSkill = (skillName ?? '')
+      const normalizedSkillName = (skillName ?? '')
         .toLowerCase()
         .replace(/^oh-my-claudecode:/, '');
+
+      // Initialize ralph state with PRD mode when Skill(ralph) is invoked
+      if (normalizedSkillName === 'ralph') {
+        const omcRoot = resolveOmcRoot(directory);
+        const rawPrompt =
+          typeof data.prompt === 'string' && data.prompt.trim().length > 0
+            ? data.prompt
+            : 'Ralph loop activated via Skill tool';
+        await initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
+      }
+
+      const currentState = readSkillActiveState(directory, sessionId);
+      const completingSkill = normalizedSkillName;
       if (!currentState || !currentState.active || currentState.skill_name === completingSkill) {
         clearSkillActiveState(directory, sessionId);
       }
@@ -1058,8 +1277,9 @@ async function main() {
         rawLength: toolOutput.length,
         structuredWriteSuccess,
         structuredWriteFailure,
+        toolInput,
       }),
-      maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
@@ -1069,14 +1289,13 @@ async function main() {
         hookEventName: 'PostToolUse',
         additionalContext: message
       };
-    } else {
-      response.suppressOutput = true;
     }
 
-    console.log(JSON.stringify(response, null, 2));
+    // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
+    console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
   } catch (error) {
     // On error, always continue
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    console.log(JSON.stringify({ continue: true }));
   }
 }
 

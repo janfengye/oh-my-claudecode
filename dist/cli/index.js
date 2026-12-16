@@ -9,32 +9,47 @@
  * - config: Show or edit configuration
  * - setup: Sync all OMC components (hooks, agents, skills)
  */
-import { Command } from 'commander';
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
+import { Command, CommanderError, Option } from 'commander';
 import chalk from 'chalk';
 import { join } from 'path';
-import { writeFileSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync } from 'fs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { loadConfig, getConfigPaths, } from '../config/loader.js';
-import { createOmcSession } from '../index.js';
-import { checkForUpdates, performUpdate, formatUpdateNotification, getInstalledVersion, getOMCConfig, reconcileUpdateRuntime, CONFIG_FILE, } from '../features/auto-update.js';
-import { install as installOmc, isInstalled, getInstallInfo } from '../installer/index.js';
+import { checkForUpdates, performUpdate, formatUpdateNotification, getInstalledVersion, reconcileUpdateRuntime, CONFIG_FILE, } from '../features/auto-update.js';
+import { install as installOmc, isInstalled, hasEnabledOmcPlugin, hasPluginProvidedSkillFiles, getInstallInfo } from '../installer/index.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import { waitCommand, waitStatusCommand, waitDaemonCommand, waitDetectCommand } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { doctorJevCommand } from './commands/doctor-jev.js';
+import { jevStatusCommand } from './commands/jev-status.js';
+import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { teleportCommand, teleportListCommand, teleportRemoveCommand } from './commands/teleport.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
+import { graphCommand } from './graph.js';
+import { checkpointCommand } from './checkpoint.js';
+import { lookoutCommand } from './lookout.js';
+import { intakeCommand } from './commands/intake.js';
+import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
-import { runHudWatchLoop } from './hud-watch.js';
+import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
+import { integerOption } from './utils/integer-option.js';
+hardenWindowsExeSearch();
 const version = getRuntimePackageVersion();
 /**
  * Apply a --plugin-dir option value: resolve to absolute path, warn if it
@@ -59,6 +74,30 @@ export function applyPluginDirOption(rawPath) {
         console.warn(chalk.yellow(`Warning: --plugin-dir "${resolved}" overrides ${OMC_PLUGIN_ROOT_ENV}="${existing}"`));
     }
     process.env[OMC_PLUGIN_ROOT_ENV] = resolved;
+}
+// For commands that write the config back: getOMCConfig returns only the fields auto-update knows,
+// so writing its result would drop every other key.
+function loadConfigForUpdate() {
+    try {
+        if (!existsSync(CONFIG_FILE))
+            return { silentAutoUpdate: false };
+        const parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8'));
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            throw new Error('expected a JSON object');
+        }
+        return parsed;
+    }
+    catch (error) {
+        console.error(chalk.red(`Cannot read ${CONFIG_FILE}: ${error instanceof Error ? error.message : String(error)}`));
+        console.error(chalk.gray('Fix or remove the file, then run this command again.'));
+        process.exit(1);
+    }
+}
+// Deprecated commands stay runnable until the next major release; each run says so on stderr.
+const DEPRECATED_COMMAND_SUFFIX = ' (deprecated; removed in the next major)';
+function warnDeprecatedCommand(name, replacement) {
+    const instead = replacement ? ` Use \`${replacement}\` instead.` : '';
+    console.error(chalk.yellow(`[omc] \`omc ${name}\` is deprecated and will be removed in the next major.${instead}`));
 }
 const program = new Command();
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
@@ -117,11 +156,11 @@ program
     .description('Launch split-pane tmux session with Claude Code (OMC) and Codex (OMX)')
     .addHelpText('after', `
 Requirements:
-  - Must be running inside a tmux session
+  - Must be running inside a tmux session (or a Herdr pane / herdr backend)
   - Claude CLI must be installed
   - Codex CLI recommended (graceful fallback if missing)`)
-    .action(() => {
-    interopCommand();
+    .action(async () => {
+    await interopCommand();
 });
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -243,7 +282,7 @@ Examples:
             console.error(chalk.gray(`Valid types: ${profileValidTypes.join(', ')}`));
             process.exit(1);
         }
-        const config = getOMCConfig();
+        const config = loadConfigForUpdate();
         config.notificationProfiles = config.notificationProfiles || {};
         const profileName = options.profile;
         const profile = config.notificationProfiles[profileName] || { enabled: true };
@@ -365,13 +404,14 @@ Examples:
         return;
     }
     // Legacy (non-profile) path
+    console.error(chalk.yellow('Deprecated: omc config-stop-callback has no replacement command and will be removed in the next major release.'));
     const validTypes = ['file', 'telegram', 'discord', 'slack'];
     if (!validTypes.includes(type)) {
         console.error(chalk.red(`Invalid callback type: ${type}`));
         console.error(chalk.gray(`Valid types: ${validTypes.join(', ')}`));
         process.exit(1);
     }
-    const config = getOMCConfig();
+    const config = loadConfigForUpdate();
     config.stopHookCallbacks = config.stopHookCallbacks || {};
     // Show current config
     if (options.show) {
@@ -427,6 +467,7 @@ Examples:
         case 'file': {
             const current = config.stopHookCallbacks.file;
             config.stopHookCallbacks.file = {
+                ...current,
                 enabled: enabled ?? current?.enabled ?? false,
                 path: options.path ?? current?.path ?? join(getClaudeConfigDir(), 'session-logs/{session_id}.md'),
                 format: options.format ?? current?.format ?? 'markdown',
@@ -513,7 +554,7 @@ Examples:
   # Select profile at launch:
   $ OMC_NOTIFY_PROFILE=work claude`)
     .action(async (name, options) => {
-    const config = getOMCConfig();
+    const config = loadConfigForUpdate();
     const profiles = config.notificationProfiles || {};
     if (options.list || !name) {
         const names = Object.keys(profiles);
@@ -582,13 +623,15 @@ Examples:
  * Info command - Show system information
  */
 program
-    .command('info')
-    .description('Show system and agent information')
+    .command('info', { hidden: true })
+    .description(`Show system and agent information${DEPRECATED_COMMAND_SUFFIX}`)
     .addHelpText('after', `
 Examples:
   $ omc info                     Show agents, features, and MCP servers`)
     .action(async () => {
-    const session = createOmcSession();
+    warnDeprecatedCommand('info');
+    const { createOmcSessionAsync } = await import('../index.js');
+    const session = await createOmcSessionAsync();
     console.log(chalk.blue.bold('\nOh-My-ClaudeCode System Information\n'));
     console.log(chalk.gray('━'.repeat(50)));
     console.log(chalk.blue('\nAvailable Agents:'));
@@ -612,7 +655,6 @@ Examples:
         console.log(`  ${chalk.green(name)}`);
     }
     console.log(chalk.blue('\nMagic Keywords:'));
-    console.log(`  Ultrawork: ${chalk.cyan(session.config.magicKeywords?.ultrawork?.join(', ') ?? 'ultrawork, ulw, uw')}`);
     console.log(`  Search:    ${chalk.cyan(session.config.magicKeywords?.search?.join(', ') ?? 'search, find, locate')}`);
     console.log(`  Analyze:   ${chalk.cyan(session.config.magicKeywords?.analyze?.join(', ') ?? 'analyze, investigate, examine')}`);
     console.log(chalk.gray('\n━'.repeat(50)));
@@ -622,14 +664,16 @@ Examples:
  * Test command - Test prompt enhancement
  */
 program
-    .command('test-prompt <prompt>')
-    .description('Test how a prompt would be enhanced')
+    .command('test-prompt <prompt>', { hidden: true })
+    .description(`Test how a prompt would be enhanced${DEPRECATED_COMMAND_SUFFIX}`)
     .addHelpText('after', `
 Examples:
-  $ omc test-prompt "ultrawork fix bugs"    See how magic keywords are detected
+  $ omc test-prompt "analyze this code"     See how magic keywords are detected
   $ omc test-prompt "analyze this code"     Test prompt enhancement`)
     .action(async (prompt) => {
-    const session = createOmcSession();
+    warnDeprecatedCommand('test-prompt');
+    const { createOmcSessionAsync } = await import('../index.js');
+    const session = await createOmcSessionAsync();
     console.log(chalk.blue('Original prompt:'));
     console.log(chalk.gray(prompt));
     const keywords = session.detectKeywords(prompt);
@@ -662,15 +706,11 @@ Examples:
         console.log(chalk.blue('Oh-My-ClaudeCode Update\n'));
     }
     try {
-        // Show current version
-        const installed = getInstalledVersion();
         if (!options.quiet) {
+            const installed = getInstalledVersion();
             console.log(chalk.gray(`Current version: ${installed?.version ?? 'unknown'}`));
             console.log(chalk.gray(`Install method: ${installed?.installMethod ?? 'unknown'}`));
             console.log('');
-        }
-        // Check for updates
-        if (!options.quiet) {
             console.log('Checking for updates...');
         }
         const checkResult = await checkForUpdates();
@@ -685,7 +725,7 @@ Examples:
         }
         // If check-only mode, stop here
         if (options.check) {
-            if (checkResult.updateAvailable) {
+            if (!options.quiet && checkResult.updateAvailable) {
                 console.log(chalk.yellow('\nRun without --check to install the update.'));
             }
             return;
@@ -721,7 +761,7 @@ Examples:
  * Called automatically after npm install to ensure hooks/settings are updated with NEW code
  */
 program
-    .command('update-reconcile')
+    .command('update-reconcile', { hidden: true })
     .description('Internal: Reconcile runtime state after update (called by update command)')
     .option('-v, --verbose', 'Show detailed output')
     .option('--skip-grace-period', 'Bypass 24h grace period for cache purge')
@@ -777,12 +817,20 @@ Examples:
     console.log(chalk.gray('\n━'.repeat(50)));
     console.log(chalk.gray('\nTo check for updates, run: oh-my-claudecode update --check'));
 });
+function printPluginSetupHints() {
+    if (!hasEnabledOmcPlugin() || !hasPluginProvidedSkillFiles())
+        return;
+    console.log('');
+    console.log(chalk.yellow('Configure CLAUDE.md in Claude Code:'));
+    console.log('  /oh-my-claudecode:omc-setup --local   # Current project');
+    console.log('  /oh-my-claudecode:omc-setup --global  # All projects');
+}
 /**
  * Install command - Install agents and commands (default: ~/.claude/)
  */
 program
     .command('install')
-    .description('Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)')
+    .description(`Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)${DEPRECATED_COMMAND_SUFFIX}`)
     .option('-f, --force', 'Overwrite existing files')
     .option('-q, --quiet', 'Suppress output except for errors')
     .option('--skip-claude-check', 'Skip checking if Claude Code is installed')
@@ -794,6 +842,7 @@ Examples:
   $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
     .action(async (options) => {
     if (!options.quiet) {
+        warnDeprecatedCommand('install', 'omc setup');
         console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
         console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
         console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
@@ -833,9 +882,7 @@ Examples:
             console.log('');
             console.log(chalk.yellow('Slash Commands:'));
             console.log('  /omc <task>              # Activate OMC orchestration mode');
-            console.log('  /omc-default             # Configure for current project');
-            console.log('  /omc-default-global      # Configure globally');
-            console.log('  /ultrawork <task>             # Maximum performance mode');
+            console.log('  /team <task>                  # Coordinated parallel execution');
             console.log('  /deepsearch <query>           # Thorough codebase search');
             console.log('  /analyze <target>             # Deep analysis mode');
             console.log('  /plan <description>           # Start planning with Planner');
@@ -855,23 +902,7 @@ Examples:
             console.log('    executor            - Focused execution (Sonnet)');
             console.log('    planner          - Strategic planning (Opus)');
             console.log('    qa-tester           - Interactive CLI testing (Sonnet)');
-            console.log(chalk.gray('  Tiered Variants (for smart routing):'));
-            console.log('    architect-medium       - Simpler analysis (Sonnet)');
-            console.log('    architect-low          - Quick questions (Haiku)');
-            console.log('    executor-high       - Complex tasks (Opus)');
-            console.log('    executor-low        - Trivial tasks (Haiku)');
-            console.log('    designer-high       - Design systems (Opus)');
-            console.log('    designer-low        - Simple styling (Haiku)');
-            console.log('');
-            console.log(chalk.yellow('After Updates:'));
-            console.log('  Run \'/omc-default\' (project) or \'/omc-default-global\' (global)');
-            console.log('  to download the latest CLAUDE.md configuration.');
-            console.log('  This ensures you get the newest features and agent behaviors.');
-            console.log('');
-            console.log(chalk.blue('Quick Start:'));
-            console.log('  1. Run \'claude\' to start Claude Code');
-            console.log('  2. Type \'/omc-default\' for project or \'/omc-default-global\' for global');
-            console.log('  3. Or use \'/omc <task>\' for one-time activation');
+            printPluginSetupHints();
         }
     }
     else {
@@ -913,15 +944,15 @@ waitCmd
     .command('status')
     .description('Show detailed rate limit and daemon status')
     .option('--json', 'Output as JSON')
-    .action(async (options) => {
-    await waitStatusCommand(options);
+    .action(async (_options, command) => {
+    await waitStatusCommand({ json: command.optsWithGlobals().json });
 });
 waitCmd
     .command('daemon <action>')
     .description('Start or stop the auto-resume daemon')
     .option('-v, --verbose', 'Enable verbose logging')
     .option('-f, --foreground', 'Run in foreground (blocking)')
-    .option('-i, --interval <seconds>', 'Poll interval in seconds', '60')
+    .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), DEFAULT_POLL_INTERVAL_SECONDS)
     .addHelpText('after', `
 Examples:
   $ omc wait daemon start            Start background daemon
@@ -936,18 +967,18 @@ Examples:
     await waitDaemonCommand(action, {
         verbose: options.verbose,
         foreground: options.foreground,
-        interval: parseInt(options.interval),
+        interval: options.interval,
     });
 });
 waitCmd
     .command('detect')
     .description('Scan for blocked Claude Code sessions in tmux')
     .option('--json', 'Output as JSON')
-    .option('-l, --lines <number>', 'Number of pane lines to analyze', '15')
-    .action(async (options) => {
+    .option('-l, --lines <number>', 'Number of pane lines to analyze', integerOption(1), 15)
+    .action(async (options, command) => {
     await waitDetectCommand({
-        json: options.json,
-        lines: parseInt(options.lines),
+        json: command.optsWithGlobals().json,
+        lines: options.lines,
     });
 });
 /**
@@ -998,19 +1029,27 @@ Note:
         console.log('');
         return;
     }
-    await teleportCommand(ref, {
+    const result = await teleportCommand(ref, {
         worktree: true, // Always create worktree
         worktreePath: options.path,
         base: options.base,
         json: options.json,
     });
+    if (!result.success) {
+        // teleportCommand prints the error only in text mode. Set the exit code
+        // instead of exiting, so that a long error reaches a pipe in full.
+        if (options.json) {
+            console.log(JSON.stringify({ success: false, error: result.error }));
+        }
+        process.exitCode = 1;
+    }
 });
 teleportCmd
     .command('list')
     .description('List existing worktrees in ~/Workspace/omc-worktrees/')
     .option('--json', 'Output as JSON')
-    .action(async (options) => {
-    await teleportListCommand(options);
+    .action(async (_options, command) => {
+    await teleportListCommand({ json: command.optsWithGlobals().json });
 });
 teleportCmd
     .command('remove <path>')
@@ -1018,8 +1057,8 @@ teleportCmd
     .description('Remove a worktree')
     .option('-f, --force', 'Force removal even with uncommitted changes')
     .option('--json', 'Output as JSON')
-    .action(async (path, options) => {
-    const exitCode = await teleportRemoveCommand(path, options);
+    .action(async (path, options, command) => {
+    const exitCode = await teleportRemoveCommand(path, { ...options, json: command.optsWithGlobals().json });
     if (exitCode !== 0)
         process.exit(exitCode);
 });
@@ -1034,28 +1073,95 @@ const sessionCmd = program
 Examples:
   $ omc session search "team leader stale"
   $ omc session search notify-hook --since 7d
-  $ omc session search provider-routing --project all --json`);
+  $ omc session search provider-routing --project all --json
+  $ omc session friction report --since 24h
+  $ omc session friction report --json`);
 sessionCmd
     .command('search <query>')
     .description('Search prior local session transcripts and OMC session artifacts')
-    .option('-l, --limit <number>', 'Maximum number of matches to return', '10')
+    .option('-l, --limit <number>', 'Maximum number of matches to return', integerOption(1), 10)
     .option('-s, --session <id>', 'Restrict search to a specific session id')
     .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
     .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
     .option('--json', 'Output results as JSON')
     .option('--case-sensitive', 'Match query case-sensitively')
-    .option('--context <chars>', 'Approximate snippet context on each side of a match', '120')
+    .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
     .action(async (query, options) => {
     await sessionSearchCommand(query, {
-        limit: parseInt(options.limit, 10),
+        limit: options.limit,
         session: options.session,
         since: options.since,
         project: options.project,
         json: options.json,
         caseSensitive: options.caseSensitive,
-        context: parseInt(options.context, 10),
+        context: options.context,
         workingDirectory: process.cwd(),
     });
+});
+sessionCmd
+    .command('friction')
+    .description('Report local session context-bloat and operator-friction signals')
+    .command('report')
+    .description('Summarize local session/context bloat and friction without raw prompt content')
+    .option('-l, --limit <number>', 'Maximum number of sessions to return', integerOption(1), 10)
+    .option('-s, --session <id>', 'Restrict report to a specific session id')
+    .option('--since <duration|date>', 'Only include artifacts since a duration (e.g. 7d, 24h) or absolute date')
+    .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to inspect all local projects')
+    .option('--json', 'Output report as JSON')
+    .action(async (options) => {
+    await sessionFrictionReportCommand({
+        limit: options.limit,
+        session: options.session,
+        since: options.since,
+        project: options.project,
+        json: options.json,
+        workingDirectory: process.cwd(),
+    });
+});
+/**
+ * Quality gates command - show normalized gate configuration and skill resolution.
+ */
+const qualityGatesCmd = program
+    .command('quality-gates')
+    .description('Inspect configured custom quality gates');
+qualityGatesCmd
+    .command('list')
+    .description('List normalized gates and report unavailable skills or configuration errors')
+    .addOption(new Option('--stage <stage>', 'Workflow stage')
+    .choices(['deep-interview', 'ralplan', 'omc-review'])
+    .makeOptionMandatory())
+    .option('--json', 'Output as JSON')
+    .action((options) => {
+    console.log(qualityGatesListCommand(options.stage, options.json));
+});
+/**
+ * Capabilities command - deterministic tool/skill/capability lockfile preflight
+ */
+const capabilitiesCmd = program
+    .command('capabilities')
+    .description('Create or verify deterministic tool/skill/capability lockfiles')
+    .addHelpText('after', `
+Examples:
+  $ omc capabilities lock
+  $ omc capabilities lock --json --lockfile .omc/capabilities.lock.json
+  $ omc capabilities check --json`);
+capabilitiesCmd
+    .command('lock')
+    .description('Write the current deterministic tool/skill/capability lockfile')
+    .option('--json', 'Output as JSON')
+    .option('--lockfile <path>', 'Lockfile path (default: omc-capabilities.lock.json)')
+    .action(async (options) => {
+    const exitCode = await capabilitiesLockCommand(options);
+    process.exit(exitCode);
+});
+capabilitiesCmd
+    .command('check')
+    .description('Check current deterministic tool/skill/capability surface against a lockfile')
+    .option('--json', 'Output as JSON')
+    .option('--lockfile <path>', 'Lockfile path (default: omc-capabilities.lock.json)')
+    .action(async (options) => {
+    const exitCode = await capabilitiesCheckCommand(options);
+    process.exit(exitCode);
 });
 /**
  * Doctor command - Diagnostic tools
@@ -1064,12 +1170,13 @@ const doctorCmd = program
     .command('doctor')
     .description('Diagnostic tools for troubleshooting OMC installation')
     .option('--plugin-dir <path>', 'Override OMC plugin root directory (sets OMC_PLUGIN_ROOT)')
-    .option('--team-routing', 'Probe CLI presence for every provider referenced by team.roleRouting')
+    .option('--team-routing', 'Check configured provider CLI paths against team startup requirements')
     .option('--json', 'Output as JSON (used with --team-routing)')
     .addHelpText('after', `
 Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
+  $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
     .hook('preAction', (thisCommand) => {
@@ -1085,14 +1192,14 @@ Examples:
 });
 doctorCmd
     .command('team-routing')
-    .description('Probe CLI presence for every provider referenced by team.roleRouting')
+    .description('Check configured provider CLI paths against team startup requirements')
     .option('--json', 'Output as JSON')
     .addHelpText('after', `
 Examples:
   $ omc doctor team-routing                     Probe configured providers
   $ omc doctor team-routing --json              Output results as JSON`)
-    .action(async (options) => {
-    const exitCode = await doctorTeamRoutingCommand({ json: options.json ?? false });
+    .action(async (_options, command) => {
+    const exitCode = await doctorTeamRoutingCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
 });
 doctorCmd
@@ -1105,11 +1212,41 @@ Examples:
   $ omc doctor conflicts                        Check for configuration issues
   $ omc doctor conflicts --json                 Output results as JSON
   $ omc doctor conflicts --plugin-dir /tmp/foo  Check against a specific plugin dir`)
-    .action(async (options) => {
+    .action(async (options, command) => {
     applyPluginDirOption(options.pluginDir);
-    const exitCode = await doctorConflictsCommand(options);
+    const exitCode = await doctorConflictsCommand({ ...options, json: command.optsWithGlobals().json });
     process.exit(exitCode);
 });
+doctorCmd
+    .command('jev')
+    .description('Diagnose the Jev configuration: API key, endpoint and model (sends one probe request when Jev is enabled)')
+    .option('--json', 'Output as JSON')
+    .addHelpText('after', `
+Examples:
+  $ omc doctor jev                              Check the Jev key, endpoint and model
+  $ omc doctor jev --json                       Output the checks as JSON`)
+    .action(async (_options, command) => {
+    const exitCode = await doctorJevCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+});
+// Jev judgment points: the state of this machine, read from files only (no request is sent).
+const jevCmd = program
+    .command('jev')
+    .description('Jev judgment points: state of this machine');
+jevCmd
+    .command('status')
+    .description('Show the state of the Jev points, breaker, request count and last log row (reads files only)')
+    .option('--json', 'Output as JSON')
+    .addHelpText('after', `
+Examples:
+  $ omc jev status                              Show the Jev state of this machine
+  $ omc jev status --json                       Output the state as JSON`)
+    .action(async (_options, command) => {
+    const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+});
+// Headless AFK ralph launcher (factory AFK profile + declared verify commands).
+ralphCommand(program);
 /**
  * Setup command - Official CLI entry point for omc-setup
  *
@@ -1171,6 +1308,7 @@ Examples:
         verbose: !options.quiet,
         skipClaudeCheck: true,
         forceHooks: !!options.forceHooks,
+        skipHooks: !!options.skipHooks,
         noPlugin: useLocalBundledSkills,
         pluginDirMode,
     });
@@ -1216,30 +1354,6 @@ Examples:
     }
 });
 /**
- * Postinstall command - Silent install for npm postinstall hook
- */
-program
-    .command('postinstall', { hidden: true })
-    .description('Run post-install setup (called automatically by npm)')
-    .action(async () => {
-    // Silent install - only show errors
-    const result = installOmc({
-        force: false,
-        verbose: false,
-        skipClaudeCheck: true
-    });
-    if (result.success) {
-        console.log(chalk.green('✓ Oh-My-ClaudeCode installed successfully!'));
-        console.log(chalk.gray('  Run "oh-my-claudecode info" to see available agents.'));
-        console.log(chalk.yellow('  Run "/omc-default" (project) or "/omc-default-global" (global) in Claude Code.'));
-    }
-    else {
-        // Don't fail the npm install, just warn
-        console.warn(chalk.yellow('⚠ Could not complete OMC setup:'), result.message);
-        console.warn(chalk.gray('  Run "oh-my-claudecode install" manually to complete setup.'));
-    }
-});
-/**
  * HUD command - Run the OMC HUD statusline renderer
  * In --watch mode, loops continuously for use in a tmux pane.
  */
@@ -1247,12 +1361,11 @@ program
     .command('hud')
     .description('Run the OMC HUD statusline renderer')
     .option('--watch', 'Run in watch mode (continuous polling for tmux pane)')
-    .option('--interval <ms>', 'Poll interval in milliseconds', '1000')
+    .option('--interval <ms>', 'Poll interval in milliseconds', parseHudWatchInterval, 1000)
     .action(async (options) => {
     const { main: hudMain } = await import('../hud/index.js');
     if (options.watch) {
-        const intervalMs = parseInt(options.interval, 10);
-        await runHudWatchLoop({ intervalMs, hudMain });
+        await runHudWatchLoop({ intervalMs: options.interval, hudMain });
     }
     else {
         await hudMain();
@@ -1262,20 +1375,39 @@ program
     .command('mission-board')
     .description('Render the opt-in mission board snapshot for the current workspace')
     .option('--json', 'Print raw mission-board JSON')
+    .option('-s, --session <id>', 'Restrict the snapshot to a single session id')
     .action(async (options) => {
-    const { refreshMissionBoardState, renderMissionBoard } = await import('../hud/mission-board.js');
-    const state = refreshMissionBoardState(process.cwd());
-    if (options.json) {
-        console.log(JSON.stringify(state, null, 2));
-        return;
-    }
-    const lines = renderMissionBoard(state, {
+    const { discoverTeamMissionBoardState, listMissionBoardSessionIds, mergeMissionBoardStates, refreshMissionBoardState, renderMissionBoard, } = await import('../hud/mission-board.js');
+    const config = {
         enabled: true,
         maxMissions: 5,
         maxAgentsPerMission: 8,
         maxTimelineEvents: 8,
         persistCompletedForMinutes: 20,
-    });
+    };
+    const cwd = process.cwd();
+    // This command has no [CC] stdin, so session ids must come from persisted
+    // snapshots. With none, discover teams in memory rather than using a
+    // process-scoped session id that would create disposable state on every read.
+    const sessionIds = options.session
+        ? [options.session]
+        : listMissionBoardSessionIds(cwd).slice(0, 5);
+    let state;
+    try {
+        state = sessionIds.length === 0
+            ? discoverTeamMissionBoardState(cwd, config)
+            : mergeMissionBoardStates(sessionIds.map((sessionId) => refreshMissionBoardState(cwd, config, sessionId)), config);
+    }
+    catch (error) {
+        console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+        process.exitCode = 1;
+        return;
+    }
+    if (options.json) {
+        console.log(JSON.stringify(state, null, 2));
+        return;
+    }
+    const lines = renderMissionBoard(state, config);
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
 });
 /**
@@ -1345,6 +1477,29 @@ program
     await ultragoalCommand(args);
 });
 /**
+ * Alias retirement verifier — Issue #3711
+ * Read-only eligibility check + generated closure inventory. Never deletes files.
+ */
+program
+    .command('alias-retirement', { hidden: true })
+    .description('Alias retirement verifier and generated-closure inventory (issue #3711)')
+    .helpOption(false)
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .argument('[args...]', 'alias-retirement subcommand arguments')
+    .addHelpText('after', `\n${ALIAS_RETIREMENT_HELP}`)
+    .action(async (args) => {
+    await aliasRetirementCommand(args ?? []);
+});
+/**
+ * Graph command - Execute sealed graph descriptors (graph runtime v2)
+ */
+program.addCommand(graphCommand());
+program.addCommand(checkpointCommand());
+program.addCommand(lookoutCommand());
+program.addCommand(intakeCommand());
+program.addCommand(factoryCommand());
+/**
  * Returns the fully-configured commander program.
  *
  * Exported so tests can drive the real CLI pipeline (e.g.
@@ -1356,12 +1511,37 @@ program
 export function buildProgram() {
     return program;
 }
-// Parse arguments — skipped only when an importing test explicitly opts out
-// via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
-// CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
-// and child processes inherit VITEST from the parent vitest worker, which
-// would cause the CLI to silently exit with no output.
-if (!process.env.OMC_CLI_SKIP_PARSE) {
-    program.parse();
+// `--hook=<type>` goes to the hook bridge before Commander runs, so it works
+// without OMC_CLI_SKIP_PARSE, also inside a Claude Code session (where launch
+// refuses to run). The symbol tells the bridge not to auto-start main() again.
+const hookArg = process.argv[2]?.startsWith('--hook=') ? process.argv[2] : undefined;
+if (hookArg) {
+    globalThis[Symbol.for('omc.hookViaCli')] = true;
+    import('../hooks/bridge.js').then((m) => m.main()).catch((e) => {
+        console.error('[hook-bridge] Fatal error:', e);
+        process.exit(1);
+    });
 }
-//# sourceMappingURL=index.js.map
+else if (!process.env.OMC_CLI_SKIP_PARSE) {
+    // Parse arguments — skipped only when an importing test explicitly opts out
+    // via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
+    // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
+    // and child processes inherit VITEST from the parent vitest worker, which
+    // would cause the CLI to silently exit with no output.
+    try {
+        program.parse();
+    }
+    catch (error) {
+        // Commands with an exitOverride (e.g. lookout remaps usage errors to 2)
+        // surface parse failures as CommanderError. Commander has already
+        // printed the message; honor the remapped exit code without a stack.
+        // Other commands keep commander's default process.exit behavior, and
+        // non-Commander errors stay fatal.
+        if (error instanceof CommanderError) {
+            process.exitCode = error.exitCode;
+        }
+        else {
+            throw error;
+        }
+    }
+}

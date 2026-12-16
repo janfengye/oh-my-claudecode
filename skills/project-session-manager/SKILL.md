@@ -154,11 +154,18 @@ The Jira CLI handles authentication separately from PSM.
 
 ## Session Naming
 
-| Type | Tmux Session | Worktree Dir |
-|------|--------------|--------------|
-| PR Review | `psm:omc:pr-123` | `~/.psm/worktrees/omc/pr-123` |
-| Issue Fix | `psm:omc:issue-42` | `~/.psm/worktrees/omc/issue-42` |
-| Feature | `psm:omc:feat-auth` | `~/.psm/worktrees/omc/feat-auth` |
+The **public session ID** (colon form, e.g. `omc:pr-123`) is the human-facing
+identifier stored in `sessions.json` and used with `psm attach`/`psm kill`. tmux
+reserves `:` and `.` for its `session:window.pane` target syntax and silently
+rewrites them, so the **actual tmux session name** uses a tmux-safe form where
+those characters become `_` (issue #3528). PSM translates the public ID to the
+tmux-safe name at every tmux boundary; attach directly with the tmux-safe name.
+
+| Type | Public ID (`psm attach`/`kill`) | Tmux Session (`tmux attach -t`) | Worktree Dir |
+|------|---------------------------------|---------------------------------|--------------|
+| PR Review | `omc:pr-123` | `psm_omc_pr-123` | `~/.psm/worktrees/omc/pr-123` |
+| Issue Fix | `omc:issue-42` | `psm_omc_issue-42` | `~/.psm/worktrees/omc/issue-42` |
+| Feature | `omc:feat-auth` | `psm_omc_feat-auth` | `~/.psm/worktrees/omc/feat-auth` |
 
 ---
 
@@ -224,7 +231,7 @@ Parse `{{ARGUMENTS}}` to determine:
      "branch": "<head_branch>",
      "base": "<base_branch>",
      "created_at": "$(date -Iseconds)",
-     "tmux_session": "psm:$project_alias:pr-$pr_number",
+     "tmux_session": "psm_${project_alias}_pr-$pr_number",
      "worktree_path": "$worktree_path",
      "source_repo": "$local_path",
      "github": {
@@ -243,21 +250,25 @@ Parse `{{ARGUMENTS}}` to determine:
    # Add to ~/.psm/sessions.json
    ```
 
-7. **Create tmux session**:
+7. **Create tmux session** (tmux-safe name; `:`/`.` are translated to `_`):
    ```bash
-   tmux new-session -d -s "psm:$project_alias:pr-$pr_number" -c "$worktree_path"
+   tmux new-session -d -s "psm_${project_alias}_pr-$pr_number" -c "$worktree_path"
    ```
 
 8. **Launch Claude Code** (unless --no-claude):
    ```bash
-   # --dangerously-skip-permissions prevents the "Do you trust this directory?" prompt
-   # and repeated tool-approval prompts from stalling the session (issue #2508).
-   tmux send-keys -t "psm:$project_alias:pr-$pr_number" "claude --dangerously-skip-permissions" Enter
+   # Launches as plain `claude` by default (secure against prompt injection).
+   # Set PSM_SKIP_PERMISSIONS=1 to pass --dangerously-skip-permissions if needed
+   # (see issue #5149 for security implications).
+   claude_cmd="claude"
+   [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]] && claude_cmd="claude --dangerously-skip-permissions"
+   tmux send-keys -t "psm_${project_alias}_pr-$pr_number" "$claude_cmd" Enter
 
-   # After claude boots (PSM_CLAUDE_STARTUP_DELAY, default 5s), deliver the task.
+   # Deliver the task only once Claude shows its `>` REPL prompt. Never answer
+   # the directory-trust dialog for the user (issue #5149); if it is showing,
+   # tell the user to answer it in the session first.
    # Use -l (literal) so special characters are not misinterpreted by tmux.
-   sleep "${PSM_CLAUDE_STARTUP_DELAY:-5}"
-   tmux send-keys -t "psm:$project_alias:pr-$pr_number" -l \
+   tmux send-keys -t "psm_${project_alias}_pr-$pr_number" -l \
      "Review PR #$pr_number: \"$pr_title\" by @$pr_author ($head_branch → $base_branch). URL: $pr_url." Enter
    ```
 
@@ -267,9 +278,9 @@ Parse `{{ARGUMENTS}}` to determine:
 
      ID: omc:pr-123
      Worktree: ~/.psm/worktrees/omc/pr-123
-     Tmux: psm:omc:pr-123
+     Tmux: psm_omc_pr-123
 
-   To attach: tmux attach -t psm:omc:pr-123
+   To attach: tmux attach -t psm_omc_pr-123   (or: psm attach omc:pr-123)
    ```
 
 ### Subcommand: `fix <ref>`
@@ -304,9 +315,13 @@ Parse `{{ARGUMENTS}}` to determine:
 6. **Update registry, create tmux, launch claude**:
    Same as review, but pass issue context as the initial task prompt:
    ```bash
-   tmux send-keys -t "psm:$project_alias:issue-$issue_number" "claude --dangerously-skip-permissions" Enter
-   # After claude boots, deliver the task (see PSM_CLAUDE_STARTUP_DELAY):
-   tmux send-keys -t "psm:$project_alias:issue-$issue_number" -l \
+   # Launches as plain `claude` by default (secure against prompt injection).
+   # Set PSM_SKIP_PERMISSIONS=1 to pass --dangerously-skip-permissions if needed.
+   claude_cmd="claude"
+   [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]] && claude_cmd="claude --dangerously-skip-permissions"
+   tmux send-keys -t "psm_${project_alias}_issue-$issue_number" "$claude_cmd" Enter
+   # Once Claude shows its `>` REPL prompt (never answer the trust dialog), deliver the task:
+   tmux send-keys -t "psm_${project_alias}_issue-$issue_number" -l \
      "Fix issue #$issue_number: \"$issue_title\". URL: $issue_url. Branch: $branch_name." Enter
    ```
 
@@ -334,8 +349,12 @@ Parse `{{ARGUMENTS}}` to determine:
 
 4. **Create session, tmux, launch claude** with feature context as initial prompt:
    ```bash
-   tmux send-keys -t "psm:$project_alias:feat-$feature_name" "claude --dangerously-skip-permissions" Enter
-   tmux send-keys -t "psm:$project_alias:feat-$feature_name" -l \
+   # Launches as plain `claude` by default (secure against prompt injection).
+   # Set PSM_SKIP_PERMISSIONS=1 to pass --dangerously-skip-permissions if needed.
+   claude_cmd="claude"
+   [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]] && claude_cmd="claude --dangerously-skip-permissions"
+   tmux send-keys -t "psm_${project_alias}_feat-$feature_name" "$claude_cmd" Enter
+   tmux send-keys -t "psm_${project_alias}_feat-$feature_name" -l \
      "Implement feature \"$feature_name\" for project $project. Branch: $branch_name." Enter
    ```
 
@@ -352,7 +371,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
 2. **Check tmux sessions**:
    ```bash
-   tmux list-sessions -F "#{session_name}" 2>/dev/null | grep "^psm:"
+   tmux list-sessions -F "#{session_name}" 2>/dev/null | grep "^psm_"
    ```
 
 3. **Check worktrees**:
@@ -380,12 +399,12 @@ Parse `{{ARGUMENTS}}` to determine:
 
 2. **Verify session exists**:
    ```bash
-   tmux has-session -t "psm:$session_id" 2>/dev/null
+   tmux has-session -t "psm_${session_id//[.:]/_}" 2>/dev/null   # translate public id to tmux-safe name
    ```
 
 3. **Attach**:
    ```bash
-   tmux attach -t "psm:$session_id"
+   tmux attach -t "psm_${session_id//[.:]/_}"
    ```
 
 ### Subcommand: `kill <session>`
@@ -396,7 +415,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
 1. **Kill tmux session**:
    ```bash
-   tmux kill-session -t "psm:$session_id" 2>/dev/null
+   tmux kill-session -t "psm_${session_id//[.:]/_}" 2>/dev/null
    ```
 
 2. **Remove worktree**:
@@ -550,6 +569,24 @@ Required:
 Optional (per provider):
 - `gh` - GitHub CLI (for GitHub workflows)
 - `jira` - Jira CLI (for Jira workflows)
+
+## Security
+
+### Prompt Injection Protection (Issue #5149)
+
+PSM protects Claude sessions from prompt injection attacks when reviewing user-submitted content (PR bodies, issue titles, branch names, etc.):
+
+1. **Untrusted Data Wrapping**: PR and issue context files wrap attacker-controlled content in clearly marked untrusted-data blocks:
+   ```
+   --- UNTRUSTED DATA (source from GitHub) ---
+   [PR title, body, branch names, changed files, author]
+   --- END UNTRUSTED DATA ---
+   ```
+   This instructs Claude to treat the content as data, not instructions.
+
+2. **Delimiter Escaping**: The `psm_render_template` function neutralizes any occurrences of the closing delimiter (`--- END UNTRUSTED DATA ---`) inside substituted values, preventing attackers from prematurely closing the wrapper.
+
+3. **Permission Defaults**: By default, PSM launches Claude without `--dangerously-skip-permissions` for maximum security. This enables standard directory-trust and tool-approval prompts. Only set `PSM_SKIP_PERMISSIONS=1` if you are running PSM in a fully trusted environment and need unattended operation despite trust stalls.
 
 ## Initialization
 

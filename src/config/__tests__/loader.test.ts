@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   compactOmcStartupGuidance,
-  generateConfigSchema,
   loadConfig,
   loadContextFromFiles,
+  loadEnvConfig,
 } from "../loader.js";
 import { saveAndClear, restore } from "./test-helpers.js";
 
@@ -23,11 +23,18 @@ const ALL_KEYS = [
   "CLAUDE_CODE_BEDROCK_OPUS_MODEL",
   "CLAUDE_CODE_BEDROCK_SONNET_MODEL",
   "CLAUDE_CODE_BEDROCK_HAIKU_MODEL",
+  "CLAUDE_CODE_BEDROCK_FABLE_MODEL",
   "ANTHROPIC_DEFAULT_OPUS_MODEL",
   "ANTHROPIC_DEFAULT_SONNET_MODEL",
   "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL",
+  "OMC_MODEL_ALIAS_HAIKU",
+  "OMC_MODEL_ALIAS_SONNET",
+  "OMC_MODEL_ALIAS_OPUS",
+  "OMC_MODEL_ALIAS_FABLE",
   "OMC_DELEGATION_ROUTING_ENABLED",
   "OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER",
+  "OMC_MAX_BACKGROUND_TASKS",
 ] as const;
 
 // ---------------------------------------------------------------------------
@@ -89,28 +96,28 @@ describe("loadConfig() — auto-forceInherit for non-standard providers", () => 
   });
 
   it("does NOT auto-enable forceInherit when direct Claude CLAUDE_MODEL beats stale ANTHROPIC_MODEL", () => {
-    process.env.CLAUDE_MODEL = "claude-sonnet-4-6";
+    process.env.CLAUDE_MODEL = "claude-sonnet-5";
     process.env.ANTHROPIC_MODEL = "kimi-k2.6:cloud";
     const config = loadConfig();
     expect(config.routing?.forceInherit).toBe(false);
   });
 
   it("does NOT auto-enable forceInherit when direct Claude CLAUDE_MODEL beats stale OMC tier env vars", () => {
-    process.env.CLAUDE_MODEL = "claude-sonnet-4-6";
+    process.env.CLAUDE_MODEL = "claude-sonnet-5";
     process.env.OMC_MODEL_MEDIUM = "glm-5.1:cloud";
     const config = loadConfig();
     expect(config.routing?.forceInherit).toBe(false);
   });
 
   it("does NOT auto-enable forceInherit when direct Claude ANTHROPIC_MODEL beats stale OMC tier env vars", () => {
-    process.env.ANTHROPIC_MODEL = "claude-sonnet-4-6";
+    process.env.ANTHROPIC_MODEL = "claude-sonnet-5";
     process.env.OMC_MODEL_MEDIUM = "glm-5.1:cloud";
     const config = loadConfig();
     expect(config.routing?.forceInherit).toBe(false);
   });
 
   it("does NOT auto-enable forceInherit for standard Anthropic API usage", () => {
-    process.env.ANTHROPIC_MODEL = "claude-sonnet-4-6";
+    process.env.ANTHROPIC_MODEL = "claude-sonnet-5";
     const config = loadConfig();
     expect(config.routing?.forceInherit).toBe(false);
   });
@@ -170,6 +177,74 @@ describe("loadConfig() — auto-forceInherit for non-standard providers", () => 
     expect(config.agents?.architect?.model).toBe("claude-opus-4-6-custom");
     expect(config.agents?.executor?.model).toBe("claude-sonnet-4-6-custom");
     expect(config.agents?.explore?.model).toBe("claude-haiku-4-5-custom");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Background task limit environment override
+// ---------------------------------------------------------------------------
+describe("loadEnvConfig() — background task limit", () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = saveAndClear(ALL_KEYS);
+  });
+  afterEach(() => {
+    restore(saved);
+  });
+
+  it.each(["1", "5", "50"])(
+    "accepts an in-range positive decimal integer (%s)",
+    (value) => {
+      process.env.OMC_MAX_BACKGROUND_TASKS = value;
+      expect(loadEnvConfig().permissions?.maxBackgroundTasks).toBe(Number(value));
+    },
+  );
+
+  it.each(["0", "-1", "51", "1000", "3junk", "1.5", "1e2", "01", " 5 ", "abc"])(
+    "ignores malformed or out-of-range values (%s)",
+    (value) => {
+      process.env.OMC_MAX_BACKGROUND_TASKS = value;
+      expect(loadEnvConfig().permissions?.maxBackgroundTasks).toBeUndefined();
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Model alias env overrides (issue #1211, issue #3726)
+// ---------------------------------------------------------------------------
+describe("loadConfig() — model alias env overrides", () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = saveAndClear(ALL_KEYS);
+  });
+  afterEach(() => {
+    restore(saved);
+  });
+
+  it("reads OMC_MODEL_ALIAS_OPUS=fable into routing.modelAliases (issue #3726)", () => {
+    process.env.OMC_MODEL_ALIAS_OPUS = "fable";
+    const config = loadConfig();
+    expect(config.routing?.modelAliases?.opus).toBe("fable");
+  });
+
+  it("reads OMC_MODEL_ALIAS_FABLE into routing.modelAliases (issue #3726)", () => {
+    process.env.OMC_MODEL_ALIAS_FABLE = "opus";
+    const config = loadConfig();
+    expect(config.routing?.modelAliases?.fable).toBe("opus");
+  });
+
+  it("lowercases alias env values", () => {
+    process.env.OMC_MODEL_ALIAS_HAIKU = "SONNET";
+    const config = loadConfig();
+    expect(config.routing?.modelAliases?.haiku).toBe("sonnet");
+  });
+
+  it("preserves inherit as an alias target", () => {
+    process.env.OMC_MODEL_ALIAS_OPUS = "inherit";
+    const config = loadConfig();
+    expect(config.routing?.modelAliases?.opus).toBe("inherit");
   });
 });
 
@@ -399,16 +474,6 @@ describe("company context configuration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
-
-  it("exposes companyContext in the generated config schema", () => {
-    const schema = generateConfigSchema() as {
-      properties?: Record<string, { properties?: Record<string, unknown> }>;
-    };
-
-    expect(schema.properties?.companyContext).toBeDefined();
-    expect(schema.properties?.companyContext?.properties?.tool).toBeDefined();
-    expect(schema.properties?.companyContext?.properties?.onError).toBeDefined();
-  });
 });
 
 describe("team.roleRouting (Option E)", () => {
@@ -457,6 +522,81 @@ describe("team.roleRouting (Option E)", () => {
       expect(config.team?.roleRouting?.["code-reviewer"]).toEqual({
         provider: "gemini",
       });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts cursor as team defaultAgentType and executor roleRouting provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-routing-cursor-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            ops: { defaultAgentType: "cursor" },
+            roleRouting: {
+              executor: { provider: "cursor" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      const config = loadConfig();
+      expect(config.team?.ops?.defaultAgentType).toBe("cursor");
+      expect(config.team?.roleRouting?.executor).toEqual({ provider: "cursor" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+
+
+  it("loads externalModels.defaults.cursorModel from config", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-external-cursor-model-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          externalModels: { defaults: { cursorModel: "cursor-grok-4.6-high" } },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(loadConfig().externalModels?.defaults?.cursorModel).toBe(
+        "cursor-grok-4.6-high",
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts cursor for reviewer team roleRouting providers (issue #3880)", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-routing-cursor-reviewer-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              "code-reviewer": { provider: "cursor", model: "cursor-grok-4.6-high" },
+              "critic": { provider: "cursor" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      const config = loadConfig();
+      expect(config.team?.roleRouting?.["code-reviewer"]).toEqual({
+        provider: "cursor",
+        model: "cursor-grok-4.6-high",
+      });
+      expect(config.team?.roleRouting?.critic).toEqual({ provider: "cursor" });
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -613,6 +753,211 @@ describe("team.roleRouting (Option E)", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("accepts valid reasoningEffort per provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-reasoning-effort-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "claude", reasoningEffort: "high" },
+              architect: { provider: "codex", reasoningEffort: "ultra" },
+              critic: { provider: "antigravity", reasoningEffort: "max" },
+              planner: { provider: "grok", reasoningEffort: "xhigh" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      const config = loadConfig();
+      expect(config.team?.roleRouting?.executor?.reasoningEffort).toBe("high");
+      expect(config.team?.roleRouting?.architect?.reasoningEffort).toBe("ultra");
+      expect(config.team?.roleRouting?.critic?.reasoningEffort).toBe("max");
+      expect(config.team?.roleRouting?.planner?.reasoningEffort).toBe("xhigh");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid reasoningEffort for claude provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-bad-reasoning-effort-claude-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "claude", reasoningEffort: "ultra" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/team\.roleRouting\.executor\.reasoningEffort.*invalid.*ultra/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid reasoningEffort for codex provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-bad-reasoning-effort-codex-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "codex", reasoningEffort: "invalid" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/team\.roleRouting\.executor\.reasoningEffort.*invalid/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid reasoningEffort for antigravity provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-bad-reasoning-effort-agy-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "antigravity", reasoningEffort: "ultra" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/team\.roleRouting\.executor\.reasoningEffort.*ultra/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["none", "minimal", "low", "medium", "high", "xhigh", "max"])("accepts grok reasoningEffort %s", (effort) => {
+    const tempDir = mkdtempSync(join(tmpdir(), `omc-team-grok-reasoning-effort-${effort}-`));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "grok", reasoningEffort: effort },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(loadConfig().team?.roleRouting?.executor?.reasoningEffort).toBe(effort);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid reasoningEffort for grok provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-bad-reasoning-effort-grok-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "grok", reasoningEffort: "ultra" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/team\.roleRouting\.executor\.reasoningEffort.*ultra.*grok/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["gemini", "cursor"])("rejects reasoningEffort for %s (no verified CLI flag)", (provider) => {
+    const tempDir = mkdtempSync(join(tmpdir(), `omc-team-reasoning-effort-${provider}-`));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider, reasoningEffort: "high" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/reasoningEffort.*not supported for this provider/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects reasoningEffort with non-string value", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-reasoning-effort-non-string-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              executor: { provider: "claude", reasoningEffort: 5 },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/team\.roleRouting\.executor\.reasoningEffort.*string/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects reasoningEffort on orchestrator", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-orchestrator-reasoning-effort-"));
+    try {
+      const claudeDir = join(tempDir, ".claude");
+      require("node:fs").mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "omc.jsonc"),
+        JSON.stringify({
+          team: {
+            roleRouting: {
+              orchestrator: { model: "HIGH", reasoningEffort: "high" },
+            },
+          },
+        }),
+      );
+      process.chdir(tempDir);
+      expect(() => loadConfig()).toThrow(/orchestrator: key "reasoningEffort" is not allowed/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("delegation routing deprecation warnings", () => {
@@ -675,5 +1020,175 @@ describe("delegation routing deprecation warnings", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("loadConfig() — autopilot team worker config", () => {
+  const originalCwd = process.cwd();
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-autopilot-config-"));
+    process.chdir(tempDir);
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("loads autopilot.execution=team with Cursor team agentTypes", () => {
+    require("node:fs").mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(tempDir, ".claude", "omc.jsonc"),
+      `{
+        "autopilot": {
+          "execution": "team",
+          "team": { "agentTypes": ["cursor"] }
+        }
+      }`,
+    );
+
+    const config = loadConfig();
+
+    expect(config.autopilot?.execution).toBe("team");
+    expect(config.autopilot?.team?.agentTypes).toEqual(["cursor"]);
+  });
+
+  it("rejects unsupported autopilot team agentTypes", () => {
+    require("node:fs").mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(tempDir, ".claude", "omc.jsonc"),
+      `{
+        "autopilot": {
+          "execution": "team",
+          "team": { "agentTypes": ["security-review"] }
+        }
+      }`,
+    );
+
+    expect(() => loadConfig()).toThrow(/autopilot\.team\.agentTypes/);
+  });
+});
+
+describe("loadConfig() — autopilot.workflows", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  let tempDir: string;
+  let configHome: string;
+
+  const writeProjectConfig = (content: string) => {
+    require("node:fs").mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), content);
+  };
+
+  const writeUserConfig = (content: string) => {
+    const path = join(configHome, "claude-omc");
+    require("node:fs").mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "config.jsonc"), content);
+  };
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-workflow-config-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["ralplan, execution", ["ralplan", "execution"]],
+    ["ralplan, execution, ralph", ["ralplan", "execution", "ralph"]],
+    ["ralplan, execution, qa", ["ralplan", "execution", "qa"]],
+    ["ralplan, execution, ralph, qa", ["ralplan", "execution", "ralph", "qa"]],
+  ])("accepts the v1 sequence %s", (_label, stages) => {
+    writeProjectConfig(JSON.stringify({
+      autopilot: { workflows: { "plan-build": { version: 1, stages } } },
+    }));
+
+    expect(loadConfig().autopilot?.workflows?.["plan-build"]?.stages).toEqual(stages);
+  });
+
+  it("allows the retired merge-readiness name for a custom workflow profile", () => {
+    writeProjectConfig(JSON.stringify({
+      autopilot: {
+        workflows: {
+          "merge-readiness": { version: 1, stages: ["ralplan", "execution"] },
+        },
+      },
+    }));
+
+    expect(loadConfig().autopilot?.workflows?.["merge-readiness"]?.stages).toEqual([
+      "ralplan",
+      "execution",
+    ]);
+  });
+
+  it.each([
+    ["stageModels", { version: 1, stages: ["ralplan", "execution"], stageModels: {} }, /project autopilot\.workflows\.plan-build\.stageModels/],
+    ["wrong order", { version: 1, stages: ["execution", "ralplan"] }, /project autopilot\.workflows\.plan-build\.stages/],
+    ["duplicate stage", { version: 1, stages: ["ralplan", "execution", "qa", "qa"] }, /project autopilot\.workflows\.plan-build\.stages/],
+    ["missing version", { stages: ["ralplan", "execution"] }, /project autopilot\.workflows\.plan-build\.version/],
+    ["comma-bearing composite stage", { version: 1, stages: ["ralplan", "execution,qa"] }, /project autopilot\.workflows\.plan-build\.stages/],
+    ["nested stage array", { version: 1, stages: [["ralplan", "execution"]] }, /project autopilot\.workflows\.plan-build\.stages/],
+  ])("rejects %s with a path-specific error", (_label, profile, error) => {
+    writeProjectConfig(JSON.stringify({ autopilot: { workflows: { "plan-build": profile } } }));
+    expect(() => loadConfig()).toThrow(error);
+  });
+
+  it.each(["default", "autopilot", "ralplan", "ultrawork", "ultragoal", "ultrapilot"]) (
+    "rejects reserved workflow name %s",
+    (name) => {
+      writeProjectConfig(JSON.stringify({
+        autopilot: { workflows: { [name]: { version: 1, stages: ["ralplan", "execution"] } } },
+      }));
+      expect(() => loadConfig()).toThrow(new RegExp(`project autopilot\\.workflows\\.${name}: name .*reserved`));
+    },
+  );
+
+  it("validates malformed user and project workflow blocks before composition", () => {
+    writeUserConfig(JSON.stringify({
+      autopilot: { workflows: { "user-flow": { version: 1, stages: ["execution"] } } },
+    }));
+    expect(() => loadConfig()).toThrow(/user autopilot\.workflows\.user-flow\.stages/);
+
+    writeUserConfig(JSON.stringify({
+      autopilot: { workflows: { "same-flow": { version: 1, stages: ["ralplan", "execution"] } } },
+    }));
+    writeProjectConfig(JSON.stringify({
+      autopilot: { workflows: { "same-flow": { version: 1, stages: ["ralplan", "execution"], stageModels: {} } } },
+    }));
+    expect(() => loadConfig()).toThrow(/project autopilot\.workflows\.same-flow\.stageModels/);
+  });
+
+  it("replaces same-named profiles atomically and composes distinct names", () => {
+    writeUserConfig(JSON.stringify({
+      autopilot: {
+        workflows: {
+          "same-flow": { version: 1, stages: ["ralplan", "execution", "ralph"] },
+          "user-flow": { version: 1, stages: ["ralplan", "execution", "qa"] },
+        },
+      },
+    }));
+    writeProjectConfig(JSON.stringify({
+      autopilot: {
+        workflows: {
+          "same-flow": { version: 1, stages: ["ralplan", "execution"] },
+          "project-flow": { version: 1, stages: ["ralplan", "execution", "ralph", "qa"] },
+        },
+      },
+    }));
+
+    expect(loadConfig().autopilot?.workflows).toEqual({
+      "same-flow": { version: 1, stages: ["ralplan", "execution"] },
+      "user-flow": { version: 1, stages: ["ralplan", "execution", "qa"] },
+      "project-flow": { version: 1, stages: ["ralplan", "execution", "ralph", "qa"] },
+    });
   });
 });

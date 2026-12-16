@@ -81,8 +81,8 @@ export function getRoleRoutingSpec(roleRouting, role) {
  */
 function resolveTierToModelId(tier, cfg) {
     const fromCfg = cfg.routing?.tierModels?.[tier];
-    if (typeof fromCfg === 'string' && fromCfg.length > 0)
-        return fromCfg;
+    if (typeof fromCfg === 'string' && fromCfg.trim().length > 0)
+        return fromCfg.trim();
     return getDefaultTierModels()[tier];
 }
 /**
@@ -91,27 +91,42 @@ function resolveTierToModelId(tier, cfg) {
  * undefined falls back to the role's default tier.
  */
 function resolveClaudeModel(role, raw, cfg) {
-    if (typeof raw === 'string' && raw.length > 0) {
-        return isTier(raw) ? resolveTierToModelId(raw, cfg) : raw;
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        const value = raw.trim();
+        return isTier(value) ? resolveTierToModelId(value, cfg) : value;
     }
     return resolveTierToModelId(ROLE_DEFAULT_TIER[role], cfg);
 }
 /**
  * Resolve a user-supplied `model` value for an external provider worker.
  *
- * Tier names are Claude-centric and not meaningful for codex/gemini, so tier
- * input (or absent input) maps to the provider's builtin default. Only an
- * explicit non-tier model ID is passed through.
+ * Tier names are Claude-centric and not meaningful for codex/gemini/grok/cursor/antigravity,
+ * so tier input (or absent input) maps to the provider's builtin default. Only
+ * an explicit non-tier model ID is passed through.
  */
 function resolveExternalModel(provider, raw, cfg) {
-    if (typeof raw === 'string' && raw.length > 0 && !isTier(raw)) {
-        return raw;
+    if (typeof raw === 'string' && raw.trim().length > 0 && !isTier(raw.trim())) {
+        return raw.trim();
     }
     const defaults = cfg.externalModels?.defaults;
+    const model = (value) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
     if (provider === 'codex') {
-        return defaults?.codexModel ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel;
+        return model(defaults?.codexModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel;
     }
-    return defaults?.geminiModel ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
+    if (provider === 'grok') {
+        return model(defaults?.grokModel) ?? '';
+    }
+    if (provider === 'cursor') {
+        // No builtin default: cursor-agent picks its own model when `--model` is
+        // omitted, and pinning one here would override that for every user. The
+        // config hook still has to exist, or `externalModels.defaults.cursorModel`
+        // and a tier name both resolve to nothing with no diagnostic.
+        return model(defaults?.cursorModel) ?? '';
+    }
+    if (provider === 'antigravity') {
+        return model(defaults?.antigravityModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.antigravityModel;
+    }
+    return model(defaults?.geminiModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
 }
 /**
  * Pure resolver: (canonical role, PluginConfig) → concrete RoleAssignment.
@@ -138,7 +153,8 @@ export function resolveRoleAssignment(role, cfg) {
         ? resolveClaudeModel(canonical, spec?.model, cfg)
         : resolveExternalModel(provider, spec?.model, cfg);
     const agent = spec?.agent ?? ROLE_TO_AGENT[canonical];
-    return { provider, model, agent };
+    const reasoningEffort = spec?.reasoningEffort;
+    return { provider, model, agent, reasoningEffort };
 }
 function isCanonicalRole(value) {
     return CANONICAL_TEAM_ROLES.includes(value);
@@ -171,9 +187,9 @@ export function buildResolvedRoutingSnapshot(cfg) {
             provider: 'claude',
             model: resolveClaudeModel(role, fallbackModelInput, cfg),
             agent: primary.agent,
+            reasoningEffort: spec?.reasoningEffort,
         };
         out[role] = { primary, fallback };
     }
     return out;
 }
-//# sourceMappingURL=stage-router.js.map

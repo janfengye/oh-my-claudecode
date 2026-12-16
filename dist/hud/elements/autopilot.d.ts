@@ -12,6 +12,15 @@ export interface AutopilotStateForHud {
     tasksCompleted?: number;
     tasksTotal?: number;
     filesCreated?: number;
+    workflow?: {
+        invalid?: boolean;
+        name?: string;
+        version?: number;
+        shortHash?: string;
+        currentStage?: string;
+        currentStageIndex?: number;
+        stagesTotal?: number;
+    };
 }
 /**
  * Render autopilot state.
@@ -26,4 +35,3 @@ export declare function renderAutopilot(state: AutopilotStateForHud | null, _thr
  * Format: AP:3/5 or AP:Done
  */
 export declare function renderAutopilotCompact(state: AutopilotStateForHud | null): string | null;
-//# sourceMappingURL=autopilot.d.ts.map

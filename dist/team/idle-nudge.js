@@ -5,13 +5,15 @@
  * tmux send-keys continuation nudges. Only nudges worker panes (never the
  * leader) in the current team session.
  *
- * Idle = pane shows a prompt (paneLooksReady) AND no active task running
- * (paneHasActiveTask is false).
+ * Idle = classifyPane reads the pane as idle (a prompt is drawn, and no trust
+ * dialog, active task or startup status line is on screen), and the pane also
+ * looks ready the way the checks that send keys read it.
  *
  * @see https://github.com/anthropics/oh-my-claudecode/issues/1047
  */
-import { tmuxExecAsync } from '../cli/tmux-utils.js';
-import { paneLooksReady, paneHasActiveTask, sendToWorker } from './tmux-session.js';
+import { classifyPane, observePane, paneHasActiveTask, paneLooksReady, } from './pane-readiness.js';
+import { captureOwnedTeamPane, providerForTeamTarget, } from './tmux-session.js';
+import { isValidTeamInstanceId, isValidTmuxServerIdentity, } from './types.js';
 export const DEFAULT_NUDGE_CONFIG = {
     delayMs: 30_000,
     maxCount: 3,
@@ -20,25 +22,28 @@ export const DEFAULT_NUDGE_CONFIG = {
 // ---------------------------------------------------------------------------
 // Pane capture + idle detection
 // ---------------------------------------------------------------------------
-/** Capture the last 80 lines of a tmux pane. Returns '' on error. */
-export async function capturePane(paneId) {
+/** Capture the last 80 lines of a team pane. Returns '' on error. */
+export async function capturePane(ownership) {
     try {
-        const result = await tmuxExecAsync(['capture-pane', '-t', paneId, '-p', '-S', '-80']);
-        return result.stdout ?? '';
+        return await captureOwnedTeamPane(ownership);
     }
     catch {
         return '';
     }
 }
 /**
- * A pane is idle when it shows a prompt (ready for input) but has no
- * active task running.
+ * A pane is idle when it shows a prompt and nothing else claims it: no trust
+ * dialog, no active task and no startup status line. A nudge types into the
+ * pane, so it also needs the pane to look ready the way the checks that send
+ * keys have always read it: a draft that mentions "loading" stays untouched.
  */
-export async function isPaneIdle(paneId) {
-    const captured = await capturePane(paneId);
+export async function isPaneIdle(ownership) {
+    const captured = await capturePane(ownership);
     if (!captured)
         return false;
-    return paneLooksReady(captured) && !paneHasActiveTask(captured);
+    return (classifyPane(observePane(captured)).kind === 'idle' &&
+        paneLooksReady(captured) &&
+        !paneHasActiveTask(captured));
 }
 export class NudgeTracker {
     config;
@@ -55,9 +60,28 @@ export class NudgeTracker {
      *
      * @param paneIds   - Worker pane IDs from the job's panes file
      * @param leaderPaneId - Leader pane ID (never nudged)
-     * @param sessionName  - Tmux session name (passed to sendToWorker)
+     * @param authority   - Original instance and exact persisted provider target
      */
-    async checkAndNudge(paneIds, leaderPaneId, sessionName) {
+    async checkAndNudge(paneIds, leaderPaneId, authority) {
+        if (!authority || typeof authority !== 'object')
+            return [];
+        const sessionName = typeof authority.sessionName === 'string' ? authority.sessionName : '';
+        const provider = authority.provider
+            ?? providerForTeamTarget(sessionName);
+        if (!Array.isArray(paneIds)
+            || (provider !== 'tmux' && provider !== 'cmux' && provider !== 'herdr')
+            || sessionName.length === 0
+            || !isValidTeamInstanceId(authority.instanceId)
+            || sessionName.trim() !== sessionName
+            || (authority.provider !== undefined && authority.provider !== provider)
+            || typeof authority.getPaneOwnership !== 'function'
+            || typeof authority.getProviderLiveness !== 'function'
+            || typeof authority.executeNudge !== 'function'
+            || (provider === 'tmux'
+                && (!authority.tmuxServerIdentity || !isValidTmuxServerIdentity(authority.tmuxServerIdentity)))
+            || ((provider === 'cmux' || provider === 'herdr') && authority.tmuxServerIdentity !== undefined)) {
+            return [];
+        }
         const now = Date.now();
         // Throttle: skip if last scan was too recent
         if (now - this.lastScanAt < this.scanIntervalMs)
@@ -76,7 +100,28 @@ export class NudgeTracker {
             // Max nudges reached for this pane — skip
             if (state.nudgeCount >= this.config.maxCount)
                 continue;
-            const idle = await isPaneIdle(paneId);
+            let ownership;
+            try {
+                ownership = authority.getPaneOwnership(paneId);
+            }
+            catch {
+                continue;
+            }
+            if (!ownership
+                || ownership.paneId !== paneId
+                || ownership.provider !== provider
+                || ownership.providerTarget !== sessionName
+                || (provider === 'tmux'
+                    && (!authority.tmuxServerIdentity
+                        || !ownership.tmuxServerIdentity
+                        || ownership.tmuxServerIdentity.socket_path !== authority.tmuxServerIdentity.socket_path
+                        || ownership.tmuxServerIdentity.server_pid !== authority.tmuxServerIdentity.server_pid
+                        || ownership.tmuxServerIdentity.process_started_at !== authority.tmuxServerIdentity.process_started_at))
+                || (provider === 'cmux' && ownership.tmuxServerIdentity !== undefined)) {
+                continue;
+            }
+            const idle = (await authority.getProviderLiveness(paneId)) !== 'dead'
+                && await isPaneIdle(ownership);
             if (!idle) {
                 // Pane is active — reset idle tracking
                 state.firstIdleAt = null;
@@ -90,7 +135,13 @@ export class NudgeTracker {
             if (now - state.firstIdleAt < this.config.delayMs)
                 continue;
             // Send the nudge
-            const ok = await sendToWorker(sessionName, paneId, this.config.message);
+            let ok = false;
+            try {
+                ok = await authority.executeNudge(paneId, this.config.message);
+            }
+            catch {
+                ok = false;
+            }
             if (ok) {
                 state.nudgeCount++;
                 state.lastNudgeAt = now;
@@ -120,4 +171,3 @@ export class NudgeTracker {
         return total;
     }
 }
-//# sourceMappingURL=idle-nudge.js.map

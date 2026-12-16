@@ -82,10 +82,33 @@ export interface PurgeCacheResult {
     symlinked: number;
     /** Paths that were converted to symlinks */
     symlinkPaths: string[];
+    /** Number of version directories restored from an interrupted relink */
+    restored: number;
+    /** Version paths that were restored from an interrupted relink */
+    restoredPaths: string[];
+    /** Number of backups left in place because their owning purge is still running */
+    skipped: number;
+    /** Backup paths left to their live owner, with the version path they belong to */
+    skippedPaths: string[];
     /** Errors encountered (non-fatal) */
     errors: string[];
 }
+/**
+ * Compare two semver-like version strings descending (higher version first).
+ * Non-numeric segments fall back to 0.
+ */
+/**
+ * The trailing path segment, split on either separator.
+ *
+ * These paths come from the plugin registration file, so on Windows they are
+ * native and splitting on '/' alone returned the whole string. The comparator
+ * then read the drive and directory names as version components: every path
+ * under the default .claude directory parsed to the same leading numbers, so
+ * '...\\1.2.3' and '...\\1.2.4' compared equal and the newest active version
+ * was not reliably chosen.
+ */
+export declare function versionLeaf(path: string): string;
+export declare function compareSemverDesc(a: string, b: string): number;
 export declare function purgeStalePluginCacheVersions(options?: {
     skipGracePeriod?: boolean;
 }): PurgeCacheResult;
-//# sourceMappingURL=paths.d.ts.map

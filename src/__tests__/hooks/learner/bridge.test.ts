@@ -15,6 +15,7 @@ import {
   rmSync,
   existsSync,
   readFileSync,
+  readdirSync,
   symlinkSync,
 } from "fs";
 import { join } from "path";
@@ -33,6 +34,8 @@ import {
 describe("Skill Bridge Module", () => {
   let testProjectRoot: string;
   let originalCwd: string;
+  let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
 
   beforeEach(() => {
     clearSkillMetadataCache();
@@ -40,12 +43,20 @@ describe("Skill Bridge Module", () => {
     contextCollector.clear("emitted-learner-session");
     originalCwd = process.cwd();
     testProjectRoot = join(tmpdir(), `omc-bridge-test-${Date.now()}`);
+    originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
+    process.env.HOME = testProjectRoot;
+    process.env.USERPROFILE = testProjectRoot;
     mkdirSync(testProjectRoot, { recursive: true });
     process.chdir(testProjectRoot);
   });
 
   afterEach(() => {
     process.chdir(originalCwd);
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     contextCollector.clear("emitted-learner-session");
     clearSkillSession("emitted-learner-session");
     if (existsSync(testProjectRoot)) {
@@ -213,6 +224,15 @@ Content`;
       const result = parseSkillFile(content);
 
       expect(result?.metadata.triggers).toEqual(["alpha", "beta", "gamma"]);
+    });
+
+    it("strips only the leading BOM from skill content", () => {
+      const result = parseSkillFile(
+        '\uFEFF---\nname: BOM Skill\ntriggers:\n  - bom\n---\nBody\uFEFF text',
+      );
+
+      expect(result?.metadata.name).toBe('BOM Skill');
+      expect(result?.content).toBe('Body\uFEFF text');
     });
 
     it("should handle unterminated inline array (missing closing bracket)", () => {
@@ -513,6 +533,68 @@ Mixed trigger instructions`,
       expect(state.sessions["persist-test"].injectedPaths).toContain(
         "/path/to/persist.md",
       );
+    });
+
+    it("does not write project-local .omc when OMC_STATE_DIR is set", () => {
+      const centralizedDir = join(tmpdir(), `omc-state-dir-${Date.now()}`);
+      mkdirSync(centralizedDir, { recursive: true });
+      const previousOmcStateDir = process.env.OMC_STATE_DIR;
+      process.env.OMC_STATE_DIR = centralizedDir;
+      try {
+        markSkillsInjected(
+          "omc-state-dir-test",
+          ["/path/to/centralized.md"],
+          testProjectRoot,
+        );
+
+        // State must NOT land in the project-local .omc/
+        expect(existsSync(join(testProjectRoot, ".omc"))).toBe(false);
+
+        // State must land somewhere under the centralized dir
+        const found = readdirSync(centralizedDir, { recursive: true })
+          .map((f) => String(f))
+          .filter((f) => f.endsWith("skill-sessions.json"));
+        expect(found).toHaveLength(1);
+      } finally {
+        if (previousOmcStateDir === undefined) {
+          delete process.env.OMC_STATE_DIR;
+        } else {
+          process.env.OMC_STATE_DIR = previousOmcStateDir;
+        }
+        rmSync(centralizedDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each(["__proto__", "constructor", "toString", "hasOwnProperty"])(
+      "keeps the injected skills of session %s as plain keys: entries are own keys and Object.prototype gets none",
+      (sessionId) => {
+        markSkillsInjected(sessionId, ["/path/to/first.md"], testProjectRoot);
+        markSkillsInjected(sessionId, ["/path/to/second.md"], testProjectRoot);
+
+        expect(getInjectedSkillPaths(sessionId, testProjectRoot)).toEqual([
+          "/path/to/first.md",
+          "/path/to/second.md",
+        ]);
+        expect(getInjectedSkillPaths("other-session", testProjectRoot)).toEqual([]);
+
+        const stateFile = join(testProjectRoot, ".omc", "state", "skill-sessions.json");
+        const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+        expect(Object.keys(state.sessions)).toEqual([sessionId]);
+        expect(Object.hasOwn(Object.prototype, "injectedPaths")).toBe(false);
+        expect(Object.hasOwn(Object.prototype, "timestamp")).toBe(false);
+      },
+    );
+
+    it("reads a session stored under __proto__ in the state file as an entry of its own", () => {
+      const stateDir = join(testProjectRoot, ".omc", "state");
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(
+        join(stateDir, "skill-sessions.json"),
+        '{"sessions":{"__proto__":{"injectedPaths":["/path/to/stored.md"],"timestamp":' + Date.now() + "}}}",
+      );
+
+      expect(getInjectedSkillPaths("__proto__", testProjectRoot)).toEqual(["/path/to/stored.md"]);
+      expect(getInjectedSkillPaths("constructor", testProjectRoot)).toEqual([]);
     });
 
     it("should not re-inject already injected skills", () => {

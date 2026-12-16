@@ -2,7 +2,7 @@
  * PreCompact Hook - State Preservation Before Context Compaction
  *
  * Creates checkpoints before compaction to preserve critical state including:
- * - Active mode states (autopilot, ralph, ultrawork)
+ * - Active mode states (autopilot, ralph, ultraqa)
  * - TODO summary
  * - Wisdom from notepads
  *
@@ -17,10 +17,15 @@ import {
   readdirSync,
   statSync,
 } from "fs";
-import { promises as fsPromises } from "fs";
+import { createHash } from "crypto";
 import { join } from "path";
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { initJobDb, getActiveJobs, getRecentJobs, getJobStats } from '../../lib/job-state-db.js';
+import { readModeState } from '../../lib/mode-state-io.js';
+import type { AutopilotState } from '../autopilot/types.js';
+import type { RalphLoopState } from '../ralph/loop.js';
+import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
+import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
+import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
 
 // ============================================================================
 // Types
@@ -38,12 +43,11 @@ export interface PreCompactInput {
 
 export interface CompactCheckpoint {
   created_at: string;
+  session_id?: string;
   trigger: "manual" | "auto";
   active_modes: {
     autopilot?: { phase: string; originalIdea: string };
     ralph?: { iteration: number; prompt: string };
-    ultrawork?: { original_prompt: string };
-    ultraqa?: { cycle: number; prompt: string };
   };
   todo_summary: {
     pending: number;
@@ -55,6 +59,27 @@ export interface CompactCheckpoint {
     active: Array<{ jobId: string; provider: string; model: string; agentRole: string; spawnedAt: string }>;
     recent: Array<{ jobId: string; provider: string; status: string; agentRole: string; completedAt?: string }>;
     stats: { total: number; active: number; completed: number; failed: number } | null;
+  };
+  /**
+   * Durable plan anchors captured at compaction time (issue #3730).
+   *
+   * These are references to already-persisted OMC plan artifacts — a PRD
+   * (ralph PRD mode) and/or the boulder plan — plus bounded counts. They are
+   * pointers, not a copy of plan content, and never conversation data.
+   */
+  plan_refs?: {
+    prd?: {
+      path: string;
+      title: string;
+      status: string;
+      stories_total: number;
+      stories_completed: number;
+    };
+    boulder?: {
+      active_plan: string;
+      plan_name: string;
+      progress: { total: number; completed: number; isComplete: boolean };
+    };
   };
 }
 
@@ -76,12 +101,12 @@ const CHECKPOINT_DIR = "checkpoints";
 
 /**
  * Per-directory in-flight compaction promises.
- * When a compaction is already running for a directory, new callers
- * await the existing promise instead of running concurrently.
+ * Callers in the same session share the result. Other sessions wait for
+ * it to settle before producing their own checkpoint.
  * This prevents race conditions when multiple subagent results
  * arrive simultaneously (ultrawork/team).
  */
-const inflightCompactions = new Map<string, Promise<HookOutput>>();
+const inflightCompactions = new Map<string, { sessionId: string; promise: Promise<HookOutput> }>();
 
 /**
  * Queue depth counter per directory for diagnostics.
@@ -163,70 +188,30 @@ export async function exportWisdomToNotepad(
  */
 export async function saveModeSummary(
   directory: string,
+  sessionId?: string,
 ): Promise<Record<string, unknown>> {
-  const stateDir = join(getOmcRoot(directory), "state");
-  const modes: Record<string, unknown> = {};
-
-  const stateFiles = [
-    {
-      file: "autopilot-state.json",
-      key: "autopilot",
-      extract: (s: any) =>
-        s.active
-          ? { phase: s.phase || "unknown", originalIdea: s.originalIdea || "" }
-          : null,
-    },
-    {
-      file: "ralph-state.json",
-      key: "ralph",
-      extract: (s: any) =>
-        s.active
-          ? {
-              iteration: s.iteration || 0,
-              prompt: s.originalPrompt || s.prompt || "",
-            }
-          : null,
-    },
-    {
-      file: "ultrawork-state.json",
-      key: "ultrawork",
-      extract: (s: any) =>
-        s.active
-          ? { original_prompt: s.original_prompt || s.prompt || "" }
-          : null,
-    },
-    {
-      file: "ultraqa-state.json",
-      key: "ultraqa",
-      extract: (s: any) =>
-        s.active
-          ? { cycle: s.cycle || 0, prompt: s.original_prompt || s.prompt || "" }
-          : null,
-    },
-  ];
-
-  const reads = stateFiles.map(async (config) => {
-    const path = join(stateDir, config.file);
-    try {
-      const content = await fsPromises.readFile(path, "utf-8");
-      const state = JSON.parse(content);
-      const extracted = config.extract(state);
-      return extracted ? { key: config.key, value: extracted } : null;
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return null;
-      }
-      console.error(`[PreCompact] Error reading ${config.file}:`, error);
-      return null;
-    }
+  const modes: CompactCheckpoint["active_modes"] = {};
+  const autopilot = readModeState<AutopilotState>("autopilot", directory, sessionId, (error) => {
+    console.error("[PreCompact] Error reading autopilot-state.json:", error);
   });
+  if (autopilot?.active) {
+    modes.autopilot = {
+      phase: autopilot.phase || autopilot.current_phase || "unknown",
+      originalIdea: autopilot.originalIdea || "",
+    };
+  }
 
-  const results = await Promise.all(reads);
-
-  for (const result of results) {
-    if (result) {
-      modes[result.key] = result.value;
-    }
+  const ralph = readModeState<RalphLoopState & { originalPrompt?: string }>(
+    "ralph",
+    directory,
+    sessionId,
+    (error) => console.error("[PreCompact] Error reading ralph-state.json:", error),
+  );
+  if (ralph?.active) {
+    modes.ralph = {
+      iteration: ralph.iteration || 0,
+      prompt: ralph.originalPrompt || ralph.prompt || "",
+    };
   }
 
   return modes;
@@ -270,49 +255,63 @@ function readTodoSummary(directory: string): {
 }
 
 /**
- * Get summary of active and recent background jobs from SQLite DB
- * Queries .omc/state/jobs.db for Codex/Gemini job statuses
+ * Collect durable plan anchors (issue #3730).
+ *
+ * Captures references to already-persisted plan artifacts so a restored
+ * checkpoint can point the post-compaction session back at its plan:
+ * - the active PRD (ralph PRD mode), via findPrdPath
+ * - the active boulder plan (OMC orchestrator)
+ *
+ * Only pointers and bounded counts are recorded. Plan file contents are
+ * never copied into the checkpoint.
  */
-async function getActiveJobsSummary(directory: string): Promise<{
-  activeJobs: Array<{ jobId: string; provider: string; model: string; agentRole: string; spawnedAt: string }>;
-  recentJobs: Array<{ jobId: string; provider: string; status: string; agentRole: string; completedAt?: string }>;
-  stats: { total: number; active: number; completed: number; failed: number } | null;
-}> {
+export function collectPlanRefs(
+  directory: string,
+  sessionId?: string,
+): CompactCheckpoint["plan_refs"] {
+  const refs: NonNullable<CompactCheckpoint["plan_refs"]> = {};
+
+  // PRD (ralph structured task tracking)
   try {
-    const dbReady = await initJobDb(directory);
-    if (!dbReady) {
-      return { activeJobs: [], recentJobs: [], stats: null };
+    const prdPath = findPrdPath(directory, sessionId);
+    if (prdPath) {
+      const read = readPrdFromPath(prdPath);
+      const prd = read?.prd;
+      if (prd) {
+        // Use the same completion predicate as Ralph itself. Counting bare
+        // `passes` here told a resumed session "8/8 done" while every story
+        // still awaited architect approval.
+        const status = getPrdStatus(prd);
+        refs.prd = {
+          path: prdPath,
+          title: typeof prd.project === "string" ? prd.project : "untitled",
+          status: status.allComplete ? "done" : "in_progress",
+          stories_total: status.total,
+          stories_completed: status.completed,
+        };
+      }
     }
-
-    const active = getActiveJobs(undefined, directory);
-    const recent = getRecentJobs(undefined, 5 * 60 * 1000, directory); // Last 5 minutes
-
-    // Filter recent to only completed/failed (not active ones which are already listed)
-    const recentCompleted = recent.filter(j => j.status === 'completed' || j.status === 'failed');
-
-    const stats = getJobStats(directory);
-
-    return {
-      activeJobs: active.map(j => ({
-        jobId: j.jobId,
-        provider: j.provider,
-        model: j.model,
-        agentRole: j.agentRole,
-        spawnedAt: j.spawnedAt,
-      })),
-      recentJobs: recentCompleted.slice(0, 10).map(j => ({
-        jobId: j.jobId,
-        provider: j.provider,
-        status: j.status,
-        agentRole: j.agentRole,
-        completedAt: j.completedAt,
-      })),
-      stats,
-    };
   } catch (error) {
-    console.error('[PreCompact] Error reading job state DB:', error);
-    return { activeJobs: [], recentJobs: [], stats: null };
+    console.error("[PreCompact] Error collecting PRD anchor:", error);
   }
+
+  // Boulder plan (OMC orchestrator)
+  // readBoulderState resolves {directory}/.omc/boulder.json itself, so pass
+  // the project directory, not the already-resolved .omc root.
+  try {
+    const boulder = readBoulderState(directory);
+    if (boulder && boulder.active) {
+      refs.boulder = {
+        active_plan: boulder.active_plan,
+        plan_name: boulder.plan_name,
+        progress: getPlanProgress(boulder.active_plan),
+      };
+    }
+  } catch (error) {
+    console.error("[PreCompact] Error collecting boulder anchor:", error);
+  }
+
+  return Object.keys(refs).length > 0 ? refs : undefined;
 }
 
 /**
@@ -321,29 +320,45 @@ async function getActiveJobsSummary(directory: string): Promise<{
 export async function createCompactCheckpoint(
   directory: string,
   trigger: "manual" | "auto",
+  sessionId?: string,
 ): Promise<CompactCheckpoint> {
-  const activeModes = await saveModeSummary(directory);
+  const activeModes = await saveModeSummary(directory, sessionId);
   const todoSummary = readTodoSummary(directory);
-  const jobsSummary = await getActiveJobsSummary(directory);
+  const planRefs = collectPlanRefs(directory, sessionId);
 
   return {
     created_at: new Date().toISOString(),
+    session_id: sessionId,
     trigger,
     active_modes: activeModes as CompactCheckpoint["active_modes"],
     todo_summary: todoSummary,
     wisdom_exported: false,
-    background_jobs: {
-      active: jobsSummary.activeJobs,
-      recent: jobsSummary.recentJobs,
-      stats: jobsSummary.stats,
-    },
+    plan_refs: planRefs,
   };
 }
 
 /**
- * Format checkpoint summary for context injection
+ * The writer of the text cleaning module (scripts/lib/context-text-sanitize.mjs) that the summary uses when the
+ * caller passes it, for the prompts of the active modes that it quotes from their state files.
  */
-export function formatCompactSummary(checkpoint: CompactCheckpoint): string {
+export interface SummaryCleaner {
+  cleanHostText(value: unknown, max?: number): string;
+}
+
+// With the cleaning writer a quoted mode prompt is one cleaned line of at most this many characters.
+const MAX_MODE_PROMPT_CHARS = 500;
+
+/**
+ * Format checkpoint summary for context injection
+ * Without `cleaner` the summary quotes the mode prompts as they are.
+ */
+export function formatCompactSummary(
+  checkpoint: CompactCheckpoint,
+  cleaner?: SummaryCleaner | null,
+): string {
+  const quote = (text: string): string =>
+    cleaner ? cleaner.cleanHostText(text, MAX_MODE_PROMPT_CHARS) : text;
+
   const lines: string[] = [
     "# PreCompact Checkpoint",
     "",
@@ -361,26 +376,15 @@ export function formatCompactSummary(checkpoint: CompactCheckpoint): string {
     if (checkpoint.active_modes.autopilot) {
       const ap = checkpoint.active_modes.autopilot;
       lines.push(`- **Autopilot** (Phase: ${ap.phase})`);
-      lines.push(`  Original Idea: ${ap.originalIdea}`);
+      lines.push(`  Original Idea: ${quote(ap.originalIdea)}`);
     }
 
     if (checkpoint.active_modes.ralph) {
       const ralph = checkpoint.active_modes.ralph;
       lines.push(`- **Ralph** (Iteration: ${ralph.iteration})`);
-      lines.push(`  Prompt: ${ralph.prompt}`);
+      lines.push(`  Prompt: ${quote(ralph.prompt)}`);
     }
 
-    if (checkpoint.active_modes.ultrawork) {
-      const uw = checkpoint.active_modes.ultrawork;
-      lines.push(`- **Ultrawork**`);
-      lines.push(`  Prompt: ${uw.original_prompt}`);
-    }
-
-    if (checkpoint.active_modes.ultraqa) {
-      const qa = checkpoint.active_modes.ultraqa;
-      lines.push(`- **UltraQA** (Cycle: ${qa.cycle})`);
-      lines.push(`  Prompt: ${qa.prompt}`);
-    }
 
     lines.push("");
   }
@@ -430,6 +434,27 @@ export function formatCompactSummary(checkpoint: CompactCheckpoint): string {
     }
   }
 
+  // Plan anchors (issue #3730)
+  const refs = checkpoint.plan_refs;
+  if (refs?.prd || refs?.boulder) {
+    lines.push("## Plan References");
+    lines.push("");
+
+    if (refs.prd) {
+      const prd = refs.prd;
+      lines.push(`- **PRD:** ${prd.title} (${prd.stories_completed}/${prd.stories_total} stories, status: ${prd.status})`);
+      lines.push(`  - File: ${prd.path}`);
+    }
+
+    if (refs.boulder) {
+      const boulder = refs.boulder;
+      lines.push(`- **Boulder plan:** ${boulder.plan_name} (${boulder.progress.completed}/${boulder.progress.total} steps)`);
+      lines.push(`  - File: ${boulder.active_plan}`);
+    }
+
+    lines.push("");
+  }
+
   // Wisdom status
   if (checkpoint.wisdom_exported) {
     lines.push("## Wisdom");
@@ -440,9 +465,9 @@ export function formatCompactSummary(checkpoint: CompactCheckpoint): string {
 
   lines.push("---");
   lines.push(
-    "**Note:** This checkpoint preserves critical state before compaction.",
+    "**Note:** This checkpoint preserves critical state before compaction and is restored automatically after compaction via SessionStart (source: compact).",
   );
-  lines.push("Review active modes to ensure continuity after compaction.");
+  lines.push("Review active modes and plan references above to ensure continuity after compaction.");
 
   return lines.join("\n");
 }
@@ -457,7 +482,7 @@ async function doProcessPreCompact(
   const directory = input.cwd;
 
   // Create checkpoint
-  const checkpoint = await createCompactCheckpoint(directory, input.trigger);
+  const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id);
 
   // Export wisdom
   const { wisdom, exported } = await exportWisdomToNotepad(directory);
@@ -466,7 +491,11 @@ async function doProcessPreCompact(
   // Save checkpoint
   const checkpointPath = getCheckpointPath(directory);
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const checkpointFile = join(checkpointPath, `checkpoint-${timestamp}.json`);
+  // Keep different sessions' snapshots distinct even when saved in the same millisecond.
+  const stamp = input.session_id
+    ? `${timestamp}-${createHash("sha256").update(input.session_id).digest("hex").slice(0, 16)}`
+    : timestamp;
+  const checkpointFile = join(checkpointPath, `checkpoint-${stamp}.json`);
 
   try {
     writeFileSync(checkpointFile, JSON.stringify(checkpoint, null, 2), "utf-8");
@@ -476,7 +505,7 @@ async function doProcessPreCompact(
 
   // Save wisdom separately if exported
   if (exported && wisdom) {
-    const wisdomFile = join(checkpointPath, `wisdom-${timestamp}.md`);
+    const wisdomFile = join(checkpointPath, `wisdom-${stamp}.md`);
     try {
       writeFileSync(wisdomFile, wisdom, "utf-8");
     } catch (error) {
@@ -484,8 +513,8 @@ async function doProcessPreCompact(
     }
   }
 
-  // Format summary for context injection
-  const summary = formatCompactSummary(checkpoint);
+  // Format summary for context injection. The cleaning module is loaded only with OMC_CONTEXT_TEXT_SANITIZE on.
+  const summary = formatCompactSummary(checkpoint, await loadContextText());
 
   // Note: hookSpecificOutput only supports PreToolUse, UserPromptSubmit, PostToolUse
   // Use systemMessage for custom hook events like PreCompact
@@ -499,23 +528,24 @@ async function doProcessPreCompact(
  * Main handler for PreCompact hook.
  *
  * Uses a per-directory mutex to prevent concurrent compaction.
- * When multiple subagent results arrive simultaneously (ultrawork/team),
- * only the first call runs the compaction; subsequent calls await
- * the in-flight result. This fixes issue #453.
+ * Overlapping calls in a single session share the first result (issue #453).
+ * Each other session waits its turn to write and receive its own snapshot.
  */
 export async function processPreCompact(
   input: PreCompactInput,
 ): Promise<HookOutput> {
   const directory = input.cwd;
 
-  // If compaction is already in progress for this directory, coalesce
   const inflight = inflightCompactions.get(directory);
   if (inflight) {
     const depth = (compactionQueueDepth.get(directory) ?? 0) + 1;
     compactionQueueDepth.set(directory, depth);
     try {
-      // Await the existing compaction result
-      return await inflight;
+      if (inflight.sessionId === input.session_id) {
+        return await inflight.promise;
+      }
+      // A different session's failed compaction does not block this one.
+      await inflight.promise.catch(() => {});
     } finally {
       const current = compactionQueueDepth.get(directory) ?? 1;
       if (current <= 1) {
@@ -524,11 +554,12 @@ export async function processPreCompact(
         compactionQueueDepth.set(directory, current - 1);
       }
     }
+    return processPreCompact(input);
   }
 
   // No in-flight compaction — run it and register the promise
   const compactionPromise = doProcessPreCompact(input);
-  inflightCompactions.set(directory, compactionPromise);
+  inflightCompactions.set(directory, { sessionId: input.session_id, promise: compactionPromise });
 
   try {
     return await compactionPromise;

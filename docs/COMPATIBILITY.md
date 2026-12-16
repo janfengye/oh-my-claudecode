@@ -1,5 +1,11 @@
 # MCP/Plugin Compatibility Layer
 
+Graph commands use a packaged native directory-relative backend on macOS and
+FD-relative procfs operations on Linux. Missing Darwin backend assets cause an
+explicit refusal before persistence. See [Graph contained filesystem](graph-contained-filesystem.md)
+for source-build requirements and platform-specific verification scope.
+
+
 The Compatibility Layer enables oh-my-claudecode to discover, register, and use external plugins, MCP servers, and tools. It provides a unified interface for managing external tools while maintaining security through an integrated permission system.
 
 ## Table of Contents
@@ -168,7 +174,7 @@ The `plugin.json` defines the plugin's metadata and tools:
 
 ### Skill and Agent Discovery
 
-**Skills** are discovered from `SKILL.md` files in the skills directory. OMC's canonical project-local write target remains `.omc/skills/`, and it now also reads project-local compatibility skills from `.agents/skills/`. Each skill directory must contain a SKILL.md with frontmatter:
+**Skills** are discovered from `SKILL.md` files in supported skills directories. OMC's canonical project-local write target remains `.omc/skills/`, and it also reads Claude Code project skills from `.claude/skills/` plus project-local compatibility skills from `.agents/skills/`. Each skill directory must contain a SKILL.md with frontmatter:
 
 ```markdown
 ---

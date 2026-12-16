@@ -30,11 +30,13 @@ export interface TeamStartInput {
 }
 export interface TeamStartResult {
     jobId: string;
+    instanceId: string;
     status: 'running';
     pid?: number;
 }
 export interface TeamJobStatus {
     jobId: string;
+    instanceId?: string;
     status: 'running' | 'completed' | 'failed';
     elapsedSeconds: string;
     result?: unknown;
@@ -81,4 +83,3 @@ export declare const TEAM_USAGE: string;
 export declare function teamCommand(argv: string[]): Promise<void>;
 export declare function main(argv: string[]): Promise<void>;
 export {};
-//# sourceMappingURL=team.d.ts.map

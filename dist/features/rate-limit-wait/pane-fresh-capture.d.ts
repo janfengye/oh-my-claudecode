@@ -7,6 +7,8 @@
  *
  * Security: pane IDs are validated before use in shell commands.
  */
+/** Reset saved pane cursors so a new usage profile can recapture live prompts. */
+export declare function resetPaneTailPositions(stateDir: string): void;
 /**
  * Get the current scrollback history size for a tmux pane.
  * Returns null when the pane is dead, does not exist, or tmux is unavailable.
@@ -29,4 +31,3 @@ export declare function getPaneHistorySize(paneId: string): number | null;
  * @param maxLines maximum new lines to surface (default 15)
  */
 export declare function getNewPaneTail(paneId: string, stateDir: string, maxLines?: number): string;
-//# sourceMappingURL=pane-fresh-capture.d.ts.map

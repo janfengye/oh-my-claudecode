@@ -1,27 +1,88 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { formatClaudeGoalReconciliation, parseClaudeGoalSnapshot, reconcileClaudeGoalSnapshot, } from '../goal-workflows/claude-goal-snapshot.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
 export const ULTRAGOAL_GOALS = 'goals.json';
 export const ULTRAGOAL_LEDGER = 'ledger.jsonl';
+export const ULTRAGOAL_PLANS_SUBDIR = 'plans';
 export class UltragoalError extends Error {
 }
 function iso(now = new Date()) {
     return now.toISOString();
 }
-export function ultragoalDir(cwd) {
-    return join(cwd, ULTRAGOAL_DIR);
+export function ultragoalDir(cwd, planId) {
+    const omcRoot = getOmcRoot(cwd);
+    if (planId)
+        return join(omcRoot, 'ultragoal', ULTRAGOAL_PLANS_SUBDIR, planId);
+    return join(omcRoot, 'ultragoal');
 }
-export function ultragoalBriefPath(cwd) {
-    return join(ultragoalDir(cwd), ULTRAGOAL_BRIEF);
+export function ultragoalBriefPath(cwd, planId) {
+    return join(ultragoalDir(cwd, planId), ULTRAGOAL_BRIEF);
 }
-export function ultragoalGoalsPath(cwd) {
-    return join(ultragoalDir(cwd), ULTRAGOAL_GOALS);
+export function ultragoalGoalsPath(cwd, planId) {
+    return join(ultragoalDir(cwd, planId), ULTRAGOAL_GOALS);
 }
-export function ultragoalLedgerPath(cwd) {
-    return join(ultragoalDir(cwd), ULTRAGOAL_LEDGER);
+export function ultragoalLedgerPath(cwd, planId) {
+    return join(ultragoalDir(cwd, planId), ULTRAGOAL_LEDGER);
+}
+/**
+ * List all multi-plan IDs under .omc/ultragoal/plans/.
+ * Returns an empty array when the plans/ subdir doesn't exist.
+ */
+export async function listUltragoalPlanIds(cwd) {
+    const dir = join(getOmcRoot(cwd), 'ultragoal', ULTRAGOAL_PLANS_SUBDIR);
+    try {
+        const entries = await readdir(dir, { withFileTypes: true });
+        return entries
+            .filter((entry) => entry.isDirectory())
+            .filter((entry) => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(entry.name))
+            .map((entry) => entry.name)
+            .sort();
+    }
+    catch {
+        return [];
+    }
+}
+/**
+ * Resolve which plan a CLI command should target.
+ *
+ *  - explicitPlanId wins.
+ *  - Legacy goals.json (no planId) wins next, for backwards compat.
+ *  - If exactly one multi-plan exists, that one is selected.
+ *  - Otherwise throws UltragoalError with the list of candidate planIds.
+ */
+export async function resolveActivePlanId(cwd, explicitPlanId) {
+    if (explicitPlanId) {
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(explicitPlanId)) {
+            throw new UltragoalError(`Invalid --plan-id: ${explicitPlanId}. Allowed chars: a-z, 0-9, dot, underscore, hyphen.`);
+        }
+        return explicitPlanId;
+    }
+    // Legacy single-plan takes precedence when present.
+    if (existsSync(join(getOmcRoot(cwd), 'ultragoal', ULTRAGOAL_GOALS)))
+        return undefined;
+    const plans = await listUltragoalPlanIds(cwd);
+    if (plans.length === 1)
+        return plans[0];
+    if (plans.length === 0)
+        return undefined;
+    throw new UltragoalError(`Multiple ultragoal plans exist; pass --plan-id <id>. Available plans: ${plans.join(', ')}`);
+}
+function makePlanId(brief, now) {
+    const ts = now.getTime();
+    const firstLine = brief.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? 'plan';
+    const slug = firstLine
+        .toLowerCase()
+        .replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40)
+        .replace(/-+$/g, '') || 'plan';
+    return `${ts}-${slug}`;
 }
 function repoRelative(cwd, path) {
     return relative(cwd, path).split('\\').join('/');
@@ -49,14 +110,14 @@ function textHasCompletionValidationEvidence(value) {
         && /\b(?:passed|complete|completed|clean|green|approve|approved|clear)\b/.test(normalized);
     return hasImplementationCompletion && hasValidation;
 }
-async function snapshotObjectiveMapsToUltragoalPlan(cwd, snapshotObjective) {
+async function snapshotObjectiveMapsToUltragoalPlan(cwd, snapshotObjective, planId) {
     const actual = normalizeObjective(snapshotObjective).toLowerCase();
     if (textMentionsUltragoalPlanArtifact(actual))
         return true;
     if (actual.length < 24)
         return false;
     try {
-        const brief = normalizeObjective(await readFile(ultragoalBriefPath(cwd), 'utf-8')).toLowerCase();
+        const brief = normalizeObjective(await readFile(ultragoalBriefPath(cwd, planId), 'utf-8')).toLowerCase();
         if (!brief || brief.length < 24)
             return false;
         return brief.includes(actual) || actual.includes(brief);
@@ -76,7 +137,7 @@ async function canReconcileCompletedTaskScopedAggregateSnapshot(cwd, plan, goal,
         return false;
     if (!textHasCompletionValidationEvidence(evidence))
         return false;
-    return snapshotObjectiveMapsToUltragoalPlan(cwd, snapshotObjective);
+    return snapshotObjectiveMapsToUltragoalPlan(cwd, snapshotObjective, plan.planId);
 }
 function assertActiveInProgressCheckpoint(plan, goal, checkpointKind) {
     if (goal.status !== 'in_progress' || plan.activeGoalId !== goal.id) {
@@ -96,20 +157,24 @@ function claudeGoalMode(plan) {
 function isResolvedStatus(status) {
     return status === 'complete' || status === 'review_blocked';
 }
-function aggregateClaudeObjective(goals) {
-    const prefix = `Complete all ultragoal stories in ${ULTRAGOAL_DIR}/${ULTRAGOAL_GOALS}: `;
+function planDirRelative(planId) {
+    return planId ? `${ULTRAGOAL_DIR}/${ULTRAGOAL_PLANS_SUBDIR}/${planId}` : ULTRAGOAL_DIR;
+}
+function aggregateClaudeObjective(goals, planId) {
+    const planDir = planDirRelative(planId);
+    const prefix = `Complete all ultragoal stories in ${planDir}/${ULTRAGOAL_GOALS}: `;
     const suffix = goals.map((goal) => `${goal.id} ${goal.title}`).join('; ');
     const full = `${prefix}${suffix}`;
     if (full.length <= 4000)
         return full;
-    const fallback = `Complete all ultragoal stories listed in ${ULTRAGOAL_DIR}/${ULTRAGOAL_GOALS}. Use ${ULTRAGOAL_DIR}/${ULTRAGOAL_LEDGER} as the durable audit trail.`;
+    const fallback = `Complete all ultragoal stories listed in ${planDir}/${ULTRAGOAL_GOALS}. Use ${planDir}/${ULTRAGOAL_LEDGER} as the durable audit trail.`;
     if (fallback.length <= 4000)
         return fallback;
     throw new UltragoalError('Generated aggregate Claude /goal objective exceeds the 4,000 character limit.');
 }
 function expectedClaudeObjective(plan, goal) {
     return claudeGoalMode(plan) === 'aggregate'
-        ? (plan.claudeObjective ?? aggregateClaudeObjective(plan.goals))
+        ? (plan.claudeObjective ?? aggregateClaudeObjective(plan.goals, plan.planId))
         : goal.objective;
 }
 export function isFinalRunCompletionCandidate(plan, goal) {
@@ -131,6 +196,13 @@ function titleFromObjective(objective, fallback) {
     const firstLine = objective.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? fallback;
     return firstLine.length > 72 ? `${firstLine.slice(0, 69).trimEnd()}...` : firstLine;
 }
+// Ceiling on goals derived from a loose list in the brief. Unset, 0 or any non-positive
+// value means no ceiling. Explicit goal arguments are never limited.
+const ULTRAGOAL_MAX_CANDIDATES_ENV = 'OMC_ULTRAGOAL_MAX_CANDIDATES';
+function maxDerivedGoalCandidates() {
+    const parsed = Number.parseInt(process.env[ULTRAGOAL_MAX_CANDIDATES_ENV] ?? '', 10);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
 export function deriveGoalCandidates(brief) {
     const lines = brief.split(/\r?\n/);
     const bulletGoals = lines
@@ -146,6 +218,11 @@ export function deriveGoalCandidates(brief) {
             .map((paragraph) => paragraph.trim())
             .filter((paragraph) => paragraph.length > 0 && !paragraph.startsWith('#'));
     const selected = objectives.length > 0 ? objectives : [brief.trim() || 'Complete the requested project objective.'];
+    const maxCandidates = maxDerivedGoalCandidates();
+    if (maxCandidates > 0 && selected.length > maxCandidates) {
+        throw new UltragoalError(`The brief yields ${selected.length} goal candidates, above the ${maxCandidates} allowed by ${ULTRAGOAL_MAX_CANDIDATES_ENV}. `
+            + 'Pass each goal explicitly with the repeatable --goal <title::objective> option, or narrow the brief.');
+    }
     return selected.map((objective, index) => ({
         title: titleFromObjective(objective, `Goal ${index + 1}`),
         objective,
@@ -160,35 +237,71 @@ function normalizeGoalId(title, index) {
         .replace(/-+$/g, '');
     return `G${String(index + 1).padStart(3, '0')}${slug ? `-${slug}` : ''}`;
 }
-async function appendLedger(cwd, entry) {
-    await mkdir(ultragoalDir(cwd), { recursive: true });
-    const path = ultragoalLedgerPath(cwd);
+async function appendLedger(cwd, entry, planId) {
+    await mkdir(ultragoalDir(cwd, planId), { recursive: true });
+    const path = ultragoalLedgerPath(cwd, planId);
     await appendFile(path, `${JSON.stringify(entry)}\n`);
 }
-export async function readUltragoalPlan(cwd) {
-    const path = ultragoalGoalsPath(cwd);
+export async function readUltragoalPlan(cwd, planId) {
+    const path = ultragoalGoalsPath(cwd, planId);
     let raw;
     try {
         raw = await readFile(path, 'utf-8');
     }
     catch {
-        throw new UltragoalError(`No ultragoal plan found at ${repoRelative(cwd, path)}. Run \`omc ultragoal create-goals ...\` first.`);
+        const hint = planId
+            ? `Pass --plan-id ${planId} to a previously-created plan, or run \`omc ultragoal create-goals --plan-id ${planId} ...\`.`
+            : 'Run `omc ultragoal create-goals ...` first.';
+        throw new UltragoalError(`No ultragoal plan found at ${repoRelative(cwd, path)}. ${hint}`);
     }
     const parsed = JSON.parse(raw);
     if (parsed.version !== 1 || !Array.isArray(parsed.goals)) {
         throw new UltragoalError(`Invalid ultragoal plan at ${repoRelative(cwd, path)}.`);
     }
+    // Hydrate planId on the plan from the resolved location for downstream
+    // path computations (so callers don't need to pass planId again).
+    if (planId && !parsed.planId)
+        parsed.planId = planId;
     return parsed;
 }
 async function writePlan(cwd, plan) {
-    await mkdir(ultragoalDir(cwd), { recursive: true });
-    await writeFile(ultragoalGoalsPath(cwd), `${JSON.stringify(plan, null, 2)}\n`);
+    // The plan is written to a unique temporary file in the same directory and renamed into place,
+    // so an interrupted write never leaves a truncated goals.json; a failed write removes its temporary file.
+    // The permissions of an existing goals.json carry over to the new file, and the temporary file is created with them
+    // (the plan is never in a file readable by more users than the one it replaces); without one the default mode applies.
+    const goalsPath = ultragoalGoalsPath(cwd, plan.planId);
+    const tmpPath = `${goalsPath}.tmp.${process.pid}.${randomUUID()}`;
+    await mkdir(ultragoalDir(cwd, plan.planId), { recursive: true });
+    const existing = await stat(goalsPath).catch(() => null);
+    const mode = existing ? existing.mode & 0o777 : undefined;
+    try {
+        await writeFile(tmpPath, `${JSON.stringify(plan, null, 2)}\n`, mode === undefined ? { flag: 'wx' } : { flag: 'wx', mode });
+        // The umask can narrow the creation mode of a wider file (0o664 under 0o022): restore the exact mode before the rename.
+        if (mode !== undefined)
+            await chmod(tmpPath, mode);
+        await rename(tmpPath, goalsPath);
+    }
+    catch (error) {
+        await rm(tmpPath, { force: true });
+        throw error;
+    }
 }
 export async function createUltragoalPlan(cwd, options) {
-    if (!options.force && existsSync(ultragoalGoalsPath(cwd))) {
-        throw new UltragoalError(`Refusing to overwrite existing ${ULTRAGOAL_DIR}/${ULTRAGOAL_GOALS}; pass --force to recreate it.`);
+    if (options.planId && options.autoPlanId) {
+        throw new UltragoalError('Pass either --plan-id or --auto-plan-id, not both.');
     }
     const now = iso(options.now);
+    const nowDate = options.now ?? new Date();
+    const planId = options.planId ?? (options.autoPlanId ? makePlanId(options.brief, nowDate) : undefined);
+    if (planId && !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(planId)) {
+        throw new UltragoalError(`Invalid plan id: ${planId}. Allowed chars: a-z, 0-9, dot, underscore, hyphen.`);
+    }
+    if (!options.force && existsSync(ultragoalGoalsPath(cwd, planId))) {
+        const label = planId
+            ? `${ULTRAGOAL_DIR}/${ULTRAGOAL_PLANS_SUBDIR}/${planId}/${ULTRAGOAL_GOALS}`
+            : `${ULTRAGOAL_DIR}/${ULTRAGOAL_GOALS}`;
+        throw new UltragoalError(`Refusing to overwrite existing ${label}; pass --force to recreate it.`);
+    }
     const sourceGoals = options.goals?.length
         ? options.goals
         : deriveGoalCandidates(options.brief);
@@ -203,23 +316,25 @@ export async function createUltragoalPlan(cwd, options) {
         createdAt: now,
         updatedAt: now,
     }));
+    const planDir = planDirRelative(planId);
     const plan = {
         version: 1,
+        ...(planId ? { planId } : {}),
         createdAt: now,
         updatedAt: now,
-        briefPath: `${ULTRAGOAL_DIR}/${ULTRAGOAL_BRIEF}`,
-        goalsPath: `${ULTRAGOAL_DIR}/${ULTRAGOAL_GOALS}`,
-        ledgerPath: `${ULTRAGOAL_DIR}/${ULTRAGOAL_LEDGER}`,
+        briefPath: `${planDir}/${ULTRAGOAL_BRIEF}`,
+        goalsPath: `${planDir}/${ULTRAGOAL_GOALS}`,
+        ledgerPath: `${planDir}/${ULTRAGOAL_LEDGER}`,
         claudeGoalMode: options.claudeGoalMode ?? 'aggregate',
         goals: candidates,
     };
     if (plan.claudeGoalMode === 'aggregate')
-        plan.claudeObjective = aggregateClaudeObjective(candidates);
-    await mkdir(ultragoalDir(cwd), { recursive: true });
-    await writeFile(ultragoalBriefPath(cwd), options.brief.endsWith('\n') ? options.brief : `${options.brief}\n`);
+        plan.claudeObjective = aggregateClaudeObjective(candidates, planId);
+    await mkdir(ultragoalDir(cwd, planId), { recursive: true });
+    await writeFile(ultragoalBriefPath(cwd, planId), options.brief.endsWith('\n') ? options.brief : `${options.brief}\n`);
     await writePlan(cwd, plan);
-    await writeFile(ultragoalLedgerPath(cwd), '');
-    await appendLedger(cwd, { ts: now, event: 'plan_created', message: `${candidates.length} goal(s) created` });
+    await writeFile(ultragoalLedgerPath(cwd, planId), '');
+    await appendLedger(cwd, { ts: now, event: 'plan_created', message: `${candidates.length} goal(s) created` }, planId);
     return plan;
 }
 export function summarizeUltragoalPlan(plan) {
@@ -258,7 +373,7 @@ function appendGoalToPlan(plan, options, now) {
     return goal;
 }
 export async function addUltragoalGoal(cwd, options) {
-    const plan = await readUltragoalPlan(cwd);
+    const plan = await readUltragoalPlan(cwd, options.planId);
     const now = iso(options.now);
     const goal = appendGoalToPlan(plan, options, now);
     await writePlan(cwd, plan);
@@ -269,7 +384,7 @@ export async function addUltragoalGoal(cwd, options) {
         status: goal.status,
         evidence: options.evidence,
         message: goal.title,
-    });
+    }, plan.planId);
     return { plan, goal };
 }
 function validateQualityGate(value) {
@@ -306,20 +421,44 @@ function validateQualityGate(value) {
     return gate;
 }
 export async function startNextUltragoal(cwd, options = {}) {
-    const plan = await readUltragoalPlan(cwd);
+    const plan = await readUltragoalPlan(cwd, options.planId);
     const now = iso(options.now);
+    const named = options.goalId ? plan.goals.find((goal) => goal.id === options.goalId) : undefined;
+    if (options.goalId && !named)
+        throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
+    if (named?.status === 'complete')
+        throw new UltragoalError(`Cannot start ultragoal ${named.id}: it is already complete.`);
+    if (named?.status === 'review_blocked')
+        throw new UltragoalError(`Cannot start ultragoal ${named.id}: it is review-blocked.`);
     if (plan.aggregateCompletion?.status === 'complete')
         return { plan, goal: null, resumed: false, done: true };
     const existing = plan.goals.find((goal) => goal.status === 'in_progress');
     if (existing) {
-        await appendLedger(cwd, { ts: now, event: 'goal_resumed', goalId: existing.id, status: existing.status, message: 'Resuming active ultragoal' });
+        if (options.goalId && options.goalId !== existing.id) {
+            throw new UltragoalError(`Cannot start ultragoal ${options.goalId}: active goal ${existing.id} is already in progress.`);
+        }
+        await appendLedger(cwd, { ts: now, event: 'goal_resumed', goalId: existing.id, status: existing.status, message: 'Resuming active ultragoal' }, plan.planId);
         return { plan, goal: existing, resumed: true, done: false };
     }
-    let next = plan.goals.find((goal) => goal.status === 'pending');
-    if (!next && options.retryFailed) {
-        next = plan.goals.find((goal) => goal.status === 'failed');
-        if (next)
-            await appendLedger(cwd, { ts: now, event: 'goal_retried', goalId: next.id, status: 'pending', message: next.failureReason });
+    let next;
+    if (options.goalId) {
+        next = named;
+        if (!next)
+            throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
+        if (next.status === 'failed' && !options.retryFailed) {
+            throw new UltragoalError(`Cannot start failed ultragoal ${next.id} without --retry-failed.`);
+        }
+        if (next.status !== 'pending' && next.status !== 'failed') {
+            throw new UltragoalError(`Cannot start ultragoal ${next.id} while it is ${next.status}.`);
+        }
+    }
+    else {
+        next = plan.goals.find((goal) => goal.status === 'pending');
+        if (!next && options.retryFailed)
+            next = plan.goals.find((goal) => goal.status === 'failed');
+    }
+    if (next?.status === 'failed') {
+        await appendLedger(cwd, { ts: now, event: 'goal_retried', goalId: next.id, status: 'pending', message: next.failureReason }, plan.planId);
     }
     if (!next)
         return { plan, goal: null, resumed: false, done: isUltragoalDone(plan) };
@@ -332,11 +471,11 @@ export async function startNextUltragoal(cwd, options = {}) {
     plan.activeGoalId = next.id;
     plan.updatedAt = now;
     await writePlan(cwd, plan);
-    await appendLedger(cwd, { ts: now, event: 'goal_started', goalId: next.id, status: next.status, message: `Attempt ${next.attempt}` });
+    await appendLedger(cwd, { ts: now, event: 'goal_started', goalId: next.id, status: next.status, message: `Attempt ${next.attempt}` }, plan.planId);
     return { plan, goal: next, resumed: false, done: false };
 }
 export async function checkpointUltragoal(cwd, options) {
-    const plan = await readUltragoalPlan(cwd);
+    const plan = await readUltragoalPlan(cwd, options.planId);
     const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
     if (!goal)
         throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
@@ -367,7 +506,7 @@ export async function checkpointUltragoal(cwd, options) {
             status: goal.status,
             evidence: options.evidence,
             claudeGoal: options.claudeGoal,
-        });
+        }, plan.planId);
         return plan;
     }
     if (options.status === 'failed') {
@@ -436,7 +575,7 @@ export async function checkpointUltragoal(cwd, options) {
             claudeGoal: options.claudeGoal,
             qualityGate,
             message: 'Aggregate ultragoal plan completed via task-scoped Claude /goal snapshot; microgoal ledger progress remains independent.',
-        });
+        }, plan.planId);
         return plan;
     }
     goal.status = options.status;
@@ -465,11 +604,11 @@ export async function checkpointUltragoal(cwd, options) {
         evidence: options.evidence,
         claudeGoal: options.claudeGoal,
         qualityGate,
-    });
+    }, plan.planId);
     return plan;
 }
 export async function recordFinalReviewBlockers(cwd, options) {
-    const plan = await readUltragoalPlan(cwd);
+    const plan = await readUltragoalPlan(cwd, options.planId);
     const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
     if (!goal)
         throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
@@ -514,7 +653,7 @@ export async function recordFinalReviewBlockers(cwd, options) {
         message: aggregateMode
             ? 'Final aggregate code-review was not clean; blocker story was appended while Claude /goal remains active.'
             : 'Final per-story code-review was not clean; blocker story was appended and may require a fresh/available Claude /goal context.',
-    });
+    }, plan.planId);
     await appendLedger(cwd, {
         ts: now,
         event: 'goal_added',
@@ -522,7 +661,7 @@ export async function recordFinalReviewBlockers(cwd, options) {
         status: addedGoal.status,
         evidence: options.evidence,
         message: addedGoal.title,
-    });
+    }, plan.planId);
     await appendLedger(cwd, {
         ts: now,
         event: 'goal_review_blocked',
@@ -530,7 +669,7 @@ export async function recordFinalReviewBlockers(cwd, options) {
         status: goal.status,
         evidence: options.evidence,
         claudeGoal: options.claudeGoal,
-    });
+    }, plan.planId);
     return { plan, blockedGoal: goal, addedGoal };
 }
 export function buildClaudeGoalInstruction(goal, plan) {
@@ -551,7 +690,8 @@ function buildPerStoryClaudeGoalInstruction(goal, plan) {
         `Goal: ${goal.id} — ${goal.title}`,
         '',
         'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',
-        '- First confirm the active Claude /goal condition for this session. If none is active, invoke /goal <condition> with the payload below.',
+        '- If `omc` is not on PATH on a plugin-only install, replace the `omc` prefix in these commands with `oh-my-claudecode.js` or `node <plugin-root>/bin/oh-my-claudecode.js`.',
+        '- First confirm the active Claude /goal for this session; if none is active, invoke /goal <condition> with the payload below. If you cannot invoke /goal in this session (e.g. standalone Claude Code), ask the user to type it and wait; --claude-goal-json reconciles the ledger only and does not satisfy the PreToolUse /goal guard.',
         '- If a different active Claude /goal exists, finish or clear that /goal before starting this ultragoal.',
         '- If the active /goal is a different completed legacy goal and the Claude session refuses to set a new /goal, continue this ultragoal in a fresh Claude Code session (same repo/worktree) and invoke /goal there.',
         `- To preserve the durable ledger before switching sessions, record the non-terminal blocker without failing this goal: omc ultragoal checkpoint --goal-id ${goal.id} --status blocked --evidence "<completed legacy Claude goal blocks new /goal in this session>" --claude-goal-json "<goal snapshot JSON or path>"`,
@@ -576,7 +716,7 @@ function buildPerStoryClaudeGoalInstruction(goal, plan) {
             : null,
         '- If blocked or failed, checkpoint with --status failed and the failure evidence; rerun complete-goals --retry-failed to resume.',
         '',
-        'Suggested /goal payload (model-facing — invoke /goal yourself in-session):',
+        'Suggested /goal payload (model-facing — invoke /goal in-session; if you cannot, e.g. standalone Claude Code, ask the user to):',
         JSON.stringify(createPayload, null, 2),
         '',
         'Objective (use as the /goal condition):',
@@ -584,7 +724,7 @@ function buildPerStoryClaudeGoalInstruction(goal, plan) {
     ].filter((line) => line !== null).join('\n');
 }
 function buildAggregateClaudeGoalInstruction(goal, plan) {
-    const objective = plan.claudeObjective ?? aggregateClaudeObjective(plan.goals);
+    const objective = plan.claudeObjective ?? aggregateClaudeObjective(plan.goals, plan.planId);
     const finalStory = isFinalRunCompletionCandidate(plan, goal);
     const createPayload = { condition: objective };
     const checkpointStatus = finalStory ? 'complete' : 'active';
@@ -595,8 +735,9 @@ function buildAggregateClaudeGoalInstruction(goal, plan) {
         `Goal: ${goal.id} — ${goal.title}`,
         '',
         'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',
+        '- If `omc` is not on PATH on a plugin-only install, replace the `omc` prefix in these commands with `oh-my-claudecode.js` or `node <plugin-root>/bin/oh-my-claudecode.js`.',
         '- Claude /goal = the whole ultragoal run; OMC G001/G002/etc. = ledger stories.',
-        '- First confirm the active Claude /goal condition for this session. If none is active, invoke /goal <condition> with the aggregate payload below.',
+        '- First confirm the active Claude /goal for this session; if none is active, invoke /goal <condition> with the aggregate payload below. If you cannot invoke /goal in this session (e.g. standalone Claude Code), ask the user to type it and wait; --claude-goal-json reconciles the ledger only and does not satisfy the PreToolUse /goal guard.',
         '- If the active /goal already reports the same aggregate objective as active, continue this OMC story without setting a new /goal.',
         '- If a different active or incomplete Claude /goal exists, finish or clear that /goal before starting this ultragoal; do not claim a shell command can replace Claude /goal state.',
         finalStory
@@ -617,7 +758,7 @@ function buildAggregateClaudeGoalInstruction(goal, plan) {
             : `  omc ultragoal checkpoint --goal-id ${goal.id} --status complete --evidence "<tests/files/PR evidence>" --claude-goal-json "<fresh /goal snapshot JSON or path>"`,
         '- If blocked or failed, checkpoint with --status failed and the failure evidence; rerun complete-goals --retry-failed to resume.',
         '',
-        'Suggested /goal payload (model-facing — invoke /goal yourself in-session):',
+        'Suggested /goal payload (model-facing — invoke /goal in-session; if you cannot, e.g. standalone Claude Code, ask the user to):',
         JSON.stringify(createPayload, null, 2),
         '',
         'Aggregate /goal condition:',
@@ -627,4 +768,3 @@ function buildAggregateClaudeGoalInstruction(goal, plan) {
         goal.objective,
     ].filter((line) => line !== null).join('\n');
 }
-//# sourceMappingURL=artifacts.js.map

@@ -7,10 +7,13 @@
 import type { AutopilotStateForHud } from './elements/autopilot.js';
 import type { ApiKeySource } from './elements/api-key-source.js';
 import type { SessionSummaryState } from './elements/session-summary.js';
+import type { PayloadEstimate } from './payload-estimate.js';
 import type { MissionBoardConfig, MissionBoardState } from './mission-board.js';
 import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
+import type { JevLiveState } from '../hooks/jev/live-state.js';
 
 // Re-export for convenience
+import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
 export type { AutopilotStateForHud, ApiKeySource, SessionSummaryState };
 
 // ============================================================================
@@ -47,13 +50,28 @@ export interface StatuslineStdin {
   /** Transcript path for parsing conversation history */
   transcript_path?: string;
 
+  /**
+   * Claude Code version, e.g. "2.1.232". Claude Code puts this in every
+   * statusline payload; it is the version the session is actually running, and
+   * it is what the usage API's User-Agent must name (see buildUserAgent).
+   */
+  version?: string;
+
   /** Current working directory */
   cwd?: string;
+
+  /** Session identifier provided by Claude Code for HUD cache scoping */
+  session_id?: string;
 
   /** Model information from Claude Code statusline stdin */
   model?: {
     id?: string;
     display_name?: string;
+  };
+
+  /** Effort level from Claude Code statusline stdin */
+  effort?: {
+    level?: string;
   };
 
   /** Context window metrics from Claude Code statusline stdin */
@@ -95,10 +113,23 @@ export interface ActiveAgent {
   id: string;
   type: string;
   model?: string;
+  /** Native Claude Code teammate name when spawned with Agent/Task name="..." */
+  name?: string;
   description?: string;
   status: 'running' | 'completed';
   startTime: Date;
   endTime?: Date;
+  /**
+   * Which mechanism owns this agent (issue #3666). Deterministically derived
+   * from the spawning tool call: named spawns are teammates, unnamed spawns
+   * are subagents. Absent on legacy data that predates this field.
+   */
+  kind?: AgentKind;
+  /**
+   * Session id that issued the spawning tool call, when observable. Absent for
+   * legacy transcripts or when the spawner cannot be determined.
+   */
+  spawnedBy?: string;
 }
 
 export interface SkillInvocation {
@@ -132,6 +163,13 @@ export interface LastRequestTokenUsage {
 
 export interface TranscriptData {
   agents: ActiveAgent[];
+  /**
+   * Classified incoming agent wrapper messages observed in the transcript
+   * (issue #3666). Each entry identifies the sender's kind and identity from
+   * the wrapper's own attributes with the payload redacted. Never populated
+   * from tool_result content, so agent outputs cannot spoof a message.
+   */
+  incomingMessages?: IncomingAgentMessage[];
   todos: TodoItem[];
   sessionStart?: Date;
   lastActivatedSkill?: SkillInvocation;
@@ -158,11 +196,6 @@ export interface RalphStateForHud {
   currentStoryId?: string;
 }
 
-export interface UltraworkStateForHud {
-  active: boolean;
-  reinforcementCount: number;
-}
-
 export interface PrdStateForHud {
   currentStoryId: string | null;
   completed: number;
@@ -175,8 +208,8 @@ export interface PrdStateForHud {
 // ============================================================================
 
 export interface RateLimits {
-  /** 5-hour rolling window usage percentage (0-100) - all models combined */
-  fiveHourPercent: number;
+  /** 5-hour rolling window usage percentage (0-100) - all models combined; absent when provider omitted this bucket */
+  fiveHourPercent?: number;
   /** Weekly usage percentage (0-100) - all models combined (undefined if not applicable) */
   weeklyPercent?: number;
   /** When the 5-hour limit resets (null if unavailable) */
@@ -193,6 +226,25 @@ export interface RateLimits {
   opusWeeklyPercent?: number;
   /** Opus weekly reset time */
   opusWeeklyResetsAt?: Date | null;
+
+  /**
+   * Weekly scoped per-model quotas from `limits[]` (`kind: "weekly_scoped"`) that
+   * did not map onto the recognized Sonnet/Opus families above — e.g. new/unnamed
+   * tiers such as "Fable". Rendered generically so new tiers don't need a source
+   * release (see issue #3576). Deduped by normalized `scope.model.display_name`.
+   */
+  scopedWeeklyBuckets?: Array<{
+    /** Stable identifier for the bucket: `scope.model.id` when present, else the normalized display name */
+    id: string;
+    /** Display label as returned by the API (e.g. "Fable") */
+    label: string;
+    /** Usage percentage (0-100) */
+    percent: number;
+    /** When this bucket resets (null if unavailable) */
+    resetsAt: Date | null;
+    /** Whether the API flagged this bucket as the currently-active/limiting one */
+    isActive: boolean;
+  }>;
 
   /** Monthly usage percentage (0-100), if available from API */
   monthlyPercent?: number;
@@ -216,6 +268,8 @@ export interface RateLimits {
   enterpriseUtilization?: number;
   /** Enterprise billing currency (e.g. 'USD') */
   enterpriseCurrency?: string;
+  /** Minor-unit exponent for the billing currency (USD=2, JPY=0, BHD=3); how many decimals to render */
+  enterpriseDecimalPlaces?: number;
   /** When the enterprise billing period resets (null if unavailable or not returned by API) */
   enterpriseResetsAt?: Date | null;
 }
@@ -317,14 +371,17 @@ export interface HudRenderContext {
   /** Stable display scope for context smoothing (e.g. session/worktree key) */
   contextDisplayScope?: string | null;
 
-  /** Model display name */
-  modelName: string;
+  /** Model display name from Claude Code statusline stdin; null when unavailable */
+  modelName: string | null;
+
+  /** Raw model id from Claude Code statusline stdin; used when full model format is requested */
+  modelId?: string | null;
+
+  /** Effort level from Claude Code statusline stdin; null when unavailable */
+  effortLevel?: string | null;
 
   /** Ralph loop state */
   ralph: RalphStateForHud | null;
-
-  /** Ultrawork state */
-  ultrawork: UltraworkStateForHud | null;
 
   /** PRD state */
   prd: PrdStateForHud | null;
@@ -368,6 +425,9 @@ export interface HudRenderContext {
   /** Session health metrics */
   sessionHealth: SessionHealth | null;
 
+  /** Session ID from Claude Code statusline stdin */
+  sessionId?: string | null;
+
   /** Last-request token usage parsed from transcript message.usage */
   lastRequestTokenUsage?: LastRequestTokenUsage | null;
 
@@ -379,6 +439,18 @@ export interface HudRenderContext {
 
   /** Latest available version from npm registry (null if up to date or unknown) */
   updateAvailable: string | null;
+
+  /** Newer installed OMC version that has no built HUD, so this older HUD is rendering (null if none) */
+  omcUnbuiltVersion?: string | null;
+
+  /** Update channel the cached OMC update belongs to (null if unknown) */
+  omcUpdateSource?: 'npm' | 'marketplace' | null;
+
+  /** Installed Claude Code version reported by the statusline stdin payload */
+  claudeCodeVersion?: string | null;
+
+  /** Latest available Claude Code version (null if up to date or unknown) */
+  claudeCodeUpdateAvailable?: string | null;
 
   /** Total tool_use blocks seen in transcript */
   toolCallCount: number;
@@ -395,6 +467,9 @@ export interface HudRenderContext {
   /** API key source: 'project', 'global', or 'env' */
   apiKeySource: ApiKeySource | null;
 
+  /** True when an Anthropic API key is active (no OAuth subscription); used to surface a usage hint when built-in usage cannot be fetched */
+  apiKeyMode?: boolean;
+
   /** OAuth subscription type (e.g. 'enterprise'), null when unavailable */
   subscriptionType?: string | null;
 
@@ -409,6 +484,12 @@ export interface HudRenderContext {
 
   /** Name of the last tool called in this session */
   lastToolName?: string | null;
+
+  /** Best-effort local transcript-backed request payload pressure estimate. */
+  payloadEstimate?: PayloadEstimate | null;
+
+  /** Jev judgment-point states and open breaker; null while no point runs. */
+  jevState?: JevLiveState | null;
 }
 
 // ============================================================================
@@ -449,8 +530,8 @@ export type CwdFormat = 'relative' | 'absolute' | 'folder';
 /**
  * Model name format options:
  * - short: 'Opus', 'Sonnet', 'Haiku'
- * - versioned: 'Opus 4.7', 'Sonnet 4.5', 'Haiku 4.5'
- * - full: raw model ID like 'claude-opus-4-7-20260416'
+ * - versioned: 'Opus 4.8', 'Sonnet 4.5', 'Haiku 4.5'
+ * - full: raw model ID like 'claude-opus-4-8-20260528'
  */
 export type ModelFormat = 'short' | 'versioned' | 'full';
 
@@ -467,6 +548,7 @@ export interface HudLabels {
   ralph: string;
   background: string;
   thinking: string;
+  model: string;
   staged: string;
   modified: string;
   untracked: string;
@@ -483,6 +565,7 @@ export const DEFAULT_HUD_LABELS: HudLabels = {
   ralph: 'ralph',
   background: 'bg',
   thinking: 'thinking',
+  model: 'model',
   staged: '+',
   modified: '!',
   untracked: '?',
@@ -501,6 +584,7 @@ export const HUD_LOCALE_LABELS: Record<HudLocale, HudLabels> = {
     ralph: '循环',
     background: '后台',
     thinking: '思考',
+    model: '模型',
     staged: '已暂存',
     modified: '已修改',
     untracked: '未跟踪',
@@ -553,7 +637,9 @@ export interface HudElementConfig {
   gitInfoPosition: 'above' | 'below';  // Position of git info relative to main HUD line
   model: boolean;            // Show current model name
   modelFormat: ModelFormat;   // Model name verbosity level
+  effort: boolean;           // Show current effort level (low/medium/high/xhigh/max)
   omcLabel: boolean;
+  updateNotification?: boolean; // Show available-update prompt text in the OMC label
   rateLimits: boolean;  // Show 5h and weekly rate limits
   ralph: boolean;
   autopilot: boolean;
@@ -570,11 +656,13 @@ export interface HudElementConfig {
   thinking: boolean;          // Show extended thinking indicator
   thinkingFormat: ThinkingFormat;  // Thinking indicator format
   apiKeySource: boolean;       // Show API key source (project/global/env)
+  account: boolean;            // Show signed-in Claude account email (opt-in due to screen sharing)
   hostname: boolean;           // Show machine hostname (useful for multi-host SSH workflows)
   profile: boolean;            // Show active profile name (from CLAUDE_CONFIG_DIR)
   missionBoard?: boolean;      // Show opt-in mission board above existing HUD detail lines
   promptTime: boolean;        // Show last prompt submission time (HH:MM:SS)
   sessionHealth: boolean;     // Show session health/duration
+  sessionDisplay?: 'duration' | 'id';  // Session display mode: 'duration' (default) or 'id' to show first 8 chars of session ID
   showSessionDuration?: boolean;  // Show session:19m duration display (default: true if sessionHealth is true)
   showHealthIndicator?: boolean;  // Show 🟢/🟡/🔴 health indicator (default: true if sessionHealth is true)
   showTokens?: boolean;           // Show last-request token usage when enabled (tok:i1.2k/o340)
@@ -585,6 +673,7 @@ export interface HudElementConfig {
   callCountsFormat?: CallCountsFormat; // Controls call count icon rendering: auto (platform default), emoji, or ascii
   showLastTool?: boolean;      // Show name of last tool called (tool:Read)
   sessionSummary: boolean;    // Show AI-generated session summary (<20 chars) - generated every 10 turns via claude -p
+  jev?: boolean;              // Show Jev point states and an open breaker (empty while Jev is off)
   maxOutputLines: number;     // Max total output lines to prevent input field shrinkage
   safeMode: boolean;          // Strip ANSI codes and use ASCII-only output to prevent terminal rendering corruption (Issue #346).
                               // Default true. Set to false to explicitly disable even on Windows (e.g. Windows Terminal with ANSI support).
@@ -633,14 +722,14 @@ export interface LayoutConfig {
  * Used as fallback when no layout is configured.
  */
 export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
-  line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'model', 'apiKeySource', 'profile'],
+  line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
   main: [
-    'omcLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
-    'callCounts', 'lastTool', 'sessionSummary',
+    'callCounts', 'lastTool', 'sessionSummary', 'jev',
   ],
-  detail: ['missionBoard', 'agents', 'contextWarning', 'todos'],
+  detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
 };
 
 export interface HudConfig {
@@ -683,9 +772,11 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     gitBranch: false,         // Disabled by default for backward compatibility
     gitStatus: false,         // Disabled by default for backward compatibility
     gitInfoPosition: 'above',  // Git info above main HUD line (backward compatible)
-    model: false,             // Disabled by default for backward compatibility
-    modelFormat: 'short',     // Short names by default for backward compatibility
+    model: true,              // Show only when Claude Code statusline stdin provides a model
+    modelFormat: 'versioned', // Preserve model version by default
+    effort: true,             // Show effort level when Claude Code statusline stdin provides one
     omcLabel: true,
+    updateNotification: true, // Preserve existing update prompt behavior by default
     rateLimits: true,  // Show rate limits by default
     ralph: true,
     autopilot: true,
@@ -702,6 +793,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     thinking: true,
     thinkingFormat: 'text',   // Text format for backward compatibility
     apiKeySource: false, // Disabled by default
+    account: false, // Opt-in to avoid exposing email on screen shares/streams
     hostname: false,
     profile: true,  // Show profile name when CLAUDE_CONFIG_DIR is set
     missionBoard: false,  // Opt-in mission board for whole-run progress tracking
@@ -715,6 +807,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     callCountsFormat: 'auto',  // Preserve platform-based emoji/ASCII defaults unless explicitly overridden
     showLastTool: false,
     sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
+    jev: true,             // Renders nothing while Jev is off
     maxOutputLines: 4,
     safeMode: true,  // Enabled by default to prevent terminal rendering corruption (Issue #346)
   },
@@ -743,9 +836,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     gitBranch: false,
     gitStatus: false,
     gitInfoPosition: 'above',
-    model: false,
-    modelFormat: 'short',
+    model: true,
+    modelFormat: 'versioned',
+    effort: true,
     omcLabel: true,
+    updateNotification: true,
     rateLimits: true,
     ralph: true,
     autopilot: true,
@@ -759,9 +854,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     backgroundTasks: false,
     todos: true,
     permissionStatus: false,
+    jev: true,
     thinking: false,
     thinkingFormat: 'text',
     apiKeySource: false,
+    account: false,
     hostname: false,
     profile: true,
     missionBoard: false,
@@ -785,9 +882,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     gitBranch: true,
     gitStatus: true,
     gitInfoPosition: 'above',
-    model: false,
-    modelFormat: 'short',
+    model: true,
+    modelFormat: 'versioned',
+    effort: true,
     omcLabel: true,
+    updateNotification: true,
     rateLimits: true,
     ralph: true,
     autopilot: true,
@@ -801,9 +900,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     backgroundTasks: true,
     todos: true,
     permissionStatus: false,
+    jev: true,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
+    account: false,
     hostname: false,
     profile: true,
     missionBoard: false,
@@ -827,9 +928,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     gitBranch: true,
     gitStatus: true,
     gitInfoPosition: 'above',
-    model: false,
-    modelFormat: 'short',
+    model: true,
+    modelFormat: 'versioned',
+    effort: true,
     omcLabel: true,
+    updateNotification: true,
     rateLimits: true,
     ralph: true,
     autopilot: true,
@@ -843,9 +946,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     backgroundTasks: true,
     todos: true,
     permissionStatus: false,
+    jev: true,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
+    account: false,
     hostname: false,
     profile: true,
     missionBoard: false,
@@ -869,9 +974,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     gitBranch: true,
     gitStatus: false,
     gitInfoPosition: 'above',
-    model: false,
-    modelFormat: 'short',
+    model: true,
+    modelFormat: 'versioned',
+    effort: true,
     omcLabel: true,
+    updateNotification: true,
     rateLimits: false,
     ralph: true,
     autopilot: true,
@@ -885,9 +992,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     backgroundTasks: false,
     todos: true,
     permissionStatus: false,
+    jev: true,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
+    account: false,
     hostname: false,
     profile: true,
     missionBoard: false,
@@ -911,9 +1020,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     gitBranch: true,
     gitStatus: true,
     gitInfoPosition: 'above',
-    model: false,
-    modelFormat: 'short',
+    model: true,
+    modelFormat: 'versioned',
+    effort: true,
     omcLabel: true,
+    updateNotification: true,
     rateLimits: true,
     ralph: true,
     autopilot: true,
@@ -927,9 +1038,11 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     backgroundTasks: true,
     todos: true,
     permissionStatus: false,
+    jev: true,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
+    account: false,
     hostname: false,
     profile: true,
     missionBoard: false,

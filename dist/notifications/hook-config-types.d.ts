@@ -6,7 +6,7 @@
  */
 import type { NotificationPlatform } from "./types.js";
 /** Template variables available for interpolation in message templates. */
-export type TemplateVariable = "event" | "sessionId" | "message" | "timestamp" | "tmuxSession" | "projectPath" | "projectName" | "modesUsed" | "contextSummary" | "durationMs" | "agentsSpawned" | "agentsCompleted" | "reason" | "activeMode" | "iteration" | "maxIterations" | "question" | "incompleteTasks" | "agentName" | "agentType" | "tmuxTail" | "tmuxPaneId" | "replyChannel" | "replyTarget" | "replyThread" | "duration" | "time" | "modesDisplay" | "iterationDisplay" | "agentDisplay" | "projectDisplay" | "footer" | "tmuxTailBlock" | "reasonDisplay";
+export type TemplateVariable = "event" | "sessionId" | "message" | "timestamp" | "tmuxSession" | "projectPath" | "projectName" | "modesUsed" | "contextSummary" | "durationMs" | "agentsSpawned" | "agentsCompleted" | "reason" | "activeMode" | "iteration" | "maxIterations" | "question" | "questionOptions" | "incompleteTasks" | "agentName" | "agentType" | "tmuxTail" | "tmuxPaneId" | "replyChannel" | "replyTarget" | "replyThread" | "duration" | "time" | "modesDisplay" | "iterationDisplay" | "agentDisplay" | "projectDisplay" | "footer" | "tmuxTailBlock" | "reasonDisplay";
 /** Per-platform message template override */
 export interface PlatformTemplateOverride {
     /** Message template with {{variable}} placeholders */
@@ -32,13 +32,12 @@ export interface HookNotificationConfig {
     /** Default templates per event (used when no platform override exists) */
     events?: {
         "session-start"?: HookEventConfig;
-        "session-stop"?: HookEventConfig;
         "session-end"?: HookEventConfig;
         "session-idle"?: HookEventConfig;
+        "approval-request"?: HookEventConfig;
         "ask-user-question"?: HookEventConfig;
         "agent-call"?: HookEventConfig;
     };
     /** Global default template (fallback when event has no template) */
     defaultTemplate?: string;
 }
-//# sourceMappingURL=hook-config-types.d.ts.map

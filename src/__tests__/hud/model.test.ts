@@ -1,10 +1,11 @@
 import { describe, it, expect } from 'vitest';
+import { cyan } from '../../hud/colors.js';
 import { formatModelName, renderModel } from '../../hud/elements/model.js';
 
 describe('model element', () => {
   describe('formatModelName', () => {
     it('returns Opus for opus model IDs', () => {
-      expect(formatModelName('claude-opus-4-7-20260416')).toBe('Opus');
+      expect(formatModelName('claude-opus-4-8-20260528')).toBe('Opus');
       expect(formatModelName('claude-3-opus-20240229')).toBe('Opus');
     });
 
@@ -23,23 +24,49 @@ describe('model element', () => {
     });
 
     it('returns versioned name from model IDs', () => {
-      expect(formatModelName('claude-opus-4-7-20260416', 'versioned')).toBe('Opus 4.7');
+      expect(formatModelName('claude-opus-4-8-20260528', 'versioned')).toBe('Opus 4.8');
       expect(formatModelName('claude-sonnet-4-6-20260217', 'versioned')).toBe('Sonnet 4.6');
+      expect(formatModelName('claude-sonnet-5', 'versioned')).toBe('Sonnet 5');
+      expect(formatModelName('global.anthropic.claude-sonnet-5', 'versioned')).toBe('Sonnet 5');
       expect(formatModelName('claude-haiku-4-5-20251001', 'versioned')).toBe('Haiku 4.5');
+    });
+
+    it.each([
+      ['claude-sonnet-4-20250514', 'Sonnet 4'],
+      ['claude-opus-4-20250514', 'Opus 4'],
+      ['anthropic.claude-sonnet-4-20250514-v1:0', 'Sonnet 4'],
+      ['us.anthropic.claude-opus-4-20250514-v1:0', 'Opus 4'],
+    ])('returns the version for dated single-major model %s', (modelId, expected) => {
+      expect(formatModelName(modelId, 'versioned')).toBe(expected);
+    });
+
+    it.each([
+      ['claude-sonnet-4-20250514', 'Sonnet'],
+      ['claude-opus-4-20250514', 'Opus'],
+    ])('preserves short and full formats for dated single-major model %s', (modelId, expected) => {
+      expect(formatModelName(modelId, 'short')).toBe(expected);
+      expect(formatModelName(modelId, 'full')).toBe(modelId);
     });
 
     it('returns versioned name from display names', () => {
       expect(formatModelName('Sonnet 4.5', 'versioned')).toBe('Sonnet 4.5');
-      expect(formatModelName('Opus 4.7', 'versioned')).toBe('Opus 4.7');
+      expect(formatModelName('Opus 4.8', 'versioned')).toBe('Opus 4.8');
       expect(formatModelName('Haiku 4.5', 'versioned')).toBe('Haiku 4.5');
     });
 
+    it('returns versioned name from legacy raw model IDs', () => {
+      expect(formatModelName('claude-3-5-sonnet-20241022', 'versioned')).toBe('Sonnet 3.5');
+      expect(formatModelName('claude-3-opus-20240229', 'versioned')).toBe('Opus 3');
+      expect(formatModelName('claude-3-sonnet-20240229', 'versioned')).toBe('Sonnet 3');
+      expect(formatModelName('claude-3-haiku-20240307', 'versioned')).toBe('Haiku 3');
+    });
+
     it('falls back to short name when no version found', () => {
-      expect(formatModelName('claude-3-opus-20240229', 'versioned')).toBe('Opus');
+      expect(formatModelName('claude-opus-latest', 'versioned')).toBe('Opus');
     });
 
     it('returns full model ID in full format', () => {
-      expect(formatModelName('claude-opus-4-7-20260416', 'full')).toBe('claude-opus-4-7-20260416');
+      expect(formatModelName('claude-opus-4-8-20260528', 'full')).toBe('claude-opus-4-8-20260528');
     });
 
     it('truncates long unrecognized model names', () => {
@@ -50,22 +77,34 @@ describe('model element', () => {
 
   describe('renderModel', () => {
     it('renders formatted model name', () => {
-      const result = renderModel('claude-opus-4-7-20260416');
+      const result = renderModel('claude-opus-4-8-20260528');
       expect(result).not.toBeNull();
-      expect(result).toContain('Opus');
+      expect(result).toContain('model:[Opus 4.8]');
+    });
+
+    it.each([
+      ['claude-sonnet-4-20250514', 'Sonnet 4'],
+      ['claude-opus-4-20250514', 'Opus 4'],
+    ])('renders dated single-major model %s with the default format', (modelId, expected) => {
+      expect(renderModel(modelId)).toBe(cyan(`model:[${expected}]`));
     });
 
     it('renders versioned format', () => {
-      const result = renderModel('claude-opus-4-7-20260416', 'versioned');
+      const result = renderModel('claude-opus-4-8-20260528', 'versioned');
       expect(result).not.toBeNull();
-      expect(result).toContain('Opus');
-      expect(result).toContain('4.7');
+      expect(result).toContain('model:[Opus 4.8]');
     });
 
     it('renders full format', () => {
-      const result = renderModel('claude-opus-4-7-20260416', 'full');
+      const result = renderModel('claude-opus-4-8-20260528', 'full');
       expect(result).not.toBeNull();
-      expect(result).toContain('claude-opus-4-7');
+      expect(result).toContain('model:[claude-opus-4-8');
+    });
+
+    it('renders configured model label', () => {
+      const result = renderModel('Claude Sonnet 4.5', 'versioned', { model: '模型' });
+      expect(result).not.toBeNull();
+      expect(result).toContain('模型:[Sonnet 4.5]');
     });
 
     it('returns null for null input', () => {

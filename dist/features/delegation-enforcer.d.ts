@@ -12,7 +12,7 @@
  * parameters so agents inherit the user's configured model instead of receiving
  * Claude-specific tier names (sonnet/opus/haiku) that the provider won't recognize.
  */
-/** Normalize a model ID to a CC-supported alias (sonnet/opus/haiku) if possible */
+/** Normalize a model ID to a CC-supported alias (sonnet/opus/haiku/fable) if possible */
 export declare function normalizeToCcAlias(model: string): string;
 /**
  * Agent input structure from Claude Agent SDK
@@ -37,7 +37,7 @@ export interface EnforcementResult {
     injected: boolean;
     /** The model that was used */
     model: string;
-    /** Warning message (only if OMC_DEBUG=true) */
+    /** Warning message (only when OMC_DEBUG is enabled) */
     warning?: string;
 }
 /**
@@ -66,4 +66,3 @@ export declare function processPreToolUse(toolName: string, toolInput: unknown):
  * Get model for an agent type (for testing/debugging)
  */
 export declare function getModelForAgent(agentType: string): string;
-//# sourceMappingURL=delegation-enforcer.d.ts.map

@@ -92,7 +92,7 @@ async function detectTechStack(projectRoot: string): Promise<TechStack> {
   }
 
   // Prioritize lockfile-based package managers over generic ones
-  const lockfileManagers = ['pnpm', 'yarn', 'cargo', 'poetry', 'pipenv', 'bundler', 'composer', 'go'];
+  const lockfileManagers = ['pnpm', 'yarn', 'bun', 'cargo', 'poetry', 'pipenv', 'bundler', 'composer', 'go'];
   const lockfileMatch = packageManagerHints.find(pm => lockfileManagers.includes(pm));
   packageManager = lockfileMatch || packageManagerHints[0] || null;
 
@@ -152,25 +152,29 @@ async function detectBuildInfo(projectRoot: string): Promise<BuildInfo> {
         pm = 'pnpm';
       } else if (await fileExists(path.join(projectRoot, 'yarn.lock'))) {
         pm = 'yarn';
-      } else if (await fileExists(path.join(projectRoot, 'bun.lockb'))) {
+      } else if (
+        await fileExists(path.join(projectRoot, 'bun.lock')) ||
+        await fileExists(path.join(projectRoot, 'bun.lockb'))
+      ) {
         pm = 'bun';
       }
 
       // Store all scripts
       Object.assign(scripts, pkgScripts);
 
-      // Extract common commands
+      // Bun's built-in build and test commands take precedence over package scripts.
+      const run = pm === 'bun' || pm === 'npm' ? `${pm} run` : pm;
       if (pkgScripts.build) {
-        buildCommand = `${pm} ${pm === 'npm' ? 'run ' : ''}build`;
+        buildCommand = `${run} build`;
       }
       if (pkgScripts.test) {
-        testCommand = `${pm} test`;
+        testCommand = pm === 'npm' ? 'npm test' : `${run} test`;
       }
       if (pkgScripts.lint) {
-        lintCommand = `${pm} ${pm === 'npm' ? 'run ' : ''}lint`;
+        lintCommand = `${run} lint`;
       }
       if (pkgScripts.dev || pkgScripts.start) {
-        devCommand = `${pm} ${pm === 'npm' ? 'run ' : ''}${pkgScripts.dev ? 'dev' : 'start'}`;
+        devCommand = `${run} ${pkgScripts.dev ? 'dev' : 'start'}`;
       }
     } catch (_error) {
       // Invalid JSON, skip
@@ -186,9 +190,11 @@ async function detectBuildInfo(projectRoot: string): Promise<BuildInfo> {
   }
 
   // Check Makefile
-  if (await fileExists(path.join(projectRoot, 'Makefile'))) {
-    if (!buildCommand) buildCommand = 'make build';
-    if (!testCommand) testCommand = 'make test';
+  const makefilePath = path.join(projectRoot, 'Makefile');
+  if (await fileExists(makefilePath)) {
+    const makeTargets = await detectMakefileTargets(makefilePath);
+    if (!buildCommand && makeTargets.has('build')) buildCommand = 'make build';
+    if (!testCommand && makeTargets.has('test')) testCommand = 'make test';
   }
 
   // Check pyproject.toml
@@ -373,6 +379,35 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 /**
+ * Helper: Detect explicit Makefile targets.
+ */
+async function detectMakefileTargets(filePath: string): Promise<Set<string>> {
+  const targets = new Set<string>();
+
+  try {
+    const content = await fs.readFile(filePath, 'utf-8');
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim() || line.startsWith('\t') || line.trimStart().startsWith('#')) {
+        continue;
+      }
+
+      const match = line.match(/^([^:=#\s][^:=#]*?)\s*:(?![=:])/);
+      if (!match) {
+        continue;
+      }
+
+      for (const target of match[1].trim().split(/\s+/)) {
+        if (target) targets.add(target);
+      }
+    }
+  } catch (_error) {
+    // Skip unreadable Makefiles
+  }
+
+  return targets;
+}
+
+/**
  * Helper: Extract version from config file
  */
 async function extractVersion(filePath: string, _language: string): Promise<string | null> {
@@ -514,6 +549,7 @@ async function detectGitBranch(projectRoot: string): Promise<GitBranchPattern | 
     // Get default branch
     const { stdout } = await execFileAsync('git', ['symbolic-ref', 'refs/remotes/origin/HEAD'], {
       cwd: projectRoot,
+      windowsHide: true,
     });
 
     const match = stdout.trim().match(/refs\/remotes\/origin\/(.+)/);

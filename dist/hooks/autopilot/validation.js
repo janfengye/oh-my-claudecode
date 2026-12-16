@@ -231,7 +231,7 @@ export function generateSummary(directory, sessionId) {
         testsStatus = 'Skipped';
     }
     return {
-        originalIdea: state.originalIdea,
+        originalIdea: state.originalIdea || state.prompt || "",
         filesCreated: state.execution.files_created,
         filesModified: state.execution.files_modified,
         testsStatus,
@@ -347,4 +347,3 @@ export function formatFileList(files, title, maxFiles = 10) {
     }
     return lines.join('\n');
 }
-//# sourceMappingURL=validation.js.map

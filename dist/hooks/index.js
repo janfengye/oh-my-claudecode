@@ -15,11 +15,13 @@ detectKeywordsWithType, extractPromptText, removeCodeBlocks } from './keyword-de
 export { 
 // Ralph Hook (consolidated: loop, PRD, progress, verifier)
 // Loop
-createRalphLoopHook, readRalphState, writeRalphState, clearRalphState, clearLinkedUltraworkState, incrementRalphIteration, isUltraQAActive, 
+createRalphLoopHook, readRalphState, writeRalphState, clearRalphState, incrementRalphIteration, 
 // PRD Integration
 hasPrd, getPrdCompletionStatus, getRalphContext, setCurrentStory, enablePrdMode, recordStoryProgress, recordPattern, shouldCompleteByPrd, 
+// PRD Stale-State Detection & Reconciliation (#3669)
+detectStalePrd, formatStalePrdWarning, getSessionEndStalePrdWarning, reconcileStalePrd, reconcileStalePrdForStartup, runObservableCheck, PRD_RECONCILIATION_AUDIT_FILENAME, DEFAULT_STALE_PRD_AFTER_MS, 
 // PRD (Structured Task Tracking)
-readPrd, writePrd, findPrdPath, getPrdPath, getOmcPrdPath, getPrdStatus, markStoryComplete, markStoryIncomplete, getStory, getNextStory, createPrd, createSimplePrd, initPrd, formatPrdStatus, formatStory, formatPrd, formatNextStoryPrompt, PRD_FILENAME, PRD_EXAMPLE_FILENAME, 
+readPrd, writePrd, findPrdPath, getPrdPath, getOmcPrdPath, getPrdStatus, markStoryComplete, markStoryIncomplete, getStory, getNextStory, amendCriterion, supersedeCriterion, createPrd, createSimplePrd, initPrd, formatPrdStatus, formatStory, formatPrd, formatNextStoryPrompt, formatCriterionAmendments, PRD_FILENAME, PRD_EXAMPLE_FILENAME, 
 // Progress (Memory Persistence)
 readProgress, readProgressRaw, parseProgress, findProgressPath, getProgressPath, getOmcProgressPath, initProgress, appendProgress, addPattern, getPatterns, getRecentLearnings, formatPatternsForContext, formatProgressForContext, formatLearningsForContext, getProgressContext, PROGRESS_FILENAME, PATTERNS_HEADER, ENTRY_SEPARATOR, 
 // Verifier (Architect Verification)
@@ -35,7 +37,7 @@ export {
 createThinkModeHook, detectThinkKeyword, detectUltrathinkKeyword, extractPromptText as extractThinkPromptText, removeCodeBlocks as removeThinkCodeBlocks, getHighVariant, isAlreadyHighVariant, getThinkingConfig, getClaudeThinkingConfig, clearThinkModeState, getThinkModeState, isThinkModeActive, processThinkMode, shouldActivateThinkMode, shouldActivateUltrathink, THINKING_CONFIGS } from './think-mode/index.js';
 export { 
 // Rules Injector
-createRulesInjectorHook, getRulesForPath, findProjectRoot, findRuleFiles, parseRuleFrontmatter, shouldApplyRule, createContentHash, isDuplicateByRealPath, isDuplicateByContentHash, loadInjectedRules, saveInjectedRules, clearInjectedRules, RULES_INJECTOR_STORAGE, PROJECT_MARKERS, PROJECT_RULE_SUBDIRS, PROJECT_RULE_FILES, RULE_EXTENSIONS, TRACKED_TOOLS } from './rules-injector/index.js';
+createRulesInjectorHook, getRulesForPath, findProjectRoot, findRuleFiles, parseRuleFrontmatter, shouldApplyRule, createContentHash, isDuplicateByRealPath, isDuplicateByContentHash, loadInjectedRules, saveInjectedRules, clearInjectedRules, getRulesInjectorStoragePath, RULES_INJECTOR_STORAGE, PROJECT_MARKERS, PROJECT_RULE_SUBDIRS, PROJECT_RULE_FILES, RULE_EXTENSIONS, TRACKED_TOOLS } from './rules-injector/index.js';
 export { 
 // OMC Orchestrator
 createOmcOrchestratorHook, isAllowedPath, isWriteEditTool, getGitDiffStats, formatFileChanges, buildVerificationReminder, buildOrchestratorReminder, buildBoulderContinuation, checkBoulderContinuation, processOrchestratorPreTool, processOrchestratorPostTool, HOOK_NAME as OMC_ORCHESTRATOR_HOOK_NAME, ALLOWED_PATH_PREFIX, WRITE_EDIT_TOOLS, DIRECT_WORK_REMINDER, ORCHESTRATOR_DELEGATION_REQUIRED, BOULDER_CONTINUATION_PROMPT, VERIFICATION_REMINDER, SINGLE_TASK_DIRECTIVE } from './omc-orchestrator/index.js';
@@ -66,7 +68,7 @@ export {
 createBackgroundNotificationHook, processBackgroundNotification, processBackgroundNotificationHook, checkBackgroundNotifications, handleBackgroundEvent, HOOK_NAME as BACKGROUND_NOTIFICATION_HOOK_NAME } from './background-notification/index.js';
 export { 
 // Directory README / AGENTS.md Injector
-createDirectoryReadmeInjectorHook, getReadmesForPath, loadInjectedPaths, saveInjectedPaths, clearInjectedPaths, README_INJECTOR_STORAGE, README_FILENAME, AGENTS_FILENAME, CONTEXT_FILENAMES, TRACKED_TOOLS as README_TRACKED_TOOLS } from './directory-readme-injector/index.js';
+createDirectoryReadmeInjectorHook, getReadmesForPath, loadInjectedPaths, saveInjectedPaths, clearInjectedPaths, getReadmeInjectorStoragePath, README_INJECTOR_STORAGE, README_FILENAME, AGENTS_FILENAME, CONTEXT_FILENAMES, TRACKED_TOOLS as README_TRACKED_TOOLS } from './directory-readme-injector/index.js';
 export { 
 // Empty Message Sanitizer
 createEmptyMessageSanitizerHook, sanitizeMessages, sanitizeMessage, hasTextContent, isToolPart, hasValidContent, PLACEHOLDER_TEXT, TOOL_PART_TYPES, HOOK_NAME as EMPTY_MESSAGE_SANITIZER_HOOK_NAME, DEBUG_PREFIX as EMPTY_MESSAGE_SANITIZER_DEBUG_PREFIX, ERROR_PATTERNS as EMPTY_MESSAGE_SANITIZER_ERROR_PATTERNS } from './empty-message-sanitizer/index.js';
@@ -80,17 +82,11 @@ export {
 // Agent Usage Reminder
 createAgentUsageReminderHook, loadAgentUsageState, saveAgentUsageState, clearAgentUsageState, TARGET_TOOLS, AGENT_TOOLS, REMINDER_MESSAGE } from './agent-usage-reminder/index.js';
 export { 
-// Ultrawork State (Persistent Mode)
-activateUltrawork, deactivateUltrawork, readUltraworkState, writeUltraworkState, incrementReinforcement, shouldReinforceUltrawork, getUltraworkPersistenceMessage, createUltraworkStateHook } from './ultrawork/index.js';
-export { 
 // Persistent Mode (Unified Stop Handler)
 checkPersistentModes, createHookOutput } from './persistent-mode/index.js';
 export { 
 // Plugin Patterns (Popular Community Patterns)
 getFormatter, isFormatterAvailable, formatFile, getLinter, lintFile, validateCommitMessage, runTypeCheck, runTests, runLint, runPreCommitChecks, getPreCommitReminderMessage, getAutoFormatMessage } from './plugin-patterns/index.js';
-export { 
-// UltraQA Loop (QA cycling workflow)
-readUltraQAState, writeUltraQAState, clearUltraQAState, startUltraQA, recordFailure, completeUltraQA, stopUltraQA, cancelUltraQA, getGoalCommand, formatProgressMessage } from './ultraqa/index.js';
 export { 
 // Notepad (Compaction-Resilient Memory)
 initNotepad, readNotepad, getPriorityContext, getWorkingMemory, getManualSection, setPriorityContext, addWorkingMemoryEntry, addManualEntry, pruneOldEntries, getNotepadStats, formatNotepadContext, formatFullNotepad, getNotepadPath, DEFAULT_CONFIG as NOTEPAD_DEFAULT_CONFIG, NOTEPAD_FILENAME, PRIORITY_HEADER, WORKING_MEMORY_HEADER, MANUAL_HEADER } from './notepad/index.js';
@@ -116,7 +112,10 @@ export {
 processSubagentStart, processSubagentStop, handleSubagentStart, handleSubagentStop, readTrackingState, writeTrackingState, getStateFilePath as getSubagentStateFilePath, getStaleAgents, cleanupStaleAgents, getActiveAgentCount, getAgentsByType, getRunningAgents, getTrackingStats, clearTrackingState } from './subagent-tracker/index.js';
 export { 
 // PreCompact Hook
-processPreCompact, getCheckpointPath, exportWisdomToNotepad, saveModeSummary, createCompactCheckpoint, formatCompactSummary as formatPreCompactSummary, isCompactionInProgress, getCompactionQueueDepth } from './pre-compact/index.js';
+processPreCompact, getCheckpointPath, exportWisdomToNotepad, saveModeSummary, createCompactCheckpoint, collectPlanRefs, formatCompactSummary as formatPreCompactSummary, isCompactionInProgress, getCompactionQueueDepth } from './pre-compact/index.js';
+export { 
+// PreCompact Restore (issue #3730)
+findLatestCheckpointForRestore, formatCheckpointRestoreContext, markCheckpointRestored, CHECKPOINT_MAX_AGE_MS, CHECKPOINT_MAX_BYTES } from './pre-compact/restore.js';
 export { 
 // Permission Handler Hook
 processPermissionRequest, handlePermissionRequest, isSafeCommand, isActiveModeRunning } from './permission-handler/index.js';
@@ -138,4 +137,3 @@ buildAgentsOverlay, } from './agents-overlay.js';
 export { 
 // Code Simplifier Stop Hook
 processCodeSimplifier, isCodeSimplifierEnabled, getModifiedFiles, readOmcConfig, isAlreadyTriggered, writeTriggerMarker, clearTriggerMarker, buildSimplifierMessage, TRIGGER_MARKER_FILENAME, } from './code-simplifier/index.js';
-//# sourceMappingURL=index.js.map

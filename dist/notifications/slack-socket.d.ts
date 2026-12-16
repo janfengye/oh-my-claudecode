@@ -33,7 +33,7 @@ export interface SlackValidationResult {
 }
 /** Slack Socket Mode message envelope */
 export interface SlackSocketEnvelope {
-    envelope_id: string;
+    envelope_id?: string;
     type: string;
     payload?: Record<string, unknown>;
     accepts_response_payload?: boolean;
@@ -239,4 +239,3 @@ export declare function addSlackReaction(botToken: string, channel: string, time
  */
 export declare function replySlackThread(botToken: string, channel: string, threadTs: string, text: string): Promise<void>;
 export {};
-//# sourceMappingURL=slack-socket.d.ts.map

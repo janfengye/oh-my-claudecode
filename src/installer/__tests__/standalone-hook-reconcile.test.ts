@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -14,6 +15,64 @@ async function loadInstaller() {
   vi.resetModules();
   return import('../index.js');
 }
+
+function writePluginFile(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+function writeCompletePluginPayload(root: string): void {
+  writePluginFile(join(root, 'dist', 'hooks', 'skill-bridge.cjs'), 'console.log("skill bridge");\n');
+  writePluginFile(join(root, 'bridge', 'cli.cjs'), 'console.log("bridge");\n');
+  writePluginFile(join(root, 'bridge', 'claude-md-coordinator.cjs'), 'console.log("CLAUDE.md coordinator");\n');
+  writePluginFile(join(root, 'hooks', 'hooks.json'), JSON.stringify({
+    hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node test.mjs' }] }] },
+  }));
+  writePluginFile(join(root, 'skills', 'plan', 'SKILL.md'), '# plan\n');
+  writePluginFile(join(root, 'commands', 'omc-setup.md'), 'Read skills/omc-setup/SKILL.md and pass $ARGUMENTS.\n');
+  writePluginFile(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({
+    name: 'oh-my-claudecode',
+    commands: './commands/',
+    skills: ['./skills/plan/'],
+  }, null, 2));
+  writePluginFile(join(root, 'package.json'), JSON.stringify({ name: 'oh-my-claude-sisyphus', version: '9.9.9' }, null, 2));
+  writePluginFile(
+    join(root, 'docs', 'CLAUDE.md'),
+    readFileSync(join(process.cwd(), 'docs', 'CLAUDE.md'), 'utf-8'),
+  );
+}
+
+function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hooks/lib'): string {
+  if (location === 'hooks') {
+    if (filename === 'find-node.sh') {
+      return readFileSync(join(process.cwd(), 'scripts', filename), 'utf-8');
+    }
+    return readFileSync(join(process.cwd(), 'templates', 'hooks', filename), 'utf-8');
+  }
+
+  if (filename === 'state-lock.mjs') {
+    return readFileSync(join(process.cwd(), 'templates', 'hooks', 'lib', filename), 'utf-8');
+  }
+  return readFileSync(join(process.cwd(), 'scripts', 'lib', filename), 'utf-8');
+}
+
+// Shared helpers the installer copies from scripts/lib into hooks/lib.
+const STANDALONE_HOOK_LIB_FILES = [
+  'atomic-write.mjs',
+  'bounded-git-timeout.mjs',
+  'cache-occupancy.mjs',
+  'config-dir.mjs',
+  'model-routing-override-message.mjs',
+  'precompact-publisher.mjs',
+  'precompact-restore.mjs',
+  'skill-entitlements.mjs',
+  'state-root.mjs',
+  'stdin.mjs',
+  'utf8-bom.mjs',
+  'windows-search.mjs',
+  'workflow-profile-runtime.mjs',
+  'workflow-stage-prompts.mjs',
+];
 
 describe('install() standalone hook reconciliation', () => {
   beforeEach(() => {
@@ -88,6 +147,167 @@ describe('install() standalone hook reconciliation', () => {
     expect(readFileSync(join(testClaudeDir, 'hooks', 'code-simplifier.mjs'), 'utf-8')).toContain('Code Simplifier');
   });
 
+  it('copies the complete standalone hooks/lib helper set from scripts/lib', async () => {
+    const { install } = await loadInstaller();
+    const result = install({
+      force: true,
+      skipClaudeCheck: true,
+    });
+
+    expect(result.success).toBe(true);
+    for (const filename of STANDALONE_HOOK_LIB_FILES) {
+      expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', filename))).toEqual(
+        readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
+      );
+    }
+  });
+
+  it('installs every ./lib helper that a shipped hook template imports', async () => {
+    const { install } = await loadInstaller();
+    const result = install({
+      force: true,
+      skipClaudeCheck: true,
+    });
+
+    expect(result.success).toBe(true);
+    const templatesHooksDir = join(process.cwd(), 'templates', 'hooks');
+    const importedHelpers = new Set<string>();
+    for (const entry of readdirSync(templatesHooksDir)) {
+      if (!entry.endsWith('.mjs')) continue;
+      const source = readFileSync(join(templatesHooksDir, entry), 'utf-8');
+      for (const match of source.matchAll(/['"]\.\/lib\/([^'"]+)['"]/g)) {
+        importedHelpers.add(match[1]);
+      }
+    }
+
+    expect(importedHelpers.size).toBeGreaterThan(0);
+    for (const filename of importedHelpers) {
+      expect(existsSync(join(testClaudeDir, 'hooks', 'lib', filename)), filename).toBe(true);
+    }
+  });
+
+  it('repairs stale partial standalone hooks/lib payloads before hook entrypoints are refreshed', async () => {
+    const hooksDir = join(testClaudeDir, 'hooks');
+    const hooksLibDir = join(hooksDir, 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+    writeFileSync(join(hooksLibDir, 'config-dir.mjs'), 'export function getClaudeConfigDir() { return "/stale"; }\n');
+    writeFileSync(join(hooksDir, 'keyword-detector.mjs'), 'import "./lib/stdin.mjs";\n');
+
+    const { install } = await loadInstaller();
+    const result = install({
+      force: true,
+      skipClaudeCheck: true,
+    });
+
+    expect(result.success).toBe(true);
+    for (const filename of ['stdin.mjs', 'atomic-write.mjs', 'config-dir.mjs', 'state-root.mjs', 'model-routing-override-message.mjs']) {
+      expect(existsSync(join(hooksLibDir, filename)), filename).toBe(true);
+    }
+    expect(readFileSync(join(hooksLibDir, 'config-dir.mjs'), 'utf-8')).toContain('export function getClaudeConfigDir()');
+    expect(readFileSync(join(hooksLibDir, 'config-dir.mjs'), 'utf-8')).not.toContain('/stale');
+  });
+
+  it('replaces a hooks/lib symlink whose plugin cache target was removed', async () => {
+    const hooksLibDir = join(testClaudeDir, 'hooks', 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+    const removedCacheTarget = join(testClaudeDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.7.7', 'templates', 'hooks', 'lib', 'stdin.mjs');
+    symlinkSync(removedCacheTarget, join(hooksLibDir, 'stdin.mjs'));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    expect(lstatSync(join(hooksLibDir, 'stdin.mjs')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(hooksLibDir, 'stdin.mjs'), 'utf-8')).toBe(shippedStandaloneHookPayload('stdin.mjs', 'hooks/lib'));
+  });
+
+  it('replaces a live hooks/lib symlink without writing through to its target', async () => {
+    const hooksLibDir = join(testClaudeDir, 'hooks', 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+    const pluginCacheFile = join(testClaudeDir, 'plugins', 'cache', 'stdin.mjs');
+    writePluginFile(pluginCacheFile, 'export const pluginCacheCopy = true;\n');
+    symlinkSync(pluginCacheFile, join(hooksLibDir, 'stdin.mjs'));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    expect(lstatSync(join(hooksLibDir, 'stdin.mjs')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(hooksLibDir, 'stdin.mjs'), 'utf-8')).toBe(shippedStandaloneHookPayload('stdin.mjs', 'hooks/lib'));
+    expect(readFileSync(pluginCacheFile, 'utf-8')).toBe('export const pluginCacheCopy = true;\n');
+  });
+
+  it('installs standalone hooks with all runtime helper imports', async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'omc-standalone-hook-project-'));
+    try {
+      mkdirSync(join(projectDir, '.git'), { recursive: true });
+
+      const { install } = await loadInstaller();
+      const result = install({
+        force: true,
+        skipClaudeCheck: true,
+      });
+
+      expect(result.success).toBe(true);
+      expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'state-root.mjs'))).toBe(true);
+      expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'model-routing-override-message.mjs'))).toBe(true);
+      expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'state-lock.mjs'))).toBe(true);
+      const bridge = readFileSync(join(testClaudeDir, 'hooks', 'lib', 'state-lock.mjs'), 'utf-8');
+      expect(bridge).toContain('EXPECTED_PACKAGE_NAME');
+      expect(bridge).toContain("join(PACKAGE_ROOT, 'scripts', 'lib', 'state-lock.mjs')");
+
+      const hookInputs: Array<{ file: string; input: Record<string, unknown> }> = [
+        {
+          file: 'session-start.mjs',
+          input: { hook_event_name: 'SessionStart', session_id: 'ci-upgrade-test', cwd: projectDir },
+        },
+        {
+          file: 'keyword-detector.mjs',
+          input: { hook_event_name: 'UserPromptSubmit', session_id: 'ci-upgrade-test', cwd: projectDir, prompt: 'hello' },
+        },
+        {
+          file: 'pre-tool-use.mjs',
+          input: { hook_event_name: 'PreToolUse', session_id: 'ci-upgrade-test', cwd: projectDir, tool_name: 'Read', tool_input: {} },
+        },
+        {
+          file: 'post-tool-use.mjs',
+          input: { hook_event_name: 'PostToolUse', session_id: 'ci-upgrade-test', cwd: projectDir, tool_name: 'Read', tool_input: {}, tool_response: 'ok' },
+        },
+        {
+          file: 'post-tool-use-failure.mjs',
+          input: { hook_event_name: 'PostToolUseFailure', session_id: 'ci-upgrade-test', cwd: projectDir, tool_name: 'Read', tool_input: {}, error: 'synthetic failure' },
+        },
+        {
+          file: 'persistent-mode.mjs',
+          input: { hook_event_name: 'Stop', session_id: 'ci-upgrade-test', cwd: projectDir },
+        },
+        {
+          file: 'code-simplifier.mjs',
+          input: { hook_event_name: 'Stop', session_id: 'ci-upgrade-test', cwd: projectDir },
+        },
+      ];
+
+      for (const { file, input } of hookInputs) {
+        const raw = execFileSync(process.execPath, [join(testClaudeDir, 'hooks', file)], {
+          input: JSON.stringify(input),
+          encoding: 'utf-8',
+          env: {
+            ...process.env,
+            CLAUDE_CONFIG_DIR: testClaudeDir,
+            HOME: testHomeDir,
+            USERPROFILE: testHomeDir,
+          },
+          timeout: 15000,
+        }).trim();
+
+        const parsed = JSON.parse(raw) as { continue?: boolean };
+        expect(parsed.continue, file).toBe(true);
+      }
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
   it('preserves non-OMC ~/.claude/hooks commands while adding standalone OMC hooks', async () => {
     const settingsPath = join(testClaudeDir, 'settings.json');
     mkdirSync(testClaudeDir, { recursive: true });
@@ -135,7 +355,7 @@ describe('install() standalone hook reconciliation', () => {
       '4.1.5',
     );
 
-    mkdirSync(pluginRoot, { recursive: true });
+    writeCompletePluginPayload(pluginRoot);
     mkdirSync(testClaudeDir, { recursive: true });
     writeFileSync(settingsPath, JSON.stringify({
       hooks: {
@@ -183,6 +403,44 @@ describe('install() standalone hook reconciliation', () => {
       `${join(testClaudeDir, 'hud', 'omc-hud.mjs').replace(/\\/g, '/')}`,
     );
   });
+  it('reconciles the workflow profile runtime helper before persistent-mode is used', async () => {
+    const hooksLibDir = join(testClaudeDir, 'hooks', 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+    writeFileSync(join(hooksLibDir, 'workflow-profile-runtime.mjs'), 'export const stale = true;\n');
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const shipped = shippedStandaloneHookPayload('workflow-profile-runtime.mjs', 'hooks/lib');
+    const firstBridge = readFileSync(join(hooksLibDir, 'state-lock.mjs'), 'utf-8');
+    writeFileSync(join(hooksLibDir, 'state-lock.mjs'), 'stale bridge\n');
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+    expect(readFileSync(join(hooksLibDir, 'state-lock.mjs'), 'utf-8')).toBe(firstBridge);
+
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(hooksLibDir, 'workflow-profile-runtime.mjs'), 'utf-8')).toBe(shipped);
+    expect(readFileSync(join(testClaudeDir, 'hooks', 'persistent-mode.mjs'), 'utf-8')).toContain('workflow-profile-runtime.mjs');
+  });
+
+  it('rejects symlinked package manifests during bridge provisioning', async () => {
+    const { provisionStandaloneStateLockBridge } = await loadInstaller();
+    const external = mkdtempSync(join(tmpdir(), 'omc-external-package-'));
+    const packageDir = mkdtempSync(join(tmpdir(), 'omc-package-root-'));
+    const target = join(testClaudeDir, 'hooks', 'lib', 'state-lock.mjs');
+    try {
+      writeFileSync(join(external, 'package.json'), JSON.stringify({ name: 'oh-my-claude-sisyphus', version: '5.3.0' }));
+      mkdirSync(join(external, 'scripts', 'lib'), { recursive: true });
+      writeFileSync(join(external, 'scripts', 'lib', 'state-lock.mjs'), 'export const marker = true;\n');
+      mkdirSync(join(packageDir, 'scripts', 'lib'), { recursive: true });
+      writeFileSync(join(packageDir, 'scripts', 'lib', 'state-lock.mjs'), 'export const marker = true;\n');
+      const { symlinkSync } = await import('node:fs');
+      symlinkSync(join(external, 'package.json'), join(packageDir, 'package.json'));
+      expect(() => provisionStandaloneStateLockBridge(packageDir, target)).toThrow();
+    } finally {
+      rmSync(external, { recursive: true, force: true });
+      rmSync(packageDir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ── Plugin-provided hooks: duplicate prevention (#2252) ─────────────────────
@@ -224,13 +482,10 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
   });
 
   function setupPluginWithHooks() {
-    // Create a fake plugin root with hooks/hooks.json
+    // Create a fake plugin root with the complete runtime payload required
+    // before installer code may trust plugin-provided hooks.
     fakePluginRoot = mkdtempSync(join(tmpdir(), 'omc-fake-plugin-'));
-    const hooksDir = join(fakePluginRoot, 'hooks');
-    mkdirSync(hooksDir, { recursive: true });
-    writeFileSync(join(hooksDir, 'hooks.json'), JSON.stringify({
-      hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node test.mjs' }] }] },
-    }));
+    writeCompletePluginPayload(fakePluginRoot);
 
     // Register plugin in installed_plugins.json
     const pluginsDir = join(testClaudeDir, 'plugins');
@@ -324,11 +579,111 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
     expect(writtenSettings.hooks).toBeUndefined();
   });
 
-  it('preserves non-OMC hooks in settings.json when pruning plugin duplicates', async () => {
-    // Set up plugin first (creates settings.json with enabledPlugins)
+  it('prunes legacy standalone OMC hook files when plugin handles hooks', async () => {
     setupPluginWithHooks();
 
-    // Then overwrite settings.json with mixed OMC + non-OMC hooks
+    const hooksDir = join(testClaudeDir, 'hooks');
+    const hooksLibDir = join(hooksDir, 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+    mkdirSync(join(hooksDir, 'attention'), { recursive: true });
+
+    const legacyFiles = [
+      'keyword-detector.mjs',
+      'session-start.mjs',
+      'pre-tool-use.mjs',
+      'post-tool-use.mjs',
+      'post-tool-use-failure.mjs',
+      'persistent-mode.mjs',
+      'code-simplifier.mjs',
+      'stop-continuation.mjs',
+      'workflow-drift-guard.mjs',
+      'find-node.sh',
+    ];
+    for (const filename of legacyFiles) {
+      writeFileSync(join(hooksDir, filename), shippedStandaloneHookPayload(filename, 'hooks'));
+    }
+    for (const filename of ['atomic-write.mjs', 'config-dir.mjs', 'config-dir.sh', 'model-routing-override-message.mjs', 'state-root.mjs', 'stdin.mjs']) {
+      writeFileSync(join(hooksLibDir, filename), shippedStandaloneHookPayload(filename, 'hooks/lib'));
+    }
+
+    writeFileSync(join(hooksDir, 'notify-mac.sh'), 'user hook');
+    writeFileSync(join(hooksLibDir, 'user-helper.mjs'), 'user helper');
+    writeFileSync(join(hooksDir, 'attention', 'notify.mjs'), 'user nested hook');
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    for (const filename of legacyFiles) {
+      expect(existsSync(join(hooksDir, filename)), filename).toBe(false);
+    }
+    expect(existsSync(join(hooksLibDir, 'atomic-write.mjs'))).toBe(false);
+    expect(existsSync(join(hooksLibDir, 'config-dir.sh'))).toBe(false);
+    expect(readFileSync(join(hooksDir, 'notify-mac.sh'), 'utf-8')).toBe('user hook');
+    expect(readFileSync(join(hooksLibDir, 'user-helper.mjs'), 'utf-8')).toBe('user helper');
+    expect(readFileSync(join(hooksDir, 'attention', 'notify.mjs'), 'utf-8')).toBe('user nested hook');
+  });
+
+  it('preserves helpers when a default-format standalone OMC hook remains active in plugin mode', async () => {
+    setupPluginWithHooks();
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    const hooksLibDir = join(hooksDir, 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+
+    for (const filename of ['persistent-mode.mjs', 'keyword-detector.mjs']) {
+      writeFileSync(join(hooksDir, filename), shippedStandaloneHookPayload(filename, 'hooks'));
+    }
+    for (const filename of ['atomic-write.mjs', 'config-dir.mjs', 'config-dir.sh', 'model-routing-override-message.mjs', 'state-root.mjs', 'stdin.mjs']) {
+      writeFileSync(join(hooksLibDir, filename), shippedStandaloneHookPayload(filename, 'hooks/lib'));
+    }
+
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        Stop: [
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: 'node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/persistent-mode.mjs"',
+              },
+              {
+                type: 'command',
+                command: 'node $HOME/.claude/hooks/user-stop-hook.mjs',
+              },
+            ],
+          },
+        ],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    const writtenSettings = JSON.parse(
+      readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8'),
+    ) as { hooks?: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+    const commands = writtenSettings.hooks?.Stop?.[0]?.hooks.map(hook => hook.command) ?? [];
+
+    expect(result.success).toBe(true);
+    expect(commands).toContain('node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/persistent-mode.mjs"');
+    expect(commands).toContain('node $HOME/.claude/hooks/user-stop-hook.mjs');
+    expect(existsSync(join(hooksDir, 'persistent-mode.mjs'))).toBe(true);
+    expect(existsSync(join(hooksDir, 'keyword-detector.mjs'))).toBe(false);
+    expect(existsSync(join(hooksLibDir, 'config-dir.mjs'))).toBe(true);
+    expect(existsSync(join(hooksLibDir, 'state-root.mjs'))).toBe(true);
+    expect(existsSync(join(hooksLibDir, 'model-routing-override-message.mjs'))).toBe(true);
+  });
+
+  it('removes default-format standalone OMC hook entries before plugin stale helper pruning', async () => {
+    setupPluginWithHooks();
+
+    const hooksLibDir = join(testClaudeDir, 'hooks', 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+    writeFileSync(join(hooksLibDir, 'config-dir.mjs'), shippedStandaloneHookPayload('config-dir.mjs', 'hooks/lib'));
+    writeFileSync(join(hooksLibDir, 'state-root.mjs'), shippedStandaloneHookPayload('state-root.mjs', 'hooks/lib'));
+
     writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
       enabledPlugins: { 'oh-my-claudecode': true },
       hooks: {
@@ -336,16 +691,99 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
           {
             hooks: [{
               type: 'command',
-              command: 'node $HOME/.claude/hooks/other-plugin.mjs',
-            }],
-          },
-          {
-            hooks: [{
-              type: 'command',
-              command: 'node "$HOME/.claude/hooks/keyword-detector.mjs"',
+              command: 'node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/keyword-detector.mjs"',
             }],
           },
         ],
+        Stop: [
+          {
+            hooks: [{
+              type: 'command',
+              command: 'node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/code-simplifier.mjs"',
+            }],
+          },
+        ],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    const writtenSettings = JSON.parse(
+      readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8'),
+    ) as { hooks?: Record<string, unknown> };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks).toBeUndefined();
+    expect(existsSync(join(hooksLibDir, 'config-dir.mjs'))).toBe(false);
+    expect(existsSync(join(hooksLibDir, 'state-root.mjs'))).toBe(false);
+  });
+
+  it('preserves same-basename non-OMC hook files while pruning shipped OMC payloads', async () => {
+    setupPluginWithHooks();
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    const hooksLibDir = join(hooksDir, 'lib');
+    mkdirSync(hooksLibDir, { recursive: true });
+
+    writeFileSync(join(hooksDir, 'keyword-detector.mjs'), 'console.log("user-owned keyword detector");\n');
+    writeFileSync(join(hooksDir, 'session-start.mjs'), shippedStandaloneHookPayload('session-start.mjs', 'hooks'));
+    writeFileSync(join(hooksLibDir, 'config-dir.mjs'), 'export function getClaudeConfigDir() { return "/user"; }\n');
+    writeFileSync(join(hooksLibDir, 'state-root.mjs'), shippedStandaloneHookPayload('state-root.mjs', 'hooks/lib'));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(hooksDir, 'keyword-detector.mjs'), 'utf-8')).toBe('console.log("user-owned keyword detector");\n');
+    expect(existsSync(join(hooksDir, 'session-start.mjs'))).toBe(false);
+    expect(readFileSync(join(hooksLibDir, 'config-dir.mjs'), 'utf-8')).toBe('export function getClaudeConfigDir() { return "/user"; }\n');
+    expect(existsSync(join(hooksLibDir, 'state-root.mjs'))).toBe(false);
+  });
+
+  it('does not prune standalone hook files when plugin is not handling hooks', async () => {
+    const hooksDir = join(testClaudeDir, 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(join(hooksDir, 'keyword-detector.mjs'), 'legacy omc payload');
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(hooksDir, 'keyword-detector.mjs'), 'utf-8')).toContain('Ralph keywords');
+  });
+
+  it('preserves non-OMC hooks and prunes empty containers when pruning plugin duplicates (#4277)', async () => {
+    setupPluginWithHooks();
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: {
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node test.mjs' }] }],
+        SessionStart: [{ hooks: [{ type: 'command', command: 'node test-start.mjs' }] }],
+      },
+    }));
+
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        UserPromptSubmit: [
+          {
+            matcher: '*',
+            timeout: 42,
+            hooks: [{ type: 'command', command: 'node $HOME/.claude/hooks/other-plugin.mjs', owner: 'third-party' }],
+          },
+          {
+            matcher: 'omc-legacy',
+            hooks: [{ type: 'command', command: 'node "$HOME/.claude/hooks/keyword-detector.mjs"' }],
+          },
+          {
+            matcher: 'empty-after-cleanup',
+            hooks: [],
+          },
+        ],
+        SessionStart: [{
+          matcher: '*',
+          hooks: [{ type: 'command', command: 'node "$HOME/.claude/hooks/session-start.mjs"' }],
+        }],
       },
     }, null, 2));
 
@@ -354,12 +792,316 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
 
     const writtenSettings = JSON.parse(
       readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8'),
-    ) as { hooks?: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+    ) as { hooks?: Record<string, Array<Record<string, unknown> & { hooks: Array<Record<string, unknown>> }>> };
 
-    // Non-OMC hook should be preserved
-    const commands = writtenSettings.hooks?.UserPromptSubmit?.map(g => g.hooks[0]?.command) ?? [];
-    expect(commands).toContain('node $HOME/.claude/hooks/other-plugin.mjs');
-    // OMC hook should NOT be re-added
-    expect(commands).not.toContain('node "$HOME/.claude/hooks/keyword-detector.mjs"');
+    expect(writtenSettings.hooks).toEqual({
+      UserPromptSubmit: [{
+        matcher: '*',
+        timeout: 42,
+        hooks: [{ type: 'command', command: 'node $HOME/.claude/hooks/other-plugin.mjs', owner: 'third-party' }],
+      }],
+    });
+  });
+
+  it('removes exact same-event plugin duplicates while preserving mixed user hooks and cross-event entries (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{
+          matcher: '*',
+          hooks: [{ type: 'command', command: pluginCommand }],
+        }],
+      },
+    }, null, 2));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        SessionStart: [{
+          matcher: '*',
+          timeout: 42,
+          hooks: [
+            { type: 'command', command: pluginCommand },
+            { type: 'command', command: 'node /user/session-start.mjs', userField: 'preserve-me' },
+          ],
+        }],
+        Stop: [{
+          matcher: '*',
+          hooks: [{ type: 'command', command: pluginCommand }],
+        }],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      hooks?: Record<string, Array<Record<string, unknown> & { hooks: Array<Record<string, unknown>> }>>;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks?.SessionStart).toEqual([{
+      matcher: '*',
+      timeout: 42,
+      hooks: [{ type: 'command', command: 'node /user/session-start.mjs', userField: 'preserve-me' }],
+    }]);
+    expect(writtenSettings.hooks?.Stop?.[0]?.hooks).toEqual([
+      { type: 'command', command: pluginCommand },
+    ]);
+    const firstWrittenSettings = readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8');
+    const secondResult = install({ force: true, skipClaudeCheck: true });
+    expect(secondResult.success).toBe(true);
+    expect(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')).toBe(firstWrittenSettings);
+  });
+
+  it('reaches a fixed point when a plugin duplicate shares a group with a standalone OMC hook (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        SessionStart: [{ hooks: [
+          { type: 'command', command: pluginCommand },
+          { type: 'command', command: 'node "$HOME/.claude/hooks/session-start.mjs"' },
+        ] }],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const firstResult = install({ force: true, skipClaudeCheck: true });
+    const firstWrittenSettings = readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8');
+    const firstSettings = JSON.parse(firstWrittenSettings) as { hooks?: Record<string, unknown> };
+    const secondResult = install({ force: true, skipClaudeCheck: true });
+
+    expect(firstResult.success).toBe(true);
+    expect(secondResult.success).toBe(true);
+    expect(firstSettings.hooks).toBeUndefined();
+    expect(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')).toBe(firstWrittenSettings);
+  });
+  it('drops empty hook containers and reports exact removals in verbose mode (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }, null, 2));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      const { install } = await loadInstaller();
+      const result = install({ force: true, skipClaudeCheck: true, verbose: true });
+      const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+        hooks?: Record<string, unknown>;
+      };
+
+      expect(result.success).toBe(true);
+      expect(writtenSettings.hooks).toBeUndefined();
+      expect(logSpy).toHaveBeenCalledWith(
+        '  Removed 1 stale plugin duplicate hook entry from settings.json (events: SessionStart)',
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('fails closed with a root-aware diagnostic when the plugin registry is ambiguous (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }));
+    writeFileSync(join(testClaudeDir, 'plugins', 'installed_plugins.json'), JSON.stringify({
+      'oh-my-claudecode': [{ installPath: fakePluginRoot }],
+      'oh-my-claudecode-lookalike': [],
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }, null, 2));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      const { install } = await loadInstaller();
+      const result = install({ force: true, skipClaudeCheck: true, verbose: true });
+      const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+        hooks?: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+      };
+
+      expect(result.success).toBe(true);
+      expect(writtenSettings.hooks?.SessionStart?.[0]?.hooks?.[0]?.command).toBe(pluginCommand);
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining(
+        `Skipped plugin duplicate-hook cleanup: plugin root resolution is plugin (cleanupAllowed=false, roots=${fakePluginRoot})`,
+      ));
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('cleans duplicates when all installed plugin manifests agree (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    const manifest = JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [
+          { type: 'command', command: pluginCommand },
+          { type: 'webhook', url: 'https://example.invalid/hook' },
+        ] }],
+      },
+    });
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), manifest);
+    const secondPluginRoot = join(testClaudeDir, 'second-identical-plugin-root');
+    writeCompletePluginPayload(secondPluginRoot);
+    writeFileSync(join(secondPluginRoot, 'hooks', 'hooks.json'), manifest);
+    writeFileSync(join(testClaudeDir, 'plugins', 'installed_plugins.json'), JSON.stringify({
+      'oh-my-claudecode': [
+        { installPath: fakePluginRoot },
+        { installPath: secondPluginRoot },
+      ],
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: { SessionStart: [{ matcher: 'custom', hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      hooks?: Record<string, unknown>;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks).toBeUndefined();
+  });
+
+  it('applies the cleanup through real update reconciliation (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }, null, 2));
+
+    vi.resetModules();
+    const { reconcileUpdateRuntime } = await import('../../features/auto-update.js');
+    const result = reconcileUpdateRuntime({ verbose: false, skipGracePeriod: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      hooks?: Record<string, unknown>;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks).toBeUndefined();
+  });
+
+  it('preserves plugin-shaped settings hooks when the authoritative manifest is corrupt (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), '{');
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      hooks?: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks?.SessionStart?.[0]?.hooks?.[0]?.command).toBe(pluginCommand);
+  });
+
+  it('preserves duplicates when installed plugin manifests disagree (#3638)', async () => {
+    setupPluginWithHooks();
+
+    const pluginCommand = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }] },
+    }));
+    const secondPluginRoot = join(testClaudeDir, 'second-plugin-root');
+    writeCompletePluginPayload(secondPluginRoot);
+    writeFileSync(join(secondPluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node different-plugin-hook.mjs' }] }] },
+    }));
+    writeFileSync(join(testClaudeDir, 'plugins', 'installed_plugins.json'), JSON.stringify({
+      'oh-my-claudecode': [
+        { installPath: fakePluginRoot },
+        { installPath: secondPluginRoot },
+      ],
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: pluginCommand }] }],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      hooks?: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks?.SessionStart?.[0]?.hooks?.[0]?.command).toBe(pluginCommand);
+  });
+
+  it('removes a shell-string settings copy of an exec-form plugin hook and keeps an unrelated node command', async () => {
+    setupPluginWithHooks();
+
+    const shellCopy = 'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/session-start.mjs';
+    writeFileSync(join(fakePluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{
+          hooks: [{
+            type: 'command',
+            command: 'node',
+            args: [
+              '${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs',
+              '${CLAUDE_PLUGIN_ROOT}/scripts/session-start.mjs',
+            ],
+          }],
+        }],
+      },
+    }));
+    writeFileSync(join(testClaudeDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode': true },
+      hooks: {
+        SessionStart: [{
+          hooks: [
+            { type: 'command', command: shellCopy },
+            { type: 'command', command: 'node', args: ['unrelated.mjs'] },
+          ],
+        }],
+      },
+    }, null, 2));
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    const writtenSettings = JSON.parse(readFileSync(join(testClaudeDir, 'settings.json'), 'utf-8')) as {
+      hooks?: Record<string, Array<{ hooks: Array<{ command: string; args?: string[] }> }>>;
+    };
+
+    expect(result.success).toBe(true);
+    expect(writtenSettings.hooks?.SessionStart?.[0]?.hooks).toEqual([
+      { type: 'command', command: 'node', args: ['unrelated.mjs'] },
+    ]);
   });
 });

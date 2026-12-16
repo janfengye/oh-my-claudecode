@@ -4,14 +4,17 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import {
+  getBackgroundBashPermissionFallback,
+  getBackgroundTaskPermissionFallback,
   isSafeCommand,
   isSafeRepoInspectionCommand,
-  isSafeTargetedLocalTestCommand,
-  isHeredocWithSafeBase,
   isActiveModeRunning,
   processPermissionRequest,
 } from '../index.js';
 import type { PermissionRequestInput } from '../index.js';
+
+// Whitespace other than space, tab and newline: bash keeps it inside a word.
+const NON_BASH_WHITESPACE = ['\u00a0', '\ufeff', '\u2028', '\u2029', '\u3000', '\v', '\f', '\r'];
 
 function initializeGitRepo(directory: string): void {
   execFileSync('git', ['init', '--quiet'], {
@@ -25,24 +28,11 @@ describe('permission-handler', () => {
     describe('safe commands', () => {
       const safeCases = [
         'git status',
-        'git diff',
-        'git log',
-        'git branch',
-        'git show',
-        'git fetch',
-        'npm run lint',
-        'npm run build',
-        'tsc',
-        'tsc --noEmit',
-        'eslint .',
-        'prettier .',
-        'cargo check',
         'ls',
         'ls -la',
         // Quoted paths are allowed (needed for paths with spaces)
         'ls "my folder"',
         'ls \'my folder\'',
-        'git diff "src/file with spaces.ts"',
         'gh issue list',
         'gh issue view 2508',
         'gh issue status',
@@ -53,6 +43,32 @@ describe('permission-handler', () => {
       safeCases.forEach((cmd) => {
         it(`should allow safe command: ${cmd}`, () => {
           expect(isSafeCommand(cmd)).toBe(true);
+        });
+      });
+    });
+
+    describe('commands requiring explicit approval', () => {
+      const unsafeCases = [
+        'git status-extra',
+        'git diff --output=/tmp/issue-4276-output',
+        'git diff --ext-diff',
+        'git log --output=/tmp/issue-4276-output',
+        'git show --output=/tmp/issue-4276-output',
+        'git branch -D main',
+        'git branch -m main renamed',
+        'git fetch --upload-pack=custom-transport origin',
+        'npm run build:untrusted',
+        'pnpm run check-untrusted',
+        'yarn lint:untrusted',
+        'eslint --fix src/index.ts',
+        'prettier --write src/index.ts',
+        'tsc --build',
+        'cargo build',
+      ];
+
+      unsafeCases.forEach((cmd) => {
+        it(`should not auto-approve command: ${cmd}`, () => {
+          expect(isSafeCommand(cmd)).toBe(false);
         });
       });
     });
@@ -183,6 +199,49 @@ describe('permission-handler', () => {
       expect(isSafeCommand('  git status  ')).toBe(true);
       expect(isSafeCommand('  git status; rm -rf /  ')).toBe(false);
     });
+
+    it.each([
+      'git status\u00a0',
+      '\u00a0git status',
+      'git status\ufeff',
+      '\ufeffgit status',
+      'git status\u2028',
+      '\u3000git status',
+      'git\u00a0status',
+      'gh pr view\u00a02510',
+      'gh pr view\v2510',
+      'ls \v',
+      'git status\f',
+    ])('does not auto-approve a command with a space the shell keeps in a word (%j)', (cmd) => {
+      expect(isSafeCommand(cmd)).toBe(false);
+    });
+
+    it('does not trim a carriage return from the end of a command', () => {
+      expect(isSafeCommand('git status\r')).toBe(false);
+    });
+
+    it('keeps the bash blanks around a safe command', () => {
+      expect(isSafeCommand('git status ')).toBe(true);
+      expect(isSafeCommand('gh pr view 2510 ')).toBe(true);
+      expect(isSafeCommand('\tgit status\n')).toBe(true);
+      expect(isSafeCommand('git status\n')).toBe(true);
+      expect(isSafeCommand('git status\t')).toBe(true);
+    });
+
+    it('does not auto-approve a safe command with other whitespace at the start, the end or between words', () => {
+      for (const ws of NON_BASH_WHITESPACE) {
+        for (const command of [
+          `${ws}git status`,
+          `git status${ws}`,
+          `git${ws}status`,
+          `${ws}gh pr view 2510`,
+          `gh pr view 2510${ws}`,
+          `gh pr${ws}view 2510`,
+        ]) {
+          expect(isSafeCommand(command), JSON.stringify(command)).toBe(false);
+        }
+      }
+    });
   });
 
   describe('repo-scoped inspection commands', () => {
@@ -217,6 +276,15 @@ describe('permission-handler', () => {
       expect(isSafeRepoInspectionCommand('sed -n 1,20p missing.ts', testDir)).toBe(false);
     });
 
+    it('rejects sensitive repo inspection paths regardless of case', () => {
+      fs.writeFileSync(path.join(testDir, '.ENV'), 'SECRET=1\n');
+      fs.mkdirSync(path.join(testDir, 'Secrets'));
+      fs.writeFileSync(path.join(testDir, 'Secrets', 'key.txt'), 'SECRET=1\n');
+
+      expect(isSafeRepoInspectionCommand('cat .ENV', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand('head -n 5 Secrets/key.txt', testDir)).toBe(false);
+    });
+
     it('rejects repo inspection commands when cwd is not inside a git worktree', () => {
       const nonGitDir = fs.mkdtempSync('/tmp/omc-permission-safe-inspection-non-git-');
 
@@ -230,148 +298,86 @@ describe('permission-handler', () => {
         fs.rmSync(nonGitDir, { recursive: true, force: true });
       }
     });
-  });
 
-  describe('targeted local test commands', () => {
-    const testDir = '/tmp/omc-permission-safe-tests';
+    it.each(['\v', '\f', '\u00a0', '\u2003', '\u3000'])('does not split a command on whitespace the shell keeps inside a word (%j)', (ws) => {
+      expect(isSafeRepoInspectionCommand(`cat${ws}src/sample.ts`, testDir)).toBe(false);
 
-    beforeEach(() => {
-      fs.rmSync(testDir, { recursive: true, force: true });
-      fs.mkdirSync(path.join(testDir, 'src', '__tests__'), { recursive: true });
-      fs.writeFileSync(path.join(testDir, 'src', '__tests__', 'sample.test.ts'), 'test("x", () => {});\n');
-      initializeGitRepo(testDir);
+      fs.writeFileSync(path.join(testDir, 'src', 'other.ts'), 'export const other = 2;\n');
+      expect(isSafeRepoInspectionCommand(`cat src/sample.ts${ws}src/other.ts`, testDir)).toBe(false);
     });
 
-    afterEach(() => {
-      fs.rmSync(testDir, { recursive: true, force: true });
+    it.each([
+      'cat "" src/sample.ts',
+      'cat src/sample.ts ""',
+      "cat '' src/sample.ts",
+      'head "" src/sample.ts',
+      'rg -n value "" src/sample.ts',
+      'sed -n 1,20p "" src/sample.ts',
+    ])('rejects a command with an empty quoted word: %s', (command) => {
+      expect(isSafeRepoInspectionCommand(command, testDir)).toBe(false);
     });
 
-    it('allows narrow single-test commands', () => {
-      expect(isSafeTargetedLocalTestCommand('vitest run src/__tests__/sample.test.ts', testDir)).toBe(true);
-      expect(isSafeTargetedLocalTestCommand('npm test -- --run src/__tests__/sample.test.ts', testDir)).toBe(true);
-      expect(isSafeTargetedLocalTestCommand('pnpm vitest run src/__tests__/sample.test.ts', testDir)).toBe(true);
-      expect(isSafeTargetedLocalTestCommand('node --test src/__tests__/sample.test.ts', testDir)).toBe(true);
+    it('does not read an empty quoted word as the head -n value', () => {
+      expect(isSafeRepoInspectionCommand('head -n "" src/sample.ts', testDir)).toBe(false);
     });
 
-    it('rejects broad or malformed test commands', () => {
-      expect(isSafeTargetedLocalTestCommand('npm test', testDir)).toBe(false);
-      expect(isSafeTargetedLocalTestCommand('vitest run', testDir)).toBe(false);
-      expect(isSafeTargetedLocalTestCommand('vitest run src/__tests__/sample.test.ts --watch', testDir)).toBe(false);
-      expect(isSafeTargetedLocalTestCommand('vitest run ../other.test.ts', testDir)).toBe(false);
+    it('does not treat a sensitive file as the rg pattern when the pattern is empty', () => {
+      expect(isSafeRepoInspectionCommand('rg -n "" .env.local src/sample.ts', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand("rg -n '' .env.local src/sample.ts", testDir)).toBe(false);
     });
 
-    it('rejects targeted test commands when cwd is not inside a git worktree', () => {
-      const nonGitDir = fs.mkdtempSync('/tmp/omc-permission-safe-tests-non-git-');
+    it('reads quoted words the way the shell does', () => {
+      fs.writeFileSync(path.join(testDir, 'src', 'my file.ts'), 'export const spaced = 3;\n');
 
-      try {
-        fs.mkdirSync(path.join(nonGitDir, 'src', '__tests__'), { recursive: true });
-        fs.writeFileSync(path.join(nonGitDir, 'src', '__tests__', 'sample.test.ts'), 'test("x", () => {});\n');
+      expect(isSafeRepoInspectionCommand('cat "src/my file.ts"', testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand("cat 'src/my file.ts'", testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand('cat sr"c"/sample.ts', testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand('cat src/my file.ts', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand('cat "src/sample.ts', testDir)).toBe(false);
+    });
 
-        expect(isSafeTargetedLocalTestCommand('vitest run src/__tests__/sample.test.ts', nonGitDir)).toBe(false);
-        expect(isSafeTargetedLocalTestCommand('node --test src/__tests__/sample.test.ts', nonGitDir)).toBe(false);
-      } finally {
-        fs.rmSync(nonGitDir, { recursive: true, force: true });
+    it.each(['\u00a0', '\u2003', '\u3000'])('does not read a quoted name with whitespace %j as an existing file', (ws) => {
+      fs.writeFileSync(path.join(testDir, 'src', `a${ws}b.ts`), 'export const a = 4;\n');
+
+      expect(isSafeRepoInspectionCommand(`cat "src/a${ws}b.ts"`, testDir)).toBe(false);
+    });
+
+    it.each([
+      'cat src/sample.ts\u00a0',
+      '\u00a0cat src/sample.ts',
+      'cat src/sample.ts\ufeff',
+      '\ufeffcat src/sample.ts',
+      'cat src/sample.ts\u2028',
+      '\u3000cat src/sample.ts',
+      'cat src/sample.ts\r',
+    ])('does not auto-approve a command with a space the shell keeps in a word at its edges (%j)', (command) => {
+      expect(isSafeRepoInspectionCommand(command, testDir)).toBe(false);
+    });
+
+    it('keeps the bash blanks around a repo inspection command', () => {
+      expect(isSafeRepoInspectionCommand('  cat src/sample.ts  ', testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand('\tcat src/sample.ts\n', testDir)).toBe(true);
+    });
+
+    it('does not auto-approve a repo inspection command with other whitespace at the start, the end or between words', () => {
+      for (const ws of NON_BASH_WHITESPACE) {
+        for (const command of [`${ws}cat src/sample.ts`, `cat src/sample.ts${ws}`, `cat${ws}src/sample.ts`]) {
+          expect(isSafeRepoInspectionCommand(command, testDir), JSON.stringify(command)).toBe(false);
+        }
       }
     });
   });
-
-  describe('isHeredocWithSafeBase (Issue #608)', () => {
-    describe('should detect and allow safe heredoc commands', () => {
-      const safeCases = [
-        {
-          desc: 'git commit with HEREDOC message',
-          cmd: `git commit -m "$(cat <<'EOF'\nCommit message here.\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\nEOF\n)"`,
-        },
-        {
-          desc: 'git commit with unquoted EOF delimiter',
-          cmd: `git commit -m "$(cat <<EOF\nSome commit message\nEOF\n)"`,
-        },
-        {
-          desc: 'git commit with double-quoted delimiter',
-          cmd: `git commit -m "$(cat <<"EOF"\nMessage body\nEOF\n)"`,
-        },
-        {
-          desc: 'git commit with long multi-line message',
-          cmd: `git commit -m "$(cat <<'EOF'\nfeat: add authentication module\n\nThis adds OAuth2 support with:\n- Google provider\n- GitHub provider\n- Session management\n\nCloses #123\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\nEOF\n)"`,
-        },
-        {
-          desc: 'git commit --amend with heredoc',
-          cmd: `git commit --amend -m "$(cat <<'EOF'\nUpdated message\nEOF\n)"`,
-        },
-        {
-          desc: 'git tag with heredoc annotation',
-          cmd: `git tag -a v1.0.0 -m "$(cat <<'EOF'\nRelease v1.0.0\n\nChangelog:\n- Feature A\n- Fix B\nEOF\n)"`,
-        },
-        {
-          desc: 'git commit with <<- (strip tabs) heredoc',
-          cmd: `git commit -m "$(cat <<-'EOF'\n\tIndented message\nEOF\n)"`,
-        },
-      ];
-
-      safeCases.forEach(({ desc, cmd }) => {
-        it(`should return true for: ${desc}`, () => {
-          expect(isHeredocWithSafeBase(cmd)).toBe(true);
-        });
-      });
-    });
-
-    describe('should reject unsafe or non-heredoc commands', () => {
-      const unsafeCases = [
-        {
-          desc: 'single-line command (no heredoc body)',
-          cmd: 'git commit -m "simple message"',
-        },
-        {
-          desc: 'single-line with << but no newlines',
-          cmd: "git commit -m \"$(cat <<'EOF' EOF)\"",
-        },
-        {
-          desc: 'curl with heredoc (unsafe base)',
-          cmd: `curl -X POST http://example.com << 'EOF'\n{"key":"value"}\nEOF`,
-        },
-        {
-          desc: 'rm command with heredoc-like content',
-          cmd: `rm -rf /tmp/files << 'EOF'\nfile1\nfile2\nEOF`,
-        },
-        {
-          desc: 'cat with heredoc writing to file (unsafe)',
-          cmd: `cat > /etc/passwd << 'EOF'\nmalicious content\nEOF`,
-        },
-        {
-          desc: 'multi-line command without heredoc operator',
-          cmd: 'git status\nrm -rf /',
-        },
-        {
-          desc: 'echo with heredoc (not in safe list)',
-          cmd: `echo << 'EOF'\nHello world\nEOF`,
-        },
-        {
-          desc: 'python with heredoc stdin',
-          cmd: `python3 << 'EOF'\nimport os\nos.system("whoami")\nEOF`,
-        },
-        {
-          desc: 'empty command',
-          cmd: '',
-        },
-        {
-          desc: 'whitespace only',
-          cmd: '   \n   ',
-        },
-      ];
-
-      unsafeCases.forEach(({ desc, cmd }) => {
-        it(`should return false for: ${desc}`, () => {
-          expect(isHeredocWithSafeBase(cmd)).toBe(false);
-        });
-      });
-    });
-  });
-
   describe('isActiveModeRunning', () => {
     const testDir = '/tmp/omc-permission-test';
     const stateDir = path.join(testDir, '.omc', 'state');
+    let previousHome: string | undefined;
+    let previousUserProfile: string | undefined;
 
     beforeEach(() => {
+      previousHome = process.env.HOME;
+      previousUserProfile = process.env.USERPROFILE;
+      process.env.HOME = testDir;
+      process.env.USERPROFILE = testDir;
       // Clean up any existing test directory
       if (fs.existsSync(testDir)) {
         fs.rmSync(testDir, { recursive: true, force: true });
@@ -382,6 +388,10 @@ describe('permission-handler', () => {
       if (fs.existsSync(testDir)) {
         fs.rmSync(testDir, { recursive: true, force: true });
       }
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
     });
 
     it('should return false when no state directory exists', () => {
@@ -466,8 +476,14 @@ describe('permission-handler', () => {
   describe('processPermissionRequest', () => {
     const testDir = '/tmp/omc-permission-test';
     const stateDir = path.join(testDir, '.omc', 'state');
+    let previousHome: string | undefined;
+    let previousUserProfile: string | undefined;
 
     beforeEach(() => {
+      previousHome = process.env.HOME;
+      previousUserProfile = process.env.USERPROFILE;
+      process.env.HOME = testDir;
+      process.env.USERPROFILE = testDir;
       clearWorktreeCache();
       if (fs.existsSync(testDir)) {
         fs.rmSync(testDir, { recursive: true, force: true });
@@ -479,6 +495,10 @@ describe('permission-handler', () => {
         fs.rmSync(testDir, { recursive: true, force: true });
       }
       clearWorktreeCache();
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
     });
 
     const createInput = (command: string): PermissionRequestInput => ({
@@ -496,8 +516,35 @@ describe('permission-handler', () => {
       it('should auto-approve safe commands', () => {
         const result = processPermissionRequest(createInput('git status'));
         expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(result.hookSpecificOutput?.decision?.reason).toContain('Safe');
+        expect(result.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+      });
+
+      it('should leave repository-controlled commands to explicit permission flow', () => {
+        fs.mkdirSync(path.join(testDir, 'src', '__tests__'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', '__tests__', 'sample.test.ts'), 'test("x", () => {});\n');
+        initializeGitRepo(testDir);
+
+        const commands = [
+          'git diff --output=/tmp/issue-4276-output',
+          'git branch -D main',
+          'npm run build:untrusted',
+          'prettier --write src/__tests__/sample.test.ts',
+          'vitest run src/__tests__/sample.test.ts',
+          'pnpm vitest run src/__tests__/sample.test.ts',
+          'yarn vitest run src/__tests__/sample.test.ts',
+          'npm test -- --run src/__tests__/sample.test.ts',
+          'npm run test -- --run src/__tests__/sample.test.ts',
+          'pnpm test -- --run src/__tests__/sample.test.ts',
+          'pnpm run test -- --run src/__tests__/sample.test.ts',
+          'yarn test --run src/__tests__/sample.test.ts',
+          'node --test src/__tests__/sample.test.ts',
+        ];
+
+        for (const command of commands) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
       });
 
       it('should auto-approve safe repo inspection commands', () => {
@@ -508,6 +555,85 @@ describe('permission-handler', () => {
         const result = processPermissionRequest(createInput('cat src/safe.ts'));
         expect(result.continue).toBe(true);
         expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
+      });
+
+      it('should not auto-approve repo inspection commands with words the shell splits differently', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        for (const command of ['cat\u00a0src/safe.ts', 'cat "" src/safe.ts']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+      });
+
+      it('should not auto-approve commands with a space the shell keeps in a word or a carriage return at the edges', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        const commands = [
+          'git status\u00a0',
+          '\u00a0git status',
+          'cat src/safe.ts\u00a0',
+          'cat src/safe.ts\ufeff',
+          '\ufeffcat src/safe.ts',
+          'cat src/safe.ts\u2028',
+          '\u3000cat src/safe.ts',
+          'cat src/safe.ts\r',
+          'ls \v',
+        ];
+        for (const command of commands) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+
+        const control = processPermissionRequest(createInput('cat src/safe.ts '));
+        expect(control.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+      });
+
+      it('should not let an allow rule cover the same command with a trailing Unicode space', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { allow: ['Bash(cat src/safe.ts)'] } }, null, 2),
+        );
+
+        expect(getBackgroundBashPermissionFallback(testDir, 'cat src/safe.ts')).toEqual({
+          shouldFallback: false,
+          missingTools: [],
+        });
+        expect(getBackgroundBashPermissionFallback(testDir, 'cat src/safe.ts\u00a0')).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
+      });
+
+      it('should not auto-approve private-key files while allowing public keys and ordinary files', () => {
+        fs.mkdirSync(path.join(testDir, 'keys'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'id_rsa'), 'private key');
+        fs.writeFileSync(path.join(testDir, 'keys', 'server.PEM'), 'private key');
+        fs.writeFileSync(path.join(testDir, 'id_rsa.pub'), 'public key');
+        fs.writeFileSync(path.join(testDir, 'README.md'), 'documentation');
+        initializeGitRepo(testDir);
+
+        for (const command of ['cat id_rsa', 'cat keys/server.PEM']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+
+        for (const command of ['cat id_rsa.pub', 'cat README.md']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).toBe('allow');
+        }
       });
 
       it('should not auto-approve ripgrep directory or hidden sweeps', () => {
@@ -525,28 +651,20 @@ describe('permission-handler', () => {
         expect(hiddenSweep.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
       });
 
-      it('should auto-approve narrowly targeted local test commands', () => {
-        fs.mkdirSync(path.join(testDir, 'src', '__tests__'), { recursive: true });
-        fs.writeFileSync(path.join(testDir, 'src', '__tests__', 'safe.test.ts'), 'test("x", () => {});\n');
-        initializeGitRepo(testDir);
-
-        const result = processPermissionRequest(createInput('vitest run src/__tests__/safe.test.ts'));
-        expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
-      });
-
       it('should not auto-approve repo-scoped commands outside a git worktree', () => {
-        fs.mkdirSync(path.join(testDir, 'src', '__tests__'), { recursive: true });
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
         fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
-        fs.writeFileSync(path.join(testDir, 'src', '__tests__', 'safe.test.ts'), 'test("x", () => {});\n');
 
         const inspectionResult = processPermissionRequest(createInput('cat src/safe.ts'));
         expect(inspectionResult.continue).toBe(true);
         expect(inspectionResult.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+      });
 
-        const testResult = processPermissionRequest(createInput('vitest run src/__tests__/safe.test.ts'));
-        expect(testResult.continue).toBe(true);
-        expect(testResult.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+      it('should not auto-approve heredoc messages after Git option terminator', () => {
+        const command = `git commit --amend --no-edit -- -m "$(cat <<'EOF'\nmessage.txt\nEOF\n)"`;
+        const result = processPermissionRequest(createInput(command));
+        expect(result.continue).toBe(true);
+        expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
       });
 
       it('should reject unsafe commands even when pattern matches prefix', () => {
@@ -559,6 +677,69 @@ describe('permission-handler', () => {
         const result = processPermissionRequest(createInput('npm test'));
         expect(result.continue).toBe(true);
         expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+      });
+    });
+
+    describe('permission rules with Unicode whitespace', () => {
+      it('keeps an ask rule for a command with a Unicode space or vertical tab after the prefix', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { ask: ['Bash(ls*)'] } }, null, 2),
+        );
+
+        for (const command of ['ls\u00a0-la', 'ls\v']) {
+          expect(getBackgroundBashPermissionFallback(testDir, command), JSON.stringify(command)).toEqual({
+            shouldFallback: true,
+            missingTools: ['Bash'],
+          });
+          expect(processPermissionRequest(createInput(command)).hookSpecificOutput, JSON.stringify(command)).toBeUndefined();
+        }
+      });
+
+      it('does not approve git status with a trailing Unicode space under an ask rule for git status', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { ask: ['Bash(git status)'] } }, null, 2),
+        );
+
+        const command = 'git status\u00a0';
+        expect(getBackgroundBashPermissionFallback(testDir, command)).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
+        expect(processPermissionRequest(createInput(command)).hookSpecificOutput).toBeUndefined();
+      });
+
+      it('lets an ask rule block an allow rule for a command with a Unicode space', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { allow: ['Bash(ls -la\u00a0)'], ask: ['Bash(ls*)'] } }, null, 2),
+        );
+
+        expect(getBackgroundBashPermissionFallback(testDir, 'ls -la\u00a0')).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
+      });
+
+      it('applies an allow rule only to the exact command text, including a trailing Unicode space', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        const settingsPath = path.join(testDir, '.claude', 'settings.json');
+
+        fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ['Bash(npm test\u00a0)'] } }, null, 2));
+        expect(getBackgroundBashPermissionFallback(testDir, 'npm test\u00a0')).toEqual({
+          shouldFallback: false,
+          missingTools: [],
+        });
+
+        fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ['Bash(npm test)'] } }, null, 2));
+        expect(getBackgroundBashPermissionFallback(testDir, 'npm test\u00a0')).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
       });
     });
 
@@ -575,8 +756,7 @@ describe('permission-handler', () => {
         // Safe command should be approved
         const safeResult = processPermissionRequest(createInput('git status'));
         expect(safeResult.continue).toBe(true);
-        expect(safeResult.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(safeResult.hookSpecificOutput?.decision?.reason).toContain('Safe');
+        expect(safeResult.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
       });
 
       it('should NOT auto-approve dangerous commands during active mode', () => {
@@ -628,7 +808,7 @@ describe('permission-handler', () => {
       });
     });
 
-    describe('heredoc command handling (Issue #608)', () => {
+    describe('Git heredoc commands require normal permission flow', () => {
       it('should respect explicit ask rules for git commit heredoc commands', () => {
         fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
         fs.writeFileSync(
@@ -643,19 +823,62 @@ describe('permission-handler', () => {
         expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
       });
 
-      it('should auto-allow git commit with heredoc message', () => {
-        const cmd = `git commit -m "$(cat <<'EOF'\nfeat: add new feature\n\nDetailed description here.\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\nEOF\n)"`;
-        const result = processPermissionRequest(createInput(cmd));
-        expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(result.hookSpecificOutput?.decision?.reason).toContain('heredoc');
+      it('should respect ask rules in the project .claude/settings.json', () => {
+        const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+        try {
+          fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+          fs.writeFileSync(
+            path.join(testDir, '.claude', 'settings.json'),
+            JSON.stringify({ permissions: { ask: ['Bash(git status)'] } }, null, 2),
+          );
+
+          const result = processPermissionRequest(createInput('git status'));
+
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+        } finally {
+          if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+          else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        }
       });
 
-      it('should auto-allow git tag with heredoc annotation', () => {
-        const cmd = `git tag -a v1.0.0 -m "$(cat <<'EOF'\nRelease v1.0.0\nEOF\n)"`;
+      it('should honor Edit and Write allow rules in the project .claude/settings.json for background tasks', () => {
+        const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+        try {
+          expect(getBackgroundTaskPermissionFallback(testDir, 'executor')).toEqual({
+            shouldFallback: true,
+            missingTools: ['Edit', 'Write'],
+          });
+
+          fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+          fs.writeFileSync(
+            path.join(testDir, '.claude', 'settings.json'),
+            JSON.stringify({ permissions: { allow: ['Edit', 'Write'] } }, null, 2),
+          );
+
+          expect(getBackgroundTaskPermissionFallback(testDir, 'executor')).toEqual({
+            shouldFallback: false,
+            missingTools: [],
+          });
+        } finally {
+          if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+          else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        }
+      });
+
+      it.each([
+        `git commit -m "$(cat <<'EOF'\nfeat: add new feature\nEOF\n)"`,
+        `git commit -m "$(cat << 'EOF'\nfeat: add new feature\nEOF\n)"`,
+        `git tag -a v1.0.0 -m "$(cat <<'EOF'\nRelease v1.0.0\nEOF\n)"`,
+        `git commit -m "$(cat <<EOF\n$(printf expanded)\nEOF\n)"`,
+        `git commit -m "$(cat <<'EOF'\nfeat: add new feature\nEOF\n)" && git status`,
+        `git commit; rm -rf / <<'EOF'\nmalicious payload\nEOF`,
+      ])('should not auto-allow Git heredoc commands: %s', (cmd) => {
         const result = processPermissionRequest(createInput(cmd));
         expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
+        expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
       });
 
       it('should NOT auto-allow unsafe heredoc commands', () => {
@@ -675,8 +898,7 @@ describe('permission-handler', () => {
       it('should still auto-allow normal safe commands (no regression)', () => {
         const result = processPermissionRequest(createInput('git status'));
         expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(result.hookSpecificOutput?.decision?.reason).toContain('Safe');
+        expect(result.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
       });
 
       it('should still reject shell injection (no regression)', () => {

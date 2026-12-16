@@ -16,20 +16,39 @@ import {
 } from '../../team/api-interop.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
-import type { TeamTaskDelegationPlan } from '../../team/types.js';
+import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import { tmuxExec } from '../tmux-utils.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
+const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
-const VALID_TEAM_CLI_AGENT_TYPES = new Set(['claude', 'codex', 'gemini']);
+const VALID_TEAM_CLI_AGENT_TYPES = new Set(['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity']);
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
+
+const PROVIDER_ERROR_HINTS: Record<string, string> = {
+  grok_not_signed_in:
+    'The grok CLI is not signed in for the worker shell. Run `grok login` (or set XAI_API_KEY in your login shell), '
+    + 'then run omc team again.',
+  grok_model_unavailable:
+    'The grok CLI rejected the worker model. List valid ids with `grok models`, then fix the grok model '
+    + '(team.roleRouting, externalModels.defaults.grokModel, OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL, or OMC_GROK_DEFAULT_MODEL).',
+};
+
+function printProviderErrorHints(codes: Array<string | undefined>): void {
+  for (const code of new Set(codes)) {
+    const hint = code ? PROVIDER_ERROR_HINTS[code] : undefined;
+    if (hint) console.error(hint);
+  }
+}
 
 const TEAM_HELP = `
 Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] "<task description>"
+       omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
        omc team api <operation> [--input <json>] [--json]
@@ -37,13 +56,18 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
 
 Examples:
   omc team 3:claude "fix failing tests"
+  omc team --task "review auth flow"
   omc team 2:codex:architect "design auth system"
   omc team 1:gemini:executor "implement feature"
   omc team 1:codex,1:gemini "compare approaches"
+  omc team 1:cursor:executor "apply the implementation"
+  omc team 1:antigravity:executor "apply the implementation"
   omc team 2:codex "review auth flow" --new-window
   omc team status fix-failing-tests
   omc team shutdown fix-failing-tests
   omc team api send-message --input '{"team_name":"my-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"ACK"}' --json
+
+Without a worker spec, quote a multi-word positional task as one shell argument. Use --task for single-word tasks.
 
 Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
 
@@ -54,6 +78,16 @@ Auto-merge (v2-only):
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
                         Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
+
+Runtime safety:
+  Instance-bound team startup and shutdown require runtime v2. Setting
+  OMC_RUNTIME_V2=0|false|no|off is rejected before any native effects.
+  This command reports only the tmux runtime-v2 outcome. An implicit team
+  finishing does not make it succeed, and it does not finish an implicit team.
+  --force skips the task-status gate and graceful waits; it does not bypass ownership or cleanup verification.
+  Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
+  Some failures also write details to stderr.
+  Retained paths need later operator or janitor cleanup.
 
 Roles (optional): architect, executor, planner, analyst, critic, debugger, verifier,
   code-reviewer, security-reviewer, test-engineer, designer, writer, scientist
@@ -84,6 +118,7 @@ const TEAM_API_OPERATION_REQUIRED_FIELDS: Record<TeamApiOperation, string[]> = {
   'claim-task': ['team_name', 'task_id', 'worker'],
   'transition-task-status': ['team_name', 'task_id', 'from', 'to', 'claim_token'],
   'release-task-claim': ['team_name', 'task_id', 'claim_token', 'worker'],
+  'renew-task-claim': ['team_name', 'task_id', 'claim_token', 'worker'],
   'read-config': ['team_name'],
   'read-manifest': ['team_name'],
   'read-worker-status': ['team_name', 'worker'],
@@ -101,6 +136,9 @@ const TEAM_API_OPERATION_REQUIRED_FIELDS: Record<TeamApiOperation, string[]> = {
   'write-monitor-snapshot': ['team_name', 'snapshot'],
   'read-task-approval': ['team_name', 'task_id'],
   'write-task-approval': ['team_name', 'task_id', 'status', 'reviewer', 'decision_reason'],
+  'recover-worker': ['team_name', 'worker'],
+  'write-task-checkpoint': ['team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload'],
+  'read-recovery-result': ['team_name', 'request_id'],
 };
 
 const TEAM_API_OPERATION_OPTIONAL_FIELDS: Partial<Record<TeamApiOperation, string[]>> = {
@@ -114,13 +152,23 @@ const TEAM_API_OPERATION_OPTIONAL_FIELDS: Partial<Record<TeamApiOperation, strin
   ],
   'append-event': ['task_id', 'message_id', 'reason'],
   'write-task-approval': ['required'],
+  'recover-worker': ['request_id', 'timeout_ms'],
 };
 
 const TEAM_API_OPERATION_NOTES: Partial<Record<TeamApiOperation, string>> = {
   'update-task': 'Only non-lifecycle task metadata can be updated.',
   'release-task-claim': 'Use this only for rollback/requeue to pending (not for completion).',
+  'renew-task-claim': 'Extends a live claim\'s 15-minute lease for long-running tasks. Call it again well before the lease lapses; once the lease is expired the API returns lease_expired and only dead-worker recovery may reclaim the task.',
   'transition-task-status': 'Lifecycle flow is claim-safe and typically transitions in_progress -> completed|failed.',
+  'recover-worker': 'v2 live-session recovery only: it proceeds only after confirmed worker death, refuses unknown liveness, and replays idempotently by request_id. A timeout may return before the durable result is final; use read-recovery-result to look it up. In-progress tasks require a checkpoint; idle dead workers recover without one.',
+  'write-task-checkpoint': 'Authenticated worker checkpoint producer. The resume_payload must be JSON and no larger than 64 KiB; repeat the same sequence and payload to replay safely.',
+  'read-recovery-result': 'Looks up the durable pending, succeeded, failed, or commit_unknown recovery outcome by request_id in the canonical team workspace state.',
 };
+
+function shouldPrintTeamHelpForError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^Usage:\s+omc team\b/.test(message);
+}
 
 // ---------------------------------------------------------------------------
 // Task decomposition helpers
@@ -245,7 +293,7 @@ function slugifyTask(task: string): string {
 
 export function resolveAvailableTeamName(baseName: string, cwd: string): string {
   const sanitizedBase = slugifyTask(baseName);
-  const stateRoot = join(cwd, '.omc', 'state', 'team');
+  const stateRoot = join(getOmcRoot(cwd), 'state', 'team');
   const teamDir = (name: string) => join(stateRoot, name);
   if (!existsSync(teamDir(sanitizedBase))) return sanitizedBase;
 
@@ -287,7 +335,7 @@ function isTeamStateLive(config: { tmux_session?: string } | null): boolean {
   const target = typeof config?.tmux_session === 'string' ? config.tmux_session.trim() : '';
   if (!target) return false;
   try {
-    execFileSync('tmux', ['has-session', '-t', target], { stdio: 'ignore' });
+    tmuxExec(['has-session', '-t', target], { stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -354,6 +402,13 @@ function normalizeWorkerSpecSegment(match: RegExpMatchArray): NormalizedWorkerSp
   }
 
   if (explicitRole) {
+    if (!VALID_TEAM_CLI_AGENT_TYPES.has(token)) {
+      throw new Error(
+        `Invalid agent type "${token}" in worker spec "${match[0]}". ` +
+        `Expected one of: ${[...VALID_TEAM_CLI_AGENT_TYPES].join(', ')}. ` +
+        `For a role-only shorthand on the default agent, use "${count}:${explicitRole}".`,
+      );
+    }
     return { count, agentType: token, role: explicitRole };
   }
 
@@ -374,13 +429,15 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   let newWindow = false;
   let autoMerge: boolean = process.env.OMC_TEAMS_AUTO_MERGE === '1';
   let noDecompose = false;
+  let taskFromFlag: string | undefined;
   const normalizedDefaultAgentType = VALID_TEAM_CLI_AGENT_TYPES.has(defaultAgentType as CliAgentType)
     ? defaultAgentType
     : DEFAULT_TEAM_CLI_AGENT_TYPE;
 
   // Extract supported flags before parsing positional args
   const filteredArgs: string[] = [];
-  for (const arg of args) {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
     if (arg === '--json') {
       json = true;
     } else if (arg === '--new-window') {
@@ -389,6 +446,11 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
       autoMerge = true;
     } else if (arg === '--no-decompose' || arg === '--fixed-workers' || arg === '--preformed-plan') {
       noDecompose = true;
+    } else if (arg === '--task') {
+      if (taskFromFlag !== undefined || args[index + 1] === undefined) {
+        throw new Error('Usage: omc team [N:agent-type[:role]] --task "<task description>"');
+      }
+      taskFromFlag = args[++index];
     } else {
       filteredArgs.push(arg);
     }
@@ -451,15 +513,41 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
     }
   }
 
+  // A token that clearly looks like a worker spec ("N:<word>...") but failed to
+  // fully parse must fail loudly rather than being silently swallowed into the
+  // task text, which would default the team to claude workers (see #3224).
+  if (!explicitWorkerSpec && /^\d+:[a-z]/i.test(first)) {
+    throw new Error(
+      `Invalid worker spec "${first}". Expected "N:agent-type[:role]" ` +
+      `(e.g. "3:codex" or "2:codex:architect"), optionally comma-separated ` +
+      `(e.g. "1:codex,1:gemini"). Agent type must be one of: ${[...VALID_TEAM_CLI_AGENT_TYPES].join(', ')}.`,
+    );
+  }
+
   // Default: 3 workers with configured default agent type (falls back to claude)
   if (agentTypes.length === 0) {
     agentTypes = Array.from({ length: workerCount }, () => normalizedDefaultAgentType);
     workerSpecs = Array.from({ length: workerCount }, () => ({ agentType: normalizedDefaultAgentType }));
   }
 
-  const task = filteredArgs.join(' ').trim();
+  let task: string;
+  if (taskFromFlag !== undefined) {
+    if (filteredArgs.length > 0) {
+      throw new Error('Usage: omc team [N:agent-type[:role]] --task "<task description>"');
+    }
+    task = taskFromFlag.trim();
+  } else {
+    const positionalTask = filteredArgs[0] || '';
+    if (!explicitWorkerSpec && filteredArgs.length === 1 && !/\s/.test(positionalTask)) {
+      throw new Error(
+        'Usage: omc team [N:agent-type[:role]] "<task description>" (or use --task "<task description>")',
+      );
+    }
+    task = filteredArgs.join(' ').trim();
+  }
+
   if (!task) {
-    throw new Error('Usage: omc team [N:agent-type] "<task description>"');
+    throw new Error('Usage: omc team [N:agent-type[:role]] "<task description>" (or use --task "<task description>")');
   }
 
   const teamName = slugifyTask(task);
@@ -496,9 +584,18 @@ export function buildTeamLaunchTasks(
   effectiveWorkerCount: number,
 ): TeamLaunchTask[] {
   const tasks: TeamLaunchTask[] = [];
+
+  // Numbered/bulleted lists are explicit pre-authored scopes the user typed out,
+  // so they must line up with an explicit worker count. A `conjunction` split is
+  // only a heuristic guess at parallelism inside free-form prose (e.g.
+  // "Read X and execute it then commit"), so it must never reject or reshape an
+  // explicit worker spec — every worker just receives the full launch text. (#3267)
+  const isPreauthoredScopeList = decomposition.strategy === 'numbered'
+    || decomposition.strategy === 'bulleted';
+
   if (parsed.explicitWorkerSpec
     && !parsed.noDecompose
-    && decomposition.strategy !== 'atomic'
+    && isPreauthoredScopeList
     && decomposition.subtasks.length > 1
     && decomposition.subtasks.length !== effectiveWorkerCount) {
     throw new Error(
@@ -509,7 +606,8 @@ export function buildTeamLaunchTasks(
   const canUseDecomposition = !parsed.noDecompose
     && decomposition.strategy !== 'atomic'
     && decomposition.subtasks.length > 1
-    && (!parsed.explicitWorkerSpec || decomposition.subtasks.length === effectiveWorkerCount);
+    && (!parsed.explicitWorkerSpec
+      || (isPreauthoredScopeList && decomposition.subtasks.length === effectiveWorkerCount));
 
   for (let i = 0; i < effectiveWorkerCount; i++) {
     const workerSpec = parsed.workerSpecs[i];
@@ -575,6 +673,11 @@ function sampleValueForField(field: string): unknown {
     case 'reviewer': return 'leader-fixed';
     case 'decision_reason': return 'approved in demo';
     case 'required': return true;
+    case 'task_version': return 1;
+    case 'sequence': return 1;
+    case 'resume_payload': return { cursor: 'safe-boundary' };
+    case 'request_id': return 'recovery-request-123';
+    case 'timeout_ms': return 30000;
     default: return `<${field}>`;
   }
 }
@@ -661,7 +764,32 @@ function parseTeamApiArgs(args: string[]): {
 // Team start (spawns tmux workers)
 // ---------------------------------------------------------------------------
 
+async function collectStartRolePromptOptions(parsed: ParsedTeamArgs): Promise<{
+  roleName?: string;
+  rolePrompt?: string;
+  rolePromptByRole?: Record<string, string>;
+}> {
+  const rolePromptByRole: Record<string, string> = {};
+  const roles = parsed.workerSpecs.flatMap((spec) => spec.role ? [spec.role] : []);
+  if (roles.length === 0) return {};
+  const { loadAgentPrompt } = await import('../../agents/utils.js');
+  for (const role of roles) {
+    if (Object.hasOwn(rolePromptByRole, role)) continue;
+    rolePromptByRole[role] = loadAgentPrompt(role);
+  }
+  return {
+    ...(parsed.role ? { roleName: parsed.role, rolePrompt: rolePromptByRole[parsed.role] } : {}),
+    rolePromptByRole,
+  };
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
+  const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
+  if (!isRuntimeV2Enabled()) {
+    throw new Error(
+      'team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1',
+    );
+  }
   await assertTeamSpawnAllowed(cwd);
 
   // Decompose the task string into subtasks when possible
@@ -677,18 +805,11 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   const tasks = buildTeamLaunchTasks(parsed, decomposition, effectiveWorkerCount);
   const launchTeamName = resolveAvailableTeamName(parsed.teamName, cwd);
 
-  // Load role prompt if a role was specified (e.g., 3:codex:architect)
-  let rolePrompt: string | undefined;
-  if (parsed.role) {
-    const { loadAgentPrompt } = await import('../../agents/utils.js');
-    rolePrompt = loadAgentPrompt(parsed.role);
-  }
+  const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
-  // Use v2 runtime by default (OMC_RUNTIME_V2 opt-out), otherwise fall back to v1
-  const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
-  if (isRuntimeV2Enabled()) {
-    const { startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
-    const runtime = await startTeamV2({
+  let runtime: Awaited<ReturnType<typeof startTeamV2>>;
+  try {
+    runtime = await startTeamV2({
       teamName: launchTeamName,
       workerCount: effectiveWorkerCount,
       agentTypes: parsed.agentTypes.slice(0, effectiveWorkerCount),
@@ -696,75 +817,65 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       cwd,
       newWindow: parsed.newWindow,
       workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
-      ...(rolePrompt ? { roleName: parsed.role, rolePrompt } : {}),
+      ...rolePromptOptions,
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
     });
-
-    const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
-
-    if (parsed.json) {
-      const snapshot = await monitorTeamV2(runtime.teamName, cwd);
-      console.log(JSON.stringify({
-        teamName: runtime.teamName,
-        sessionName: runtime.sessionName,
-        workerCount: runtime.config.worker_count,
-        agentType: uniqueTypes,
-        tasks: snapshot ? snapshot.tasks : null,
-      }));
-      return;
-    }
-
-    console.log(`Team started: ${runtime.teamName}`);
-    console.log(`tmux session: ${runtime.sessionName}`);
-    console.log(`workers: ${runtime.config.worker_count}`);
-    console.log(`agent_type: ${uniqueTypes}`);
-
-    const snapshot = await monitorTeamV2(runtime.teamName, cwd);
-    if (snapshot) {
-      console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
-    }
-    return;
+  } catch (error) {
+    // A provider that exits before it reports started aborts the start; its error names a fixed code.
+    printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
+    throw error;
   }
 
-  // v1 fallback
-  const { startTeam, monitorTeam } = await import('../../team/runtime.js');
-  const runtime = await startTeam({
-    teamName: launchTeamName,
-    workerCount: effectiveWorkerCount,
-    agentTypes: parsed.agentTypes.slice(0, effectiveWorkerCount) as CliAgentType[],
-    tasks,
-    cwd,
-    newWindow: parsed.newWindow,
-  });
-
-  const uniqueTypesV1 = [...new Set(parsed.agentTypes)].join(',');
+  const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
+  const startupFailures = runtime.startupFailures ?? [];
+  const ok = startupFailures.length === 0;
+  if (!ok) process.exitCode = 1;
+  const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
 
   if (parsed.json) {
-    const snapshot = await monitorTeam(runtime.teamName, cwd, runtime.workerPaneIds);
     console.log(JSON.stringify({
       teamName: runtime.teamName,
       sessionName: runtime.sessionName,
-      workerCount: runtime.workerNames.length,
-      agentType: uniqueTypesV1,
-      tasks: snapshot ? {
-        total: snapshot.taskCounts.pending + snapshot.taskCounts.inProgress + snapshot.taskCounts.completed + snapshot.taskCounts.failed,
-        pending: snapshot.taskCounts.pending,
-        in_progress: snapshot.taskCounts.inProgress,
-        completed: snapshot.taskCounts.completed,
-        failed: snapshot.taskCounts.failed,
-      } : null,
+      instanceId: runtime.instanceId,
+      workerCount: runtime.config.worker_count,
+      agentType: uniqueTypes,
+      tasks: snapshot ? snapshot.tasks : null,
+      ok,
+      startupFailures,
     }));
+    return;
+  }
+
+  if (!ok) {
+    console.error(`Team start incomplete: ${runtime.teamName}`);
+    console.error(`tmux session: ${runtime.sessionName}`);
+    console.error(`instance id: ${runtime.instanceId}`);
+    console.error(`workers: ${runtime.config.worker_count}`);
+    console.error(`agent_type: ${uniqueTypes}`);
+    for (const failure of startupFailures) {
+      const claimError = failure.claimError ? ` claim_error=${failure.claimError}` : '';
+      const providerError = failure.providerError ? ` provider_error=${failure.providerError}` : '';
+      console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}${providerError}`);
+    }
+    printProviderErrorHints(startupFailures.map(failure => failure.providerError));
+    if (startupFailures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
+      console.error(
+        'Claude Code has first-run screens that omc team does not answer for you. '
+        + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
+        + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+        + 'exit Claude Code, then run omc team again.',
+      );
+    }
     return;
   }
 
   console.log(`Team started: ${runtime.teamName}`);
   console.log(`tmux session: ${runtime.sessionName}`);
-  console.log(`workers: ${runtime.workerNames.length}`);
-  console.log(`agent_type: ${uniqueTypesV1}`);
-
-  const snapshot = await monitorTeam(runtime.teamName, cwd, runtime.workerPaneIds);
+  console.log(`instance id: ${runtime.instanceId}`);
+  console.log(`workers: ${runtime.config.worker_count}`);
+  console.log(`agent_type: ${uniqueTypes}`);
   if (snapshot) {
-    console.log(`tasks: total=${snapshot.taskCounts.pending + snapshot.taskCounts.inProgress + snapshot.taskCounts.completed + snapshot.taskCounts.failed} pending=${snapshot.taskCounts.pending} in_progress=${snapshot.taskCounts.inProgress} completed=${snapshot.taskCounts.completed} failed=${snapshot.taskCounts.failed}`);
+    console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
   }
 }
 
@@ -801,7 +912,7 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     const latestLeaderNudge = (await readTeamEventsByType(teamName, 'team_leader_nudge', cwd)).at(-1);
     const { readTeamConfig } = await import('../../team/monitor.js');
     const config = await readTeamConfig(teamName, cwd);
-    console.log(`team=${snapshot.teamName} phase=${snapshot.phase}`);
+    console.log(`team=${snapshot.teamName} instance_id=${config?.instance_id ?? 'n/a'} phase=${snapshot.phase}`);
     console.log(`workspace_mode=${config?.workspace_mode ?? 'single'} worktree_mode=${config?.worktree_mode ?? 'disabled'} team_state_root=${config?.team_state_root ?? 'n/a'}`);
     console.log(`workers: total=${snapshot.workers.length}`);
     for (const worker of config?.workers ?? []) {
@@ -818,7 +929,7 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     return;
   }
 
-  // v1 fallback
+  // Legacy status observation is read-only; startup and destruction are v2-only.
   const { monitorTeam } = await import('../../team/runtime.js');
   const snapshot = await monitorTeam(teamName, cwd, []);
   if (!snapshot) {
@@ -834,17 +945,42 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function handleTeamShutdown(teamName: string, cwd: string, force: boolean): Promise<void> {
-  const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
-  if (isRuntimeV2Enabled()) {
-    const { shutdownTeamV2 } = await import('../../team/runtime-v2.js');
-    await shutdownTeamV2(teamName, cwd, { force });
-    console.log(`Team shutdown complete: ${teamName}`);
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const { shutdownTeamV2, cleanupStaleReservations } = await import('../../team/runtime-v2.js');
+  
+  // Attempt to clean up any stale reservations from dead processes first
+  try {
+    await cleanupStaleReservations(teamName, cwd);
+  } catch (error) {
+    // Best-effort cleanup; proceed with shutdown attempt
+  }
+  
+  const config = await readTeamConfig(teamName, cwd);
+  
+  // If team doesn't exist, report cleanly without error (like team status)
+  if (!config) {
+    console.log(`No team state found for ${teamName}`);
     return;
   }
-
-  // v1 fallback
-  const { shutdownTeam } = await import('../../team/runtime.js');
-  await shutdownTeam(teamName, `omc-team-${teamName}`, cwd);
+  
+  const instanceId = config.instance_id;
+  if (!instanceId || !isValidTeamInstanceId(instanceId)) {
+    // Team exists but has no valid instance ID - this shouldn't happen in normal operation
+    console.log(`Team ${teamName} has no valid instance ID; no shutdown needed`);
+    return;
+  }
+  
+  const shutdown = await shutdownTeamV2(teamName, cwd, {
+    instanceId,
+    force,
+    timeoutMs: force ? 0 : 30_000,
+  });
+  if (shutdown.outcome !== 'cleaned') {
+    const detail = shutdown.outcome === 'preserved'
+      ? `${shutdown.reason}:${shutdown.workers.join(',')}`
+      : `${shutdown.reason}:${shutdown.detail}`;
+    throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}`);
+  }
   console.log(`Team shutdown complete: ${teamName}`);
 }
 
@@ -950,6 +1086,18 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
+  if (args.slice(1).some((arg) => arg === '--help' || arg === '-h')) {
+    console.log(TEAM_HELP.trim());
+    return;
+  }
+
+  if (RESERVED_TEAM_SUBCOMMANDS.has(subcommand)) {
+    console.error(`Unsupported team command "${subcommand}".`);
+    console.log(TEAM_HELP.trim());
+    process.exitCode = 1;
+    return;
+  }
+
   // omc team status <team-name>
   if (subcommand === 'status') {
     const name = args[1];
@@ -964,7 +1112,12 @@ export async function teamCommand(args: string[]): Promise<void> {
     const name = nameOrFlag[1]; // skip 'shutdown' itself
     if (!name) throw new Error('Usage: omc team shutdown <team-name> [--force]');
     const force = args.includes('--force');
-    await handleTeamShutdown(name, cwd, force);
+    try {
+      await handleTeamShutdown(name, cwd, force);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -977,7 +1130,9 @@ export async function teamCommand(args: string[]): Promise<void> {
     await handleTeamStart(parsed, cwd);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
-    console.log(TEAM_HELP.trim());
+    if (shouldPrintTeamHelpForError(error)) {
+      console.log(TEAM_HELP.trim());
+    }
     process.exitCode = 1;
   }
 }

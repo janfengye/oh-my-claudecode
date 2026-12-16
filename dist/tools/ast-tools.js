@@ -10,7 +10,7 @@ import { z } from "zod";
 import { readFileSync, readdirSync, statSync, writeFileSync } from "fs";
 import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
-import { getWorktreeRoot } from "../lib/worktree-paths.js";
+import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import { isToolPathRestricted } from "../lib/security-config.js";
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
@@ -22,7 +22,10 @@ import { isToolPathRestricted } from "../lib/security-config.js";
 // via NODE_PATH set in the bundle's startup banner.
 let sgModule = null;
 let sgLoadFailed = false;
-let sgLoadError = '';
+let sgLoadError = "";
+const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
+const AST_GREP_RECOVERY_GUIDANCE = `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
+    "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
 async function getSgModule() {
     if (sgLoadFailed) {
         return null;
@@ -30,7 +33,7 @@ async function getSgModule() {
     if (!sgModule) {
         try {
             // Use createRequire for CJS-style resolution (respects NODE_PATH)
-            const require = createRequire(import.meta.url || __filename || process.cwd() + '/');
+            const require = createRequire(import.meta.url || __filename || process.cwd() + "/");
             sgModule = require("@ast-grep/napi");
         }
         catch {
@@ -60,7 +63,14 @@ export function validateToolPath(inputPath) {
     if (!isToolPathRestricted()) {
         return resolved;
     }
-    const projectRoot = getWorktreeRoot() || process.cwd();
+    // Use the literal git toplevel (not the superproject-climbing getWorktreeRoot)
+    // so a tool inside a submodule stays confined to that submodule (#3349 / PR #3350).
+    const projectProbe = probeGitTopLevel(process.cwd());
+    if (projectProbe.status !== 'ok') {
+        throw new Error(`Path restricted: unable to verify the project root because the Git probe failed. ` +
+            `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
+    }
+    const projectRoot = projectProbe.root;
     const normalizedRoot = normalize(projectRoot);
     const normalizedPath = normalize(resolved);
     const rel = relative(normalizedRoot, normalizedPath);
@@ -96,7 +106,7 @@ function toLangEnum(sg, language) {
     };
     const lang = langMap[language];
     if (!lang) {
-        throw new Error(`Unsupported language: ${language}`);
+        throw new Error(`Unsupported language: ${language}. The loaded @ast-grep/napi runtime does not provide this language.\n${AST_GREP_RECOVERY_GUIDANCE}`);
     }
     return lang;
 }
@@ -283,7 +293,7 @@ Note: Patterns must be valid AST nodes for the language.`,
                     content: [
                         {
                             type: "text",
-                            text: `@ast-grep/napi is not available. Install it with: npm install -g @ast-grep/napi\nError: ${sgLoadError}`,
+                            text: `@ast-grep/napi is not available.\n${AST_GREP_RECOVERY_GUIDANCE}\nError: ${sgLoadError}`,
                         },
                     ],
                 };
@@ -299,6 +309,7 @@ Note: Patterns must be valid AST nodes for the language.`,
                     ],
                 };
             }
+            const lang = toLangEnum(sg, language);
             const results = [];
             let totalMatches = 0;
             for (const filePath of files) {
@@ -306,7 +317,7 @@ Note: Patterns must be valid AST nodes for the language.`,
                     break;
                 try {
                     const content = readFileSync(filePath, "utf-8");
-                    const root = sg.parse(toLangEnum(sg, language), content).root();
+                    const root = sg.parse(lang, content).root();
                     const matches = root.findAll(pattern);
                     for (const match of matches) {
                         if (totalMatches >= maxResults)
@@ -396,7 +407,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
                     content: [
                         {
                             type: "text",
-                            text: `@ast-grep/napi is not available. Install it with: npm install -g @ast-grep/napi\nError: ${sgLoadError}`,
+                            text: `@ast-grep/napi is not available.\n${AST_GREP_RECOVERY_GUIDANCE}\nError: ${sgLoadError}`,
                         },
                     ],
                 };
@@ -412,12 +423,17 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
                     ],
                 };
             }
+            const lang = toLangEnum(sg, language);
+            // getMultipleMatches() also returns no nodes for a name that the pattern
+            // does not capture with $$$; such a $$$NAME keeps the getMatch() lookup.
+            // A meta-variable is a whole node, so the $$$USD in price$$$USD is not one.
+            const multiCaptureNames = new Set(Array.from(pattern.matchAll(/(?<![\w$])\$\$\$([A-Z_][A-Z0-9_]*)(?![\w$])/g), (m) => m[1]));
             const changes = [];
             let totalReplacements = 0;
             for (const filePath of files) {
                 try {
                     const content = readFileSync(filePath, "utf-8");
-                    const root = sg.parse(toLangEnum(sg, language), content).root();
+                    const root = sg.parse(lang, content).root();
                     const matches = root.findAll(pattern);
                     if (matches.length === 0)
                         continue;
@@ -429,24 +445,24 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
                         const endOffset = range.end.index;
                         // Build replacement by substituting meta-variables
                         let finalReplacement = replacement;
-                        // Get all captured meta-variables
-                        // ast-grep captures are accessed via match.getMatch() or by variable name
-                        // For simplicity, we'll use a basic approach here
                         const matchedText = match.text();
-                        // Try to get named captures
                         try {
-                            // Replace meta-variables in the replacement string
-                            const metaVars = replacement.match(/\$\$?\$?[A-Z_][A-Z0-9_]*/g) || [];
-                            for (const metaVar of metaVars) {
-                                const varName = metaVar.replace(/^\$+/, "");
-                                const captured = match.getMatch(varName);
-                                if (captured) {
-                                    // Escape $ in captured text to prevent JS replacement patterns
-                                    // ($&, $', $`, $$) from being interpreted by replaceAll
-                                    const safeText = captured.text().replace(/\$/g, '$$$$');
-                                    finalReplacement = finalReplacement.replaceAll(metaVar, safeText);
+                            // One pass with a function replacer: captured code is inserted
+                            // as written ($&, $' and the like), is not scanned again, and
+                            // $A does not replace the start of $AB. A capture of the pattern
+                            // is inserted wherever the replacement names it, also next to
+                            // another one ($$$THEN$$$ELSE).
+                            finalReplacement = replacement.replace(/\$\$\$([A-Z_][A-Z0-9_]*)|\$\$?([A-Z_][A-Z0-9_]*)/g, (metaVar, multiName, singleName) => {
+                                if (multiName !== undefined && multiCaptureNames.has(multiName)) {
+                                    // getMatch() returns null for a $$$ capture: insert the
+                                    // source from its first node to its last, or nothing.
+                                    const nodes = match.getMultipleMatches(multiName);
+                                    if (nodes.length === 0)
+                                        return "";
+                                    return content.slice(nodes[0].range().start.index, nodes[nodes.length - 1].range().end.index);
                                 }
-                            }
+                                return match.getMatch(multiName ?? singleName)?.text() ?? metaVar;
+                            });
                         }
                         catch {
                             // If meta-variable extraction fails, use pattern as-is
@@ -459,10 +475,23 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
                             before: matchedText,
                         });
                     }
-                    // Sort edits in reverse order to apply from end to start
-                    edits.sort((a, b) => b.start - a.start);
+                    // findAll() also returns the matches inside a match (foo(1) in
+                    // foo(foo(1))), and their edits would change code that the outer
+                    // edit replaces. Keep the outer one, as ast-grep's rewrite does: an
+                    // edit that starts inside a kept edit is dropped. findAll() lists an
+                    // outer match first and the sort is stable, so in a + b + c the
+                    // outer sum is kept although a + b starts at the same place.
+                    edits.sort((a, b) => a.start - b.start);
+                    let keptEnd = 0;
+                    const keptEdits = edits.filter((edit) => {
+                        if (edit.start < keptEnd)
+                            return false;
+                        keptEnd = edit.end;
+                        return true;
+                    });
+                    // Apply the kept edits from end to start
                     let newContent = content;
-                    for (const edit of edits) {
+                    for (const edit of keptEdits.reverse()) {
                         const before = newContent.slice(edit.start, edit.end);
                         newContent =
                             newContent.slice(0, edit.start) +
@@ -531,4 +560,3 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
  * Get all AST tool definitions
  */
 export const astTools = [astGrepSearchTool, astGrepReplaceTool];
-//# sourceMappingURL=ast-tools.js.map

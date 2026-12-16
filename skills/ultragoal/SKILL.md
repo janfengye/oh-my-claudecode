@@ -28,6 +28,10 @@ Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from st
 
 <How_To_Use>
 
+On plugin-only installs where `omc` is not on `PATH`, replace the `omc` prefix in
+the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
+`node <plugin-root>/bin/oh-my-claudecode.js`.
+
 1. Create a plan from a brief:
    ```
    omc ultragoal create-goals --brief-file plan.md
@@ -42,12 +46,24 @@ Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from st
    The default mode is `aggregate` (one Claude `/goal` covers the run).
    Pass `--claude-goal-mode per-story` if you want each story to have its own `/goal`.
 
+   **Multi-repo workspaces / parallel sessions:** when several Claude sessions
+   in the same workspace need to run `/ultragoal` concurrently, pass either
+   `--plan-id <stable-id>` or `--auto-plan-id` so the plan is written to
+   `.omc/ultragoal/plans/{planId}/` instead of the shared single-plan path.
+   Without that flag, two sessions creating goals would clobber each other.
+   `--auto-plan-id` derives `{epochMs}-{slug}` from the brief title. Then thread
+   the same `--plan-id <id>` through every subsequent subcommand in that session.
+   Use `omc ultragoal list-plans` to enumerate available planIds when needed.
+
 2. Start (or resume) the next story:
    ```
-   omc ultragoal complete-goals
+   omc ultragoal complete-goals [<goal-id>]
    ```
-   This prints a model-facing handoff. The active Claude agent must read it and:
-   - Confirm/Set the active `/goal` condition in this session.
+   With no goal id, this preserves the default behavior of resuming the active story or starting the first pending story. With a goal id, OMC targets exactly that named eligible story (a pending story may be started out of order); it never falls through to another story. An active different story, unknown id, completed or review-blocked story, or failed story without `--retry-failed` is rejected without state mutation. An in-progress named story is resumed without changing its attempt. This prints a model-facing handoff. The active Claude agent must read it and:
+   - Set the native Claude `/goal` for this session — in standalone Claude Code neither the
+     shell nor the agent can do it, so ask the user to type `/goal <aggregate objective>` and
+     wait. `--claude-goal-json` (below) reconciles the ledger only and does not satisfy the
+     PreToolUse `/goal` guard, which blocks tool calls until it observes an active `/goal`.
    - Work the story.
    - When the story is complete (and for the final story, after the full quality gate), share back a snapshot of the active `/goal` state and call `checkpoint`.
 
@@ -79,6 +95,13 @@ Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from st
 
 <Important_Limitations>
 - The shell cannot invoke or mutate Claude Code `/goal` state. `omc ultragoal` only persists durable artifacts and prints instructions that the active Claude agent reads and acts on in-session.
-- Snapshots passed via `--claude-goal-json` are model-supplied proof of the active `/goal` state; OMC validates them for textual consistency with the plan's expected objective and ledger event, but it cannot independently observe Claude `/goal` state.
+- Snapshots passed via `--claude-goal-json` are model-supplied proof of the active `/goal` state; OMC validates them for textual consistency with the plan's expected objective and ledger event, but it cannot independently observe Claude `/goal` state. They do not satisfy the PreToolUse `/goal` guard, which requires an actual active `/goal` — a host-injected snapshot or the native `/goal` the user set in-session.
 - If the Claude `/goal` slash command is renamed or restructured, only the handoff wording needs to change; the reconciliation logic is name-agnostic.
 </Important_Limitations>
+
+## Parallel session caveats
+
+- **Multi-repo workspace anchor:** drop a `.omc-workspace` marker at the parent directory so multiple sessions across sub-repos share one `.omc/`. Resolution order: `OMC_STATE_DIR > .omc-workspace > git > cwd`. See `docs/REFERENCE.md`.
+- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts.
+- **Plan id (when applicable):** Two runs in the same workspace will conflict on shared plan artifacts. Use distinct session IDs (the hook payload session_id is already isolated per Claude Code session), or pass `--plan-id` to keep parallel ultragoal runs on separate ledgers.
+- **Parallel verdict:** supported (each session writes its own session-scoped state)

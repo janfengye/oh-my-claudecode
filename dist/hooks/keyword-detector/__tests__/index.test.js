@@ -156,6 +156,20 @@ Final draft.`);
             expect(result).not.toContain('ralph');
             expect(result).toContain('hello');
         });
+        it('should strip matching XML tags with attributes on the closing tag', () => {
+            const result = sanitizeForKeywordDetection('<pasted_content id="ab12">ralph</pasted_content id="ab12"> visible');
+            expect(result).not.toContain('ralph');
+            expect(result).toContain('visible');
+        });
+        it('should preserve a request after a malformed closing tag newline', () => {
+            const result = sanitizeForKeywordDetection('<pasted_content>reference</pasted_content\ndeslop this repo > report.txt');
+            expect(result).toContain('deslop');
+        });
+        it('should not scan across repeated malformed closing tags', { timeout: 5000 }, () => {
+            const closers = '</pasted_content '.repeat(64_000);
+            const result = sanitizeForKeywordDetection(`<pasted_content>anti-slop</pasted_content ${closers}`);
+            expect(result).toContain('anti-slop');
+        });
         it('should strip nested matching XML tags', () => {
             const result = sanitizeForKeywordDetection('<outer>some <inner>text</inner> ralph</outer> visible');
             expect(result).not.toContain('ralph');
@@ -237,6 +251,27 @@ Final draft.`);
                 const result = detectKeywordsWithType('ralph 와 ralplan 은 뭐야?');
                 expect(result).toEqual([]);
             });
+            it('should NOT detect Korean ralph banter as activation', () => {
+                const result = detectKeywordsWithType('너도 ralph라도 쥐어줘야해?ㅋㅋ');
+                expect(result).toEqual([]);
+            });
+            it('should still detect explicit ralph imperative activation', () => {
+                expect(detectKeywordsWithType('/ralph fix parser').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('run ralph on this issue').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('랄프 켜').find((r) => r.type === 'ralph')).toBeDefined();
+            });
+            it.each([
+                ['ralph: fix the cron.\nRead the workflow docs first.', 'ralph'],
+                ['/oh-my-claudecode:ralph fix the cron.\nRead the workflow docs first.', 'ralph'],
+                ['autopilot: lot 2.\nRead the docs first.', 'autopilot'],
+                ['ralplan: plan the lot.\nRead the docs first.', 'ralplan'],
+                ['ralph: fix M-4.\nSteps: red → green.', 'ralph'],
+            ])('should honor a leading direct invocation in %s', (prompt, type) => {
+                expect(detectKeywordsWithType(prompt).find((result) => result.type === type)).toBeDefined();
+            });
+            it('should suppress reference prose that mentions modes mid-sentence', () => {
+                expect(detectKeywordsWithType('The article compares ralph and autopilot workflows, and explains how they differ.')).toEqual([]);
+            });
             it('should NOT detect informational English questions about ralph', () => {
                 const result = detectKeywordsWithType('What is ralph and how do I use it?');
                 expect(result).toEqual([]);
@@ -259,9 +294,41 @@ Final draft.`);
                 const result = detectKeywordsWithType('ralplan とは？ 使い方を教えて');
                 expect(result).toEqual([]);
             });
+            it('should NOT detect Japanese "違いを教えて" difference questions', () => {
+                // "...の違いを教えて" (explain the difference) is informational, not an activation.
+                expect(detectKeywordsWithType('ディープサーチと普通の検索の違いを教えて').find((r) => r.type === 'deepsearch')).toBeUndefined();
+                expect(detectKeywordsWithType('ディープアナライズと分析の違いを教えて').find((r) => r.type === 'analyze')).toBeUndefined();
+                expect(detectKeywordsWithType('何が違うのか教えて').length).toBe(0);
+            });
+            it('Japanese "違い" with a work verb (修正) is NOT suppressed', () => {
+                // "違いを修正して" is a work request, not a difference question — must still fire.
+                const result = detectKeywordsWithType('コードレビューの違いを修正して');
+                expect(result.find((r) => r.type === 'code-review')).toBeDefined();
+            });
             it('should NOT detect informational Chinese questions about ralph', () => {
                 const result = detectKeywordsWithType('ralph 是什么？怎么用？');
                 expect(result).toEqual([]);
+            });
+            it('should NOT detect informational Thai prompts with English mode names', () => {
+                expect(detectKeywordsWithType('ทำไม autopilot มันชอบทำงานเองนะ')).toEqual([]);
+                expect(detectKeywordsWithType('ผมอยากเพิ่ม rule ให้ถามกลับเหมือน skill deep interview แต่ระบบเดิมก็ทำได้อยู่แล้วถูกมั้ย')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot คืออะไร ใช้งานยังไง')).toEqual([]);
+            });
+            it.each([
+                'autopilot: build me a todo app',
+                'autopilot: ทำเว็บเหมือน Trello',
+                'autopilot: แก้บั๊กเกี่ยวกับ auth',
+            ])('should detect explicit Thai-adjacent autopilot command "%s"', (prompt) => {
+                expect(detectKeywordsWithType(prompt).find((r) => r.type === 'autopilot')).toBeDefined();
+            });
+            it.each([
+                'build me a website เหมือน Airbnb',
+                'I want a dashboard เกี่ยวกับ sales',
+            ])('should detect Thai-adjacent autopilot creation alias "%s"', (prompt) => {
+                expect(detectKeywordsWithType(prompt).find((r) => r.type === 'autopilot')).toBeDefined();
+            });
+            it('should NOT detect colon-prefixed autopilot heading help question', () => {
+                expect(detectKeywordsWithType('autopilot: what is it and how do I use it?')).toEqual([]);
             });
             it('Korean informational prompt does not trigger keyword', () => {
                 // "알려줘" (tell me about) is informational
@@ -302,6 +369,20 @@ Final draft.`);
                 const ralphProblem = detectKeywordsWithType('investigate problem with ralph state');
                 expect(ralphProblem.find((r) => r.type === 'ralph')).toBeDefined();
             });
+            it('should detect later directive occurrence after earlier informational same keyword mention', () => {
+                const result = detectKeywordsWithType('The old docs call ralph deprecated. Please ralph and fix the flaky tests.');
+                expect(result).toEqual([
+                    expect.objectContaining({ type: 'ralph', keyword: 'ralph' }),
+                ]);
+            });
+            it('should NOT detect earlier informational ralph because a later quoted phrase says please ralph', () => {
+                const result = detectKeywordsWithType('The docs say ralph is triggered by the phrase "please ralph".');
+                expect(result.find((r) => r.type === 'ralph')).toBeUndefined();
+            });
+            it('should NOT detect earlier informational autopilot because a later quoted phrase says please autopilot', () => {
+                const result = detectKeywordsWithType('The docs say autopilot is triggered by the phrase "please autopilot".');
+                expect(result.find((r) => r.type === 'autopilot')).toBeUndefined();
+            });
             it('should NOT detect "don\'t stop" phrase', () => {
                 const result = detectKeywordsWithType("Don't stop until done");
                 const ralphMatch = result.find((r) => r.type === 'ralph');
@@ -316,6 +397,70 @@ Final draft.`);
                 const result = detectKeywordsWithType('Keep going until done');
                 const ralphMatch = result.find((r) => r.type === 'ralph');
                 expect(ralphMatch).toBeUndefined();
+            });
+            // Regression tests for #4551 regressions
+            it('should detect colon-invocation with execution verb even if followed by help-like text', () => {
+                // Issue 1: 'ralph: fix the bug.\nExplain the change.' must activate (not suppress as informational)
+                const result1 = detectKeywordsWithType('ralph: fix the bug.\nExplain the change.');
+                expect(result1.find((r) => r.type === 'ralph')).toBeDefined();
+                // Issue 1: 'autopilot: build an API.\nDescribe the endpoints.' must activate
+                const result2 = detectKeywordsWithType('autopilot: build an API.\nDescribe the endpoints.');
+                expect(result2.find((r) => r.type === 'autopilot')).toBeDefined();
+            });
+            it('should suppress leading invocations whose own line is a multilingual help request', () => {
+                expect(detectKeywordsWithType('ralph: 설명해줘')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: 알려줘')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: 解释一下')).toEqual([]);
+            });
+            it('should judge a bare prefix line by the next request line', () => {
+                expect(detectKeywordsWithType('ralph:\nExplain how this mode works')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot:\n如何使用')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot:\nbuild 사용법 알려줘')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot:\n사용법 페이지를 만들어줘').find((r) => r.type === 'autopilot')).toBeDefined();
+                expect(detectKeywordsWithType('ralph:\n使い方ページの誤字を修正して').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('ralph:\nfix the login bug').find((r) => r.type === 'ralph')).toBeDefined();
+            });
+            it('should keep multilingual help requests that mention a command word informational', () => {
+                expect(detectKeywordsWithType('autopilot: 如何使用 build 命令')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: build 사용법 알려줘')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: とは')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: what are the build options?')).toEqual([]);
+                expect(detectKeywordsWithType('ralph: what are the results of the last run?')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: what are the build options')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: how to use build and explain the results')).toEqual([]);
+                expect(detectKeywordsWithType('ralph: how do I use run and describe the results')).toEqual([]);
+                expect(detectKeywordsWithType('ralph: how to use run and describe the results')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: 解释如何修复登录问题')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: 说明一下如何使用 build')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: 請解釋修復登入問題的步驟')).toEqual([]);
+                expect(detectKeywordsWithType('autopilot: 请解释修复登录问题的步骤')).toEqual([]);
+            });
+            it('should keep a leading invocation actionable despite help-looking task text', () => {
+                expect(detectKeywordsWithType('ralph: fix 説明文の誤字').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('autopilot: build 사용법 페이지').find((r) => r.type === 'autopilot')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix 使い方ページの誤字').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix the login bug; あとはテストを実行して').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix the login bug; 결과 알려줘').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix the login bug; 変更内容を説明して').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix the login bug; 解释一下结果').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('autopilot: build a 说明 component').find((r) => r.type === 'autopilot')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix 说明文档中的拼写错误').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('autopilot: build a button labelled "教えて"').find((r) => r.type === 'autopilot')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: fix the "알려줘" button').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('autopilot: build a button labelled "how to use"').find((r) => r.type === 'autopilot')).toBeDefined();
+                expect(detectKeywordsWithType('ralph fix 説明文の誤字').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('autopilot build a 说明 component').find((r) => r.type === 'autopilot')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: update the explanation in README').find((r) => r.type === 'ralph')).toBeDefined();
+                expect(detectKeywordsWithType('ralph: remove the explanation section').find((r) => r.type === 'ralph')).toBeDefined();
+            });
+            it('should suppress colon-invocation with multilingual help queries', () => {
+                // Issue 2: Multilingual help queries with colon prefix should NOT activate
+                // Korean: "기능 알려줘" (tell me about the feature)
+                expect(detectKeywordsWithType('autopilot: 기능 알려줘')).toEqual([]);
+                // Japanese: "機能を説明して" (explain the feature)
+                expect(detectKeywordsWithType('ralph: 機能を説明して')).toEqual([]);
+                // Thai: "คืออะไร ใช้งานยังไง" (what is it, how to use it)
+                expect(detectKeywordsWithType('autopilot: คืออะไร ใช้งานยังไง')).toEqual([]);
             });
         });
         describe('autopilot keyword', () => {
@@ -344,10 +489,10 @@ Final draft.`);
                 const autopilotMatch = result.find((r) => r.type === 'autopilot');
                 expect(autopilotMatch).toBeDefined();
             });
-            it('should NOT detect "build me" phrase', () => {
-                const result = detectKeywordsWithType('build me a web app');
+            it('should detect documented "build me" autopilot alias', () => {
+                const result = detectKeywordsWithType('build me a website');
                 const autopilotMatch = result.find((r) => r.type === 'autopilot');
-                expect(autopilotMatch).toBeUndefined();
+                expect(autopilotMatch).toBeDefined();
             });
             it('should NOT detect "autonomous" keyword', () => {
                 const result = detectKeywordsWithType('Run in autonomous mode');
@@ -356,20 +501,14 @@ Final draft.`);
             });
         });
         describe('ultrawork keyword', () => {
-            it('should detect ultrawork keyword', () => {
-                const result = detectKeywordsWithType('Do ultrawork on this');
-                const ultraworkMatch = result.find((r) => r.type === 'ultrawork');
-                expect(ultraworkMatch).toBeDefined();
+            it('should NOT detect retired ultrawork keyword', () => {
+                expect(detectKeywordsWithType('Do ultrawork on this')).toEqual([]);
             });
-            it('should detect ulw abbreviation', () => {
-                const result = detectKeywordsWithType('ulw this code');
-                const ultraworkMatch = result.find((r) => r.type === 'ultrawork');
-                expect(ultraworkMatch).toBeDefined();
+            it('should NOT detect retired ulw abbreviation', () => {
+                expect(detectKeywordsWithType('ulw this code')).toEqual([]);
             });
             it('should NOT detect uw abbreviation', () => {
-                const result = detectKeywordsWithType('uw this code');
-                const ultraworkMatch = result.find((r) => r.type === 'ultrawork');
-                expect(ultraworkMatch).toBeUndefined();
+                expect(detectKeywordsWithType('uw this code')).toEqual([]);
             });
             it('should NOT detect deprecated pipeline phrases', () => {
                 const keywordResult = detectKeywordsWithType('agent pipeline the task and chain agents');
@@ -389,17 +528,30 @@ OMC Ultrawork = "특수부대 작전 반"
                 const result = detectKeywordsWithType('The article said "OMC Ultrawork", but why is the answer the same?');
                 expect(result).toEqual([]);
             });
+            it('should NOT detect Korean ultrawork/ralph relationship meta-question as activation', () => {
+                const result = detectKeywordsWithType('울트라워크랑 랄프는 무슨 관계야?');
+                expect(result).toEqual([]);
+            });
+            it('should NOT detect retired ultrawork imperative activation', () => {
+                expect(detectKeywordsWithType('start ultrawork on this issue')).toEqual([]);
+                expect(detectKeywordsWithType('울트라워크 돌려')).toEqual([]);
+            });
+            it('should preserve surviving ralph detection in mixed Korean retired-plus-imperative prompts', () => {
+                expect(detectKeywordsWithType('랄프랑 울트라워크는 무슨 관계야? 랄프 켜')).toEqual([
+                    expect.objectContaining({ type: 'ralph', keyword: '랄프' }),
+                ]);
+            });
             it('should NOT detect single-mode explanatory definitions followed by an unrelated question', () => {
                 const result = detectKeywordsWithType('OMC Ultrawork = "special ops". how much would it cost?');
                 expect(result).toEqual([]);
             });
-            it('should still detect explicit activation after a single-mode explanatory definition', () => {
+            it('should NOT detect retired activation after a single-mode explanatory definition', () => {
                 const result = detectKeywordsWithType('OMC Ultrawork = "special ops". then use ultrawork on issue #2474 in src/hooks/keyword-detector/index.ts');
-                expect(result.find((r) => r.type === 'ultrawork')).toBeDefined();
+                expect(result).toEqual([]);
             });
-            it('should still detect explicit activation after comparison text', () => {
-                const result = detectKeywordsWithType('Compare DeerFlow vs ultrawork, then use ultrawork on issue #2474 in src/hooks/keyword-detector/index.ts');
-                expect(result.find((r) => r.type === 'ultrawork')).toBeDefined();
+            it('should preserve surviving detection after retired comparison text', () => {
+                const result = detectKeywordsWithType('Compare DeerFlow vs ultrawork, then use ralph on issue #2474 in src/hooks/keyword-detector/index.ts');
+                expect(result.find((r) => r.type === 'ralph')).toBeDefined();
             });
             it('should NOT detect pasted skill transcript blocks as fresh activations', () => {
                 const result = detectKeywordsWithType(`Investigate why this pasted transcript branched sessions:
@@ -683,36 +835,26 @@ This article argues that fake popularity signals damage trust in open source.`;
             });
         });
         describe('ccg keyword', () => {
-            it('should detect "ccg" keyword', () => {
-                const result = detectKeywordsWithType('ccg this feature');
-                const ccgMatch = result.find((r) => r.type === 'ccg');
-                expect(ccgMatch).toBeDefined();
-                expect(ccgMatch?.keyword).toMatch(/ccg/i);
+            it('should NOT detect retired "ccg" keyword', () => {
+                expect(detectKeywordsWithType('ccg this feature')).toEqual([]);
             });
-            it('should detect "claude-codex-gemini" keyword', () => {
-                const result = detectKeywordsWithType('use claude-codex-gemini to build this');
-                const ccgMatch = result.find((r) => r.type === 'ccg');
-                expect(ccgMatch).toBeDefined();
+            it('should NOT detect retired "claude-codex-gemini" keyword', () => {
+                expect(detectKeywordsWithType('use claude-codex-gemini to build this')).toEqual([]);
             });
-            it('should detect CCG in uppercase', () => {
-                const result = detectKeywordsWithType('CCG add user profile page');
-                const ccgMatch = result.find((r) => r.type === 'ccg');
-                expect(ccgMatch).toBeDefined();
+            it('should NOT detect retired CCG in uppercase', () => {
+                expect(detectKeywordsWithType('CCG add user profile page')).toEqual([]);
             });
             it('should NOT detect ccg inside code block', () => {
                 const result = detectKeywordsWithType('```\nccg mode\n```');
-                const ccgMatch = result.find((r) => r.type === 'ccg');
-                expect(ccgMatch).toBeUndefined();
+                expect(result).toEqual([]);
             });
             it('should NOT detect ccg inside inline code', () => {
                 const result = detectKeywordsWithType('use `ccg` command');
-                const ccgMatch = result.find((r) => r.type === 'ccg');
-                expect(ccgMatch).toBeUndefined();
+                expect(result).toEqual([]);
             });
-            it('should detect ccg with other text around it', () => {
-                const result = detectKeywordsWithType('please ccg this full-stack feature');
-                const ccgMatch = result.find((r) => r.type === 'ccg');
-                expect(ccgMatch).toBeDefined();
+            it('should preserve surviving codex detection in a mixed retired ccg prompt', () => {
+                const result = detectKeywordsWithType('ccg ask codex to review this full-stack feature');
+                expect(result.find((r) => r.type === 'codex')).toBeDefined();
             });
         });
         describe('gemini keyword', () => {
@@ -742,6 +884,28 @@ This article argues that fake popularity signals damage trust in open source.`;
                 expect(geminiMatch).toBeUndefined();
             });
         });
+        describe('cursor keyword', () => {
+            it('should detect "ask cursor"', () => {
+                const result = detectKeywordsWithType('ask cursor to implement');
+                const cursorMatch = result.find((r) => r.type === 'cursor');
+                expect(cursorMatch).toBeDefined();
+            });
+            it('should detect "use cursor"', () => {
+                const result = detectKeywordsWithType('use cursor for edits');
+                const cursorMatch = result.find((r) => r.type === 'cursor');
+                expect(cursorMatch).toBeDefined();
+            });
+            it('should detect "delegate to cursor"', () => {
+                const result = detectKeywordsWithType('delegate to cursor');
+                const cursorMatch = result.find((r) => r.type === 'cursor');
+                expect(cursorMatch).toBeDefined();
+            });
+            it('should NOT detect bare cursor keyword', () => {
+                const result = detectKeywordsWithType('move the cursor there');
+                const cursorMatch = result.find((r) => r.type === 'cursor');
+                expect(cursorMatch).toBeUndefined();
+            });
+        });
         describe('sanitization false-positive prevention', () => {
             it('should NOT detect codex in URL', () => {
                 const result = detectKeywordsWithType('see https://example.com/gpt');
@@ -757,6 +921,82 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const result = detectKeywordsWithType('`ask codex`');
                 const codexMatch = result.find((r) => r.type === 'codex');
                 expect(codexMatch).toBeUndefined();
+            });
+        });
+        describe('quoted-span exemption (issue #3380)', () => {
+            it('should NOT detect autopilot inside a quoted example sentence', () => {
+                const text = 'Your last message contained "I thought if I told it to use autopilot, it would just continue..." — that\'s reported speech about a hypothetical.';
+                const result = detectKeywordsWithType(text);
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeUndefined();
+            });
+            it('should still detect autopilot when unquoted', () => {
+                const result = detectKeywordsWithType('use autopilot on this task');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeDefined();
+            });
+            it('should NOT detect ralph inside a quoted example sentence', () => {
+                const text = 'The docs give "run ralph on this" as an example of an activating phrase.';
+                const result = detectKeywordsWithType(text);
+                const ralphMatch = result.find((r) => r.type === 'ralph');
+                expect(ralphMatch).toBeUndefined();
+            });
+            it('should still detect ralph when quoted for emphasis alongside an execution directive', () => {
+                const result = detectKeywordsWithType('"ralph" fix the auth bug');
+                const ralphMatch = result.find((r) => r.type === 'ralph');
+                expect(ralphMatch).toBeDefined();
+            });
+            it('should still detect autopilot when quoted for emphasis alongside an execution directive', () => {
+                const result = detectKeywordsWithType('use "autopilot" to implement the login page');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeDefined();
+            });
+            it('should NOT detect the quoted keyword when an unrelated genuine command with a directive appears elsewhere in the same message', () => {
+                const result = detectKeywordsWithType('Docs say "use autopilot" as an example, but can you run ralph now to fix the deployment script?');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                const ralphMatch = result.find((r) => r.type === 'ralph');
+                expect(autopilotMatch).toBeUndefined();
+                expect(ralphMatch).toBeDefined();
+            });
+            it('should NOT detect autopilot when a bug-report prompt describes fixing the false positive itself', () => {
+                const result = detectKeywordsWithType('Please fix the detector: it activates when the user writes "use autopilot" in a bug report.');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeUndefined();
+            });
+            it('should NOT detect autopilot when asked to implement a regression test for the quoted phrase', () => {
+                const result = detectKeywordsWithType('Implement a regression test for the sentence "use autopilot" so it no longer activates.');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeUndefined();
+            });
+            it('should NOT detect ralph when asked to address a false positive describing the quoted phrase', () => {
+                const result = detectKeywordsWithType('Please address this false positive: "run ralph on this" should be treated as docs text.');
+                const ralphMatch = result.find((r) => r.type === 'ralph');
+                expect(ralphMatch).toBeUndefined();
+            });
+            it('should NOT detect autopilot when the execution directive is INSIDE the quoted text itself', () => {
+                const result = detectKeywordsWithType('The old ticket said "please fix autopilot" and closed without action.');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeUndefined();
+            });
+            it('should NOT detect autopilot for a narrated quote containing a directive, while still detecting an unrelated genuine command', () => {
+                const result = detectKeywordsWithType('The FAQ says "please fix autopilot" is a common typo people made in 2023. Separately, ralph the test suite until it passes.');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                const ralphMatch = result.find((r) => r.type === 'ralph');
+                expect(autopilotMatch).toBeUndefined();
+                expect(ralphMatch).toBeDefined();
+            });
+            it('should still detect ralph when the mode name alone is quoted for emphasis after an activation verb', () => {
+                const result = detectKeywordsWithType('run "ralph" on this issue');
+                const ralphMatch = result.find((r) => r.type === 'ralph');
+                expect(ralphMatch).toBeDefined();
+            });
+            it('should still detect autopilot when the mode name alone is quoted for emphasis after an activation verb', () => {
+                const result = detectKeywordsWithType('use "autopilot" on this task');
+                const autopilotMatch = result.find((r) => r.type === 'autopilot');
+                expect(autopilotMatch).toBeDefined();
+            });
+            it('should NOT detect retired ultrawork when the mode name alone is quoted after an activation verb', () => {
+                expect(detectKeywordsWithType('start "ultrawork" on this repo')).toEqual([]);
             });
         });
         describe('edge cases', () => {
@@ -817,9 +1057,9 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const result = getPrimaryKeyword('autopilot and ultrawork');
                 expect(result?.type).toBe('autopilot');
             });
-            it('should return ultrawork over ultrathink', () => {
+            it('should ignore retired ultrawork and return ultrathink', () => {
                 const result = getPrimaryKeyword('ultrawork and ultrathink');
-                expect(result?.type).toBe('ultrawork');
+                expect(result?.type).toBe('ultrathink');
             });
             it('should return code-review over ultrathink', () => {
                 const result = getPrimaryKeyword('code review and ultrathink');
@@ -847,14 +1087,14 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const result = getPrimaryKeyword('cancelomc ralph ultrawork');
                 expect(result?.type).toBe('cancel');
             });
-            it('should return ralph over ultrawork', () => {
+            it('should preserve ralph while ignoring retired ultrawork', () => {
                 const result = getPrimaryKeyword('ralph ulw fix errors');
                 expect(result?.type).toBe('ralph');
             });
             it('should detect all keywords even when multiple present', () => {
                 const result = detectKeywordsWithType('ulw ralph fix errors');
                 const types = result.map(r => r.type);
-                expect(types).toContain('ultrawork');
+                expect(types).not.toContain('ultrawork');
                 expect(types).toContain('ralph');
             });
         });
@@ -888,8 +1128,13 @@ This article argues that fake popularity signals damage trust in open source.`;
         it('should return single keyword in array', () => {
             expect(getAllKeywords('autopilot this')).toEqual(['autopilot']);
         });
+        it('drops code-editing modes when the prompt forbids implementation', () => {
+            expect(getAllKeywords('autopilot review this. Do not implement anything.')).toEqual([]);
+            expect(getAllKeywords('ralph audit auth, read-only review')).toEqual([]);
+            expect(getAllKeywords('/autopilot build it, no code changes yet')).toContain('autopilot');
+        });
         it('should return multiple non-conflicting keywords in priority order', () => {
-            expect(getAllKeywords('ulw ralph fix errors')).toEqual(['ralph', 'ultrawork']);
+            expect(getAllKeywords('ulw ralph fix errors')).toEqual(['ralph']);
         });
         it('should return cancel exclusively when present', () => {
             expect(getAllKeywords('cancelomc ralph ultrawork')).toEqual(['cancel']);
@@ -904,10 +1149,10 @@ This article argues that fake popularity signals damage trust in open source.`;
             const result = getAllKeywords('swarm 5 agents build this');
             expect(result).not.toContain('swarm');
         });
-        it('should return ralph with ultrawork (not mutually exclusive)', () => {
+        it('should preserve ralph while ignoring retired ultrawork', () => {
             const result = getAllKeywords('ralph ultrawork fix');
             expect(result).toContain('ralph');
-            expect(result).toContain('ultrawork');
+            expect(result).not.toContain('ultrawork');
         });
         it('should return ralph with codex', () => {
             const result = getAllKeywords('ralph ask gpt to review');
@@ -919,25 +1164,17 @@ This article argues that fake popularity signals damage trust in open source.`;
             expect(result).toContain('codex');
             expect(result).toContain('gemini');
         });
-        it('should return ccg when ccg keyword present', () => {
+        it('should not return retired ccg when ccg keyword is present', () => {
             const result = getAllKeywords('ccg add a user profile feature');
-            expect(result).toContain('ccg');
+            expect(result).not.toContain('ccg');
         });
-        it('should return ccg with higher priority than codex/gemini', () => {
+        it('should preserve codex while ignoring retired ccg', () => {
             const result = getAllKeywords('ccg ask codex to review');
-            const ccgIdx = result.indexOf('ccg');
-            const codexIdx = result.indexOf('codex');
-            expect(ccgIdx).toBeGreaterThanOrEqual(0);
-            expect(codexIdx).toBeGreaterThanOrEqual(0);
-            expect(ccgIdx).toBeLessThan(codexIdx);
+            expect(result).toEqual(['codex']);
         });
-        it('should return ralph before ccg in priority order', () => {
+        it('should preserve ralph while ignoring retired ccg', () => {
             const result = getAllKeywords('ralph ccg build the app');
-            const ralphIdx = result.indexOf('ralph');
-            const ccgIdx = result.indexOf('ccg');
-            expect(ralphIdx).toBeGreaterThanOrEqual(0);
-            expect(ccgIdx).toBeGreaterThanOrEqual(0);
-            expect(ralphIdx).toBeLessThan(ccgIdx);
+            expect(result).toEqual(['ralph']);
         });
         it('should not return ccg when cancel is present', () => {
             const result = getAllKeywords('cancelomc ccg build');
@@ -1195,13 +1432,13 @@ This article argues that fake popularity signals damage trust in open source.`;
             expect(result.gatedKeywords).toEqual([]);
         });
         it('should gate multiple execution keywords at once', () => {
-            const result = applyRalplanGate(['ralph', 'ultrawork'], 'ralph ultrawork fix it');
+            const result = applyRalplanGate(['ralph', 'autopilot'], 'ralph autopilot fix it');
             expect(result.gateApplied).toBe(true);
             expect(result.keywords).toContain('ralplan');
             expect(result.keywords).not.toContain('ralph');
-            expect(result.keywords).not.toContain('ultrawork');
+            expect(result.keywords).not.toContain('autopilot');
             expect(result.gatedKeywords).toContain('ralph');
-            expect(result.gatedKeywords).toContain('ultrawork');
+            expect(result.gatedKeywords).toContain('autopilot');
         });
         it('should not gate with force: escape hatch', () => {
             const result = applyRalplanGate(['ralph'], 'force: ralph fix this');
@@ -1471,10 +1708,8 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const match = result.find((r) => r.type === 'cancel');
                 expect(match).toBeUndefined();
             });
-            it('should detect "울트라워크" as ultrawork', () => {
-                const result = detectKeywordsWithType('울트라워크');
-                const match = result.find((r) => r.type === 'ultrawork');
-                expect(match).toBeDefined();
+            it('should NOT detect retired "울트라워크" as ultrawork', () => {
+                expect(detectKeywordsWithType('울트라워크')).toEqual([]);
             });
             it('should detect "랄플랜" as ralplan', () => {
                 const result = detectKeywordsWithType('랄플랜');
@@ -1586,10 +1821,8 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const match = result.find((r) => r.type === 'deep-interview');
                 expect(match).toBeDefined();
             });
-            it('should detect "씨씨지" as ccg', () => {
-                const result = detectKeywordsWithType('씨씨지');
-                const match = result.find((r) => r.type === 'ccg');
-                expect(match).toBeDefined();
+            it('should NOT detect retired "씨씨지" as ccg', () => {
+                expect(detectKeywordsWithType('씨씨지')).toEqual([]);
             });
             it('should detect "테스트퍼스트" as tdd', () => {
                 const result = detectKeywordsWithType('테스트퍼스트');
@@ -1600,6 +1833,148 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const result = detectKeywordsWithType('테스트 퍼스트');
                 const match = result.find((r) => r.type === 'tdd');
                 expect(match).toBeDefined();
+            });
+        });
+        describe('Japanese keyword detection (basic matching — KO parity)', () => {
+            it('should detect "コードレビュー" as code-review', () => {
+                const result = detectKeywordsWithType('コードレビューして');
+                const match = result.find((r) => r.type === 'code-review');
+                expect(match).toBeDefined();
+            });
+            it('should detect "コード レビュー" (spaced) as code-review', () => {
+                const result = detectKeywordsWithType('コード レビュー お願い');
+                const match = result.find((r) => r.type === 'code-review');
+                expect(match).toBeDefined();
+            });
+            it('should NOT detect "コードレビューアー募集" as code-review (reviewer false positive)', () => {
+                const result = detectKeywordsWithType('コードレビューアー募集');
+                const match = result.find((r) => r.type === 'code-review');
+                expect(match).toBeUndefined();
+            });
+            it('should detect "セキュリティレビュー" as security-review', () => {
+                const result = detectKeywordsWithType('セキュリティレビューして');
+                const match = result.find((r) => r.type === 'security-review');
+                expect(match).toBeDefined();
+            });
+            it('should detect "セキュリティーレビュー" (long vowel) as security-review', () => {
+                const result = detectKeywordsWithType('セキュリティーレビューして');
+                const match = result.find((r) => r.type === 'security-review');
+                expect(match).toBeDefined();
+            });
+            it('should NOT detect "セキュリティレビューアー募集" as security-review (reviewer false positive)', () => {
+                const result = detectKeywordsWithType('セキュリティレビューアー募集');
+                const match = result.find((r) => r.type === 'security-review');
+                expect(match).toBeUndefined();
+            });
+            it('should detect "ディープサーチ" as deepsearch', () => {
+                const result = detectKeywordsWithType('ディープサーチして');
+                const match = result.find((r) => r.type === 'deepsearch');
+                expect(match).toBeDefined();
+            });
+            it('should detect "ディープ サーチ" (spaced) as deepsearch', () => {
+                const result = detectKeywordsWithType('ディープ サーチ して');
+                const match = result.find((r) => r.type === 'deepsearch');
+                expect(match).toBeDefined();
+            });
+            it('should detect "ディープアナライズ" as analyze', () => {
+                const result = detectKeywordsWithType('ディープアナライズして');
+                const match = result.find((r) => r.type === 'analyze');
+                expect(match).toBeDefined();
+            });
+            it('should detect "ディープ アナライズ" (spaced) as analyze', () => {
+                const result = detectKeywordsWithType('ディープ アナライズ して');
+                const match = result.find((r) => r.type === 'analyze');
+                expect(match).toBeDefined();
+            });
+            it('should detect "ディープインタビュー" as deep-interview', () => {
+                const result = detectKeywordsWithType('ディープインタビューしたい');
+                const match = result.find((r) => r.type === 'deep-interview');
+                expect(match).toBeDefined();
+            });
+            it('should NOT detect retired "シーシージー" as ccg', () => {
+                expect(detectKeywordsWithType('シーシージーで実装して')).toEqual([]);
+            });
+            it('should detect "テストファースト" as tdd', () => {
+                const result = detectKeywordsWithType('テストファーストで実装して');
+                const match = result.find((r) => r.type === 'tdd');
+                expect(match).toBeDefined();
+            });
+            it('should detect "テスト ファースト" (spaced) as tdd (KO \\s? parity)', () => {
+                const result = detectKeywordsWithType('テスト ファースト で実装して');
+                const match = result.find((r) => r.type === 'tdd');
+                expect(match).toBeDefined();
+            });
+            it('should NOT trigger code-review for informational "コードレビューとは何ですか"', () => {
+                const result = detectKeywordsWithType('コードレビューとは何ですか');
+                const match = result.find((r) => r.type === 'code-review');
+                expect(match).toBeUndefined();
+            });
+            it('should NOT trigger tdd for informational "テストファーストの使い方を教えて"', () => {
+                const result = detectKeywordsWithType('テストファーストの使い方を教えて');
+                const match = result.find((r) => r.type === 'tdd');
+                expect(match).toBeUndefined();
+            });
+        });
+        describe('CJK file-path stripping (no false activation)', () => {
+            it('should NOT detect code-review for a Japanese file path "docs/コードレビュー.mdを読んで"', () => {
+                const result = detectKeywordsWithType('docs/コードレビュー.mdを読んで');
+                expect(result.find((r) => r.type === 'code-review')).toBeUndefined();
+            });
+            it('should NOT detect code-review for a leading-slash path "/docs/コードレビュー.md"', () => {
+                const result = detectKeywordsWithType('/docs/コードレビュー.md を確認して');
+                expect(result.find((r) => r.type === 'code-review')).toBeUndefined();
+            });
+            it('should NOT detect security-review for "src/セキュリティレビュー.ts"', () => {
+                const result = detectKeywordsWithType('src/セキュリティレビュー.ts を開いて');
+                expect(result.find((r) => r.type === 'security-review')).toBeUndefined();
+            });
+            it('should NOT detect deepsearch for "docs/ディープサーチ.md"', () => {
+                const result = detectKeywordsWithType('docs/ディープサーチ.md を読む');
+                expect(result.find((r) => r.type === 'deepsearch')).toBeUndefined();
+            });
+            it('should NOT detect analyze for "notes/ディープアナライズ.md"', () => {
+                const result = detectKeywordsWithType('notes/ディープアナライズ.md を見て');
+                expect(result.find((r) => r.type === 'analyze')).toBeUndefined();
+            });
+            it('control: bare "コードレビューして" (no path) STILL detects code-review', () => {
+                const result = detectKeywordsWithType('コードレビューして');
+                expect(result.find((r) => r.type === 'code-review')).toBeDefined();
+            });
+            it('control: bare "ディープアナライズして" (no path) STILL detects analyze', () => {
+                const result = detectKeywordsWithType('ディープアナライズして');
+                expect(result.find((r) => r.type === 'analyze')).toBeDefined();
+            });
+            // r3367755945: a no-space directive after a path must not be swallowed — the .ext
+            // anchor bounds the path at the file name, so the trailing alias still activates.
+            it('detects code-review for "src/auth.tsをコードレビューして" (directive after path)', () => {
+                const result = detectKeywordsWithType('src/auth.tsをコードレビューして');
+                expect(result.find((r) => r.type === 'code-review')).toBeDefined();
+            });
+            // A CJK-only, extensionless final segment is intentionally NOT treated as a path
+            // (the final segment must be `stem.ext` or ASCII-extensionless), so the alias fires.
+            it('detects code-review for "src/コードレビューして" (CJK extensionless, not a path)', () => {
+                const result = detectKeywordsWithType('src/コードレビューして');
+                expect(result.find((r) => r.type === 'code-review')).toBeDefined();
+            });
+            // Leading-slash / relative paths must also bound at the extension (parity with the
+            // runtime .mjs) — the directive after the path must still activate the alias.
+            it('detects code-review for "/src/auth.tsをコードレビューして" (leading-slash path)', () => {
+                const result = detectKeywordsWithType('/src/auth.tsをコードレビューして');
+                expect(result.find((r) => r.type === 'code-review')).toBeDefined();
+            });
+            it('detects analyze for "./lib/parser.tsをディープアナライズして" (relative path)', () => {
+                const result = detectKeywordsWithType('./lib/parser.tsをディープアナライズして');
+                expect(result.find((r) => r.type === 'analyze')).toBeDefined();
+            });
+            // Extensionless multi-segment paths are stripped (parity with the .mjs), so a keyword
+            // that is merely a directory name does not false-fire — for CJK aliases and ASCII alike.
+            it('does NOT detect code-review for "lib/コードレビュー/index を見て" (alias as a directory name)', () => {
+                const result = detectKeywordsWithType('lib/コードレビュー/index を見て');
+                expect(result.find((r) => r.type === 'code-review')).toBeUndefined();
+            });
+            it('does NOT detect ralph for "lib/ralph/index を見て" (keyword as a directory name)', () => {
+                const result = detectKeywordsWithType('lib/ralph/index を見て');
+                expect(result.find((r) => r.type === 'ralph')).toBeUndefined();
             });
         });
         describe('Regression — English keywords still work', () => {
@@ -1628,10 +2003,8 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const match = result.find((r) => r.type === 'cancel');
                 expect(match).toBeDefined();
             });
-            it('should detect "ultrawork mode" as ultrawork (unchanged)', () => {
-                const result = detectKeywordsWithType('ultrawork mode');
-                const match = result.find((r) => r.type === 'ultrawork');
-                expect(match).toBeDefined();
+            it('should NOT detect retired "ultrawork mode"', () => {
+                expect(detectKeywordsWithType('ultrawork mode')).toEqual([]);
             });
             it('should detect "code review this" as code-review (unchanged)', () => {
                 const result = detectKeywordsWithType('code review this');
@@ -1680,13 +2053,9 @@ This article argues that fake popularity signals damage trust in open source.`;
                 const result = getPrimaryKeyword('cancelomc 오토파일럿');
                 expect(result?.type).toBe('cancel');
             });
-            it('should return ralph first when "랄프 울트라워크"', () => {
+            it('should preserve ralph while ignoring retired "랄프 울트라워크"', () => {
                 const result = getAllKeywords('랄프 울트라워크');
-                expect(result).toContain('ralph');
-                expect(result).toContain('ultrawork');
-                const ralphIdx = result.indexOf('ralph');
-                const ultraworkIdx = result.indexOf('ultrawork');
-                expect(ralphIdx).toBeLessThan(ultraworkIdx);
+                expect(result).toEqual(['ralph']);
             });
             it('should detect both keywords for "오토파일럿 코드리뷰"', () => {
                 const result = detectKeywordsWithType('오토파일럿 코드리뷰');
@@ -1705,13 +2074,9 @@ This article argues that fake popularity signals damage trust in open source.`;
                 expect(result).toContain('autopilot');
                 expect(result).toContain('code-review');
             });
-            it('should detect both "랄프 ultrawork", ralph first', () => {
+            it('should preserve ralph while ignoring retired "랄프 ultrawork"', () => {
                 const result = getAllKeywords('랄프 ultrawork');
-                expect(result).toContain('ralph');
-                expect(result).toContain('ultrawork');
-                const ralphIdx = result.indexOf('ralph');
-                const ultraworkIdx = result.indexOf('ultrawork');
-                expect(ralphIdx).toBeLessThan(ultraworkIdx);
+                expect(result).toEqual(['ralph']);
             });
         });
         describe('getAllKeywords and getPrimaryKeyword with Korean', () => {
@@ -1721,12 +2086,120 @@ This article argues that fake popularity signals damage trust in open source.`;
             it('getPrimaryKeyword("오토파일럿")?.type should be "autopilot"', () => {
                 expect(getPrimaryKeyword('오토파일럿')?.type).toBe('autopilot');
             });
-            it('hasKeyword("울트라워크") should be true', () => {
-                expect(hasKeyword('울트라워크')).toBe(true);
+            it('hasKeyword("울트라워크") should be false for retired keyword', () => {
+                expect(hasKeyword('울트라워크')).toBe(false);
             });
             it('hasKeyword("오토파일럿") should be true', () => {
                 expect(hasKeyword('오토파일럿')).toBe(true);
             });
+        });
+    });
+    // Japanese full-width katakana variants mirror the existing Korean (Hangul)
+    // alternates in KEYWORD_PATTERNS exactly: raw match, no \b word boundary
+    // (ASCII-only), negative lookahead for the Ralph Lauren collision. Half-width
+    // katakana (ﾗﾙﾌ) is intentionally unsupported — full-width only, no NFKC.
+    describe('Japanese katakana triggers', () => {
+        it('should detect "ラルフ 起動" as ralph', () => {
+            const result = detectKeywordsWithType('ラルフ 起動');
+            const match = result.find((r) => r.type === 'ralph');
+            expect(match).toBeDefined();
+        });
+        it('should detect "オートパイロットで実装して" as autopilot', () => {
+            const result = detectKeywordsWithType('オートパイロットで実装して');
+            const match = result.find((r) => r.type === 'autopilot');
+            expect(match).toBeDefined();
+        });
+        it('should NOT detect retired "ウルトラワークで並列実行して" as ultrawork', () => {
+            expect(detectKeywordsWithType('ウルトラワークで並列実行して')).toEqual([]);
+        });
+        it('should detect "ウルトラシンクで設計して" as ultrathink', () => {
+            const result = detectKeywordsWithType('ウルトラシンクで設計して');
+            const match = result.find((r) => r.type === 'ultrathink');
+            expect(match).toBeDefined();
+        });
+        // ralplan routes through the explicit-invocation gate. A bare keyword at
+        // position 0 has an empty prefix, which counts as a direct invocation —
+        // identical to bare Korean "랄플랜" (see the Korean basic-matching block).
+        it('should detect bare "ラルプラン" as ralplan (parity with bare "랄플랜")', () => {
+            const result = detectKeywordsWithType('ラルプラン');
+            const match = result.find((r) => r.type === 'ralplan');
+            expect(match).toBeDefined();
+        });
+        it('should NOT detect "ラルフローレンのシャツ" as ralph (Ralph Lauren)', () => {
+            const result = detectKeywordsWithType('ラルフローレンのシャツ');
+            const match = result.find((r) => r.type === 'ralph');
+            expect(match).toBeUndefined();
+        });
+        it('should NOT detect "ラルフ・ローレンについて" as ralph (nakaguro Ralph Lauren)', () => {
+            const result = detectKeywordsWithType('ラルフ・ローレンについて');
+            const match = result.find((r) => r.type === 'ralph');
+            expect(match).toBeUndefined();
+        });
+        it('should NOT detect informational "ラルフ とは？ 使い方を教えて"', () => {
+            const result = detectKeywordsWithType('ラルフ とは？ 使い方を教えて');
+            expect(result).toEqual([]);
+        });
+        it.each([
+            ['ウルトラワークについて教えて', 'ultrawork'],
+            ['オートパイロットについて教えて', 'autopilot'],
+            ['ラルフについて教えて', 'ralph'],
+        ])('should NOT detect informational "%s" as %s', (prompt, type) => {
+            const result = detectKeywordsWithType(prompt);
+            expect(result.find((r) => r.type === type)).toBeUndefined();
+        });
+        it('should detect Japanese ralph execution request that asks for the result', () => {
+            const result = detectKeywordsWithType('ラルフを実行して結果を教えて');
+            expect(result.find((r) => r.type === 'ralph')).toBeDefined();
+        });
+        // Japanese diagnostic/complaint prompts must not fire execution modes,
+        // mirroring the Korean 자꾸/계속 suppression.
+        it('should NOT detect ralph for complaint "ラルフ、また失敗した"', () => {
+            const result = detectKeywordsWithType('ラルフ、また失敗した');
+            expect(result.find((r) => r.type === 'ralph')).toBeUndefined();
+        });
+        it('should NOT detect ralph for complaint "ラルフが何度も再実行されて困る"', () => {
+            const result = detectKeywordsWithType('ラルフが何度も再実行されて困る');
+            expect(result.find((r) => r.type === 'ralph')).toBeUndefined();
+        });
+        // Retired workflow names never activate, including in complaint prompts.
+        it('should not activate retired ultrawork for "ウルトラワークがループしてる"', () => {
+            expect(detectKeywordsWithType('ウルトラワークがループしてる')).toEqual([]);
+        });
+        // P2 removed for Korean parity — Korean does not suppress adverb-less complaints either.
+        // See follow-up: language-agnostic topic/subject-particle complaint pattern.
+        it('should now activate ralph for adverb-less "ラルフは失敗しやすい" (P2 removed, Korean parity)', () => {
+            const result = detectKeywordsWithType('ラルフは失敗しやすい');
+            expect(result.find((r) => r.type === 'ralph')).toBeDefined();
+        });
+        // Regression guard: legitimate activations must still fire.
+        it('should STILL detect ralph for "ラルフ 起動" (regression)', () => {
+            const result = detectKeywordsWithType('ラルフ 起動');
+            expect(result.find((r) => r.type === 'ralph')).toBeDefined();
+        });
+        it('should STILL detect ralph for "ラルフで認証バグを直して" (regression)', () => {
+            const result = detectKeywordsWithType('ラルフで認証バグを直して');
+            expect(result.find((r) => r.type === 'ralph')).toBeDefined();
+        });
+        // Work-request still activates (representative guard; the P2 escape was removed for Korean parity).
+        it('should STILL detect ralph for work-request "ラルフは無限ループ検出機能を実装して"', () => {
+            const result = detectKeywordsWithType('ラルフは無限ループ検出機能を実装して');
+            expect(result.find((r) => r.type === 'ralph')).toBeDefined();
+        });
+        // Half-width katakana is unsupported by design (full-width only, no NFKC).
+        it('should NOT detect half-width "ﾗﾙﾌ 起動" as ralph (unsupported boundary)', () => {
+            const result = detectKeywordsWithType('ﾗﾙﾌ 起動');
+            const match = result.find((r) => r.type === 'ralph');
+            expect(match).toBeUndefined();
+        });
+        it('should NOT detect "私たちのチームはリリースした" as team (common word)', () => {
+            const result = detectKeywordsWithType('私たちのチームはリリースした');
+            const match = result.find((r) => r.type === 'team');
+            expect(match).toBeUndefined();
+        });
+        it('should NOT detect "チームで作業" as team (common word)', () => {
+            const result = detectKeywordsWithType('チームで作業');
+            const match = result.find((r) => r.type === 'team');
+            expect(match).toBeUndefined();
         });
     });
     // -------------------------------------------------------------------------
@@ -1759,8 +2232,7 @@ This article argues that fake popularity signals damage trust in open source.`;
             expect(result.find((r) => r.type === 'autopilot')).toBeUndefined();
         });
         it('fenced code block containing /ultrawork does NOT detect ultrawork', () => {
-            const result = detectKeywordsWithType('```bash\n/ultrawork search codebase\n```');
-            expect(result.find((r) => r.type === 'ultrawork')).toBeUndefined();
+            expect(detectKeywordsWithType('```bash\n/ultrawork search codebase\n```')).toEqual([]);
         });
     });
     // -------------------------------------------------------------------------
@@ -1780,9 +2252,8 @@ This article argues that fake popularity signals damage trust in open source.`;
             const result = detectKeywordsWithType('/omc:autopilot implement feature');
             expect(result.find((r) => r.type === 'autopilot')).toBeDefined();
         });
-        it('/omc:ultrawork search codebase detects ultrawork', () => {
-            const result = detectKeywordsWithType('/omc:ultrawork search codebase');
-            expect(result.find((r) => r.type === 'ultrawork')).toBeDefined();
+        it('/omc:ultrawork search codebase does not detect retired ultrawork', () => {
+            expect(detectKeywordsWithType('/omc:ultrawork search codebase')).toEqual([]);
         });
         it('/ralph fix auth at message start detects ralph (explicit slash command)', () => {
             const result = detectKeywordsWithType('/ralph fix auth');
@@ -1792,9 +2263,36 @@ This article argues that fake popularity signals damage trust in open source.`;
             const result = detectKeywordsWithType('/autopilot ship the new feature end to end');
             expect(result.find((r) => r.type === 'autopilot')).toBeDefined();
         });
-        it('/ultrawork at message start detects ultrawork', () => {
-            const result = detectKeywordsWithType('/ultrawork investigate this report');
-            expect(result.find((r) => r.type === 'ultrawork')).toBeDefined();
+        it('/ultrawork at message start does not detect retired ultrawork', () => {
+            expect(detectKeywordsWithType('/ultrawork investigate this report')).toEqual([]);
+        });
+        it.each([
+            '/ultrawork build me an app',
+            '/ulw ask codex to review',
+            '/uw build me an app',
+            '/ccg build me an app',
+            '/claude-codex-gemini ask codex to review',
+            '/울트라워크 build me an app',
+            '/ウルトラワーク build me an app',
+            '/씨씨지 ask codex to review',
+            '/シーシージー build me an app',
+            '/omc:ultrawork build me an app',
+            '/oh-my-claudecode:ulw ask codex to review',
+            '/omc:ccg build me an app',
+            '/oh-my-claudecode:claude-codex-gemini ask codex to review',
+            '/omc:울트라워크 build me an app',
+            '/oh-my-claudecode:ウルトラワーク ask codex to review',
+            '/omc:씨씨지 build me an app',
+            '/oh-my-claudecode:シーシージー ask codex to review',
+            '/ultraqa build me an app',
+            '/omc:ultraqa ask codex to review',
+            '/omc-teams 1:cursor autopilot fix tests',
+        ])('passes retired slash command %s through without scanning active arguments', (prompt) => {
+            expect(detectKeywordsWithType(prompt)).toEqual([]);
+        });
+        it('preserves surviving detections for non-slash prompts containing retired names', () => {
+            expect(detectKeywordsWithType('ultrawork build me an app').find((r) => r.type === 'autopilot')).toBeDefined();
+            expect(detectKeywordsWithType('ccg ask codex to review').find((r) => r.type === 'codex')).toBeDefined();
         });
         it('/deep-interview at message start detects deep-interview', () => {
             const result = detectKeywordsWithType('/deep-interview about the architecture');
@@ -1849,6 +2347,18 @@ This article argues that fake popularity signals damage trust in open source.`;
             const result = parseExplicitWorkflowSlashInvocation('/self-improve');
             expect(result.skill).toBe('self-improve');
             expect(result.args).toBe('');
+        });
+        it('does not parse retired workflow invocations', () => {
+            expect(parseExplicitWorkflowSlashInvocation('/ultraqa run tests')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/oh-my-claudecode:ultraqa run tests')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/ultrawork investigate this report')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/ulw investigate this report')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/uw investigate this report')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/ccg review this')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/claude-codex-gemini review this')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/omc:ultrawork investigate this report')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/omc:ccg review this')).toBeNull();
+            expect(parseExplicitWorkflowSlashInvocation('/oh-my-claudecode:claude-codex-gemini review this')).toBeNull();
         });
         it('returns null for /ralph-logs/foo.txt (path lookahead prevents match)', () => {
             expect(parseExplicitWorkflowSlashInvocation('/ralph-logs/foo.txt')).toBeNull();

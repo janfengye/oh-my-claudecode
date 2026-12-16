@@ -8,7 +8,7 @@
 ## Purpose
 
 Hooks intercept Claude Code events to enable:
-- **Execution modes**: autopilot, ultrawork, ralph, ultrapilot, swarm, pipeline (mode-registry)
+- **Execution modes**: autopilot, ralph, ultrapilot, swarm, pipeline (mode-registry)
 - **Validation**: thinking blocks, empty messages, comments
 - **Recovery**: edit errors, session recovery, context window
 - **Enhancement**: rules injection, directory READMEs, notepad
@@ -28,11 +28,9 @@ Hooks intercept Claude Code events to enable:
 | Directory | Purpose | Trigger |
 |-----------|---------|---------|
 | `autopilot/` | Full autonomous execution | "autopilot", "build me" |
-| `ultrawork/` | Maximum parallel execution | "ulw", "ultrawork" |
-| `ralph/` | Persistence until verified | "ralph", "don't stop" |
+| `ralph/` | Persistence until verified | "ralph: <task>" |
 | `ultrapilot/` | Parallel autopilot with file ownership | "ultrapilot" |
 | `swarm/` | N coordinated agents with task claiming | "swarm N agents" |
-| `ultraqa/` | QA cycling until goal met | test failures |
 | `mode-registry/` | Tracks active execution mode  | internal |
 | `persistent-mode/` | Maintains mode state across sessions | internal |
 
@@ -82,6 +80,12 @@ Hooks intercept Claude Code events to enable:
 | `subagent-tracker/` | Tracks spawned sub-agents |
 | `session-end/` | Session termination handling |
 | `background-notification/` | Background task notifications |
+
+### Registry Infrastructure
+
+| Directory | Purpose |
+|-----------|---------|
+| `registry/` | Declarative hook registry + dispatcher shadow mode (#3707); design doc in `docs/design/ISSUE-3707-HOOK-REGISTRY-SHADOW.md` |
 
 ### Setup Hooks
 
@@ -167,16 +171,6 @@ export function createHook(config: HookConfig) {
 
 ### Common Patterns
 
-#### State Management
-
-```typescript
-import { readState, writeState } from '../features/state-manager';
-
-const state = readState('autopilot-state');
-state.phase = 'executing';
-writeState('autopilot-state', state);
-```
-
 #### Event Handling
 
 ```typescript
@@ -196,8 +190,6 @@ writeState('autopilot-state', state);
 ## Dependencies
 
 ### Internal
-- `features/state-manager/` for state persistence
-- `features/verification/` for verification protocol
 - `agents/` for spawning sub-agents
 
 ### External
@@ -237,11 +229,7 @@ return {
 **Mode priority** (checked after bypass, may inject continuation message):
 1. Ralph (explicit persistence loop)
 2. Autopilot (full orchestration)
-3. Ultrapilot (parallel workers)
-4. Swarm (coordinated agents)
-5. Pipeline (sequential stages)
-6. UltraQA (test cycling)
-7. Ultrawork (parallel execution)
+3. Ultrawork (parallel execution)
 
 **Session isolation**: Hooks only enforce for matching `session_id`. Stale states (>2 hours) are ignored.
 

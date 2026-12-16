@@ -68,7 +68,6 @@ describe("getVerbosity", () => {
 describe("isEventAllowedByVerbosity", () => {
   const sessionEvents: NotificationEvent[] = [
     "session-start",
-    "session-stop",
     "session-end",
     "session-idle",
   ];
@@ -76,10 +75,6 @@ describe("isEventAllowedByVerbosity", () => {
   describe("minimal", () => {
     it("allows session-start", () => {
       expect(isEventAllowedByVerbosity("minimal", "session-start")).toBe(true);
-    });
-
-    it("allows session-stop", () => {
-      expect(isEventAllowedByVerbosity("minimal", "session-stop")).toBe(true);
     });
 
     it("allows session-end", () => {
@@ -177,6 +172,26 @@ describe("getTmuxTailLines", () => {
     vi.stubEnv("OMC_NOTIFY_TMUX_TAIL_LINES", "0");
     const config: NotificationConfig = { ...baseConfig, tmuxTailLines: 22 };
     expect(getTmuxTailLines(config)).toBe(22);
+  });
+
+  it.each(["1e5", "30_000", "12abc", "2.5"])(
+    "ignores env value %j instead of keeping the digits before the first non-digit",
+    (value) => {
+      vi.stubEnv("OMC_NOTIFY_TMUX_TAIL_LINES", value);
+      const config: NotificationConfig = { ...baseConfig, tmuxTailLines: 22 };
+      expect(getTmuxTailLines(config)).toBe(22);
+    },
+  );
+
+  it("falls back for env integers outside the safe range", () => {
+    vi.stubEnv("OMC_NOTIFY_TMUX_TAIL_LINES", "9007199254740992");
+    const config: NotificationConfig = { ...baseConfig, tmuxTailLines: 22 };
+    expect(getTmuxTailLines(config)).toBe(22);
+  });
+
+  it("trims whitespace around a valid env value", () => {
+    vi.stubEnv("OMC_NOTIFY_TMUX_TAIL_LINES", " 40\n");
+    expect(getTmuxTailLines(baseConfig)).toBe(40);
   });
 
   it("falls back to default for invalid config values", () => {

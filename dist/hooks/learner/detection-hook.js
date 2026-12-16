@@ -5,6 +5,7 @@
  */
 import { detectExtractableMoment, shouldPromptExtraction, generateExtractionPrompt } from './detector.js';
 import { isLearnerEnabled } from './index.js';
+import { recordLearnerExtractionShadow } from './jev-shadow.js';
 const DEFAULT_CONFIG = {
     promptThreshold: 60,
     promptCooldown: 5,
@@ -27,6 +28,7 @@ function getSessionState(sessionId) {
 /**
  * Process assistant response for skill detection.
  * Returns prompt text if extraction should be suggested, null otherwise.
+ * @deprecated Not used by any OMC hook path; removed in the next major. See docs/MIGRATION.md.
  */
 export function processResponseForDetection(assistantMessage, userMessage, sessionId, config = {}) {
     const mergedConfig = { ...DEFAULT_CONFIG, ...config };
@@ -42,6 +44,10 @@ export function processResponseForDetection(assistantMessage, userMessage, sessi
     // Detect extractable moment
     const detection = detectExtractableMoment(assistantMessage, userMessage);
     state.lastDetection = detection;
+    // Jev advisory point "learner-extraction" (ticket 12): record the heuristic
+    // detection vs Jev's Noul in shadow mode. Fire-and-forget and twin-decided —
+    // the returned prompt below is unchanged with or without a Jev key.
+    void recordLearnerExtractionShadow(assistantMessage, userMessage).catch(() => { });
     // Check if we should prompt
     if (shouldPromptExtraction(detection, mergedConfig.promptThreshold)) {
         state.messagesSincePrompt = 0;
@@ -52,18 +58,21 @@ export function processResponseForDetection(assistantMessage, userMessage, sessi
 }
 /**
  * Get the last detection result for a session.
+ * @deprecated Not used by any OMC hook path; removed in the next major. See docs/MIGRATION.md.
  */
 export function getLastDetection(sessionId) {
     return sessionStates.get(sessionId)?.lastDetection || null;
 }
 /**
  * Clear detection state for a session.
+ * @deprecated Not used by any OMC hook path; removed in the next major. See docs/MIGRATION.md.
  */
 export function clearDetectionState(sessionId) {
     sessionStates.delete(sessionId);
 }
 /**
  * Get detection statistics for a session.
+ * @deprecated Not used by any OMC hook path; removed in the next major. See docs/MIGRATION.md.
  */
 export function getDetectionStats(sessionId) {
     const state = sessionStates.get(sessionId);
@@ -80,4 +89,3 @@ export function getDetectionStats(sessionId) {
         lastDetection: state.lastDetection,
     };
 }
-//# sourceMappingURL=detection-hook.js.map

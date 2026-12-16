@@ -1,4 +1,4 @@
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 const DEFAULT_REPO_URL = 'https://github.com/Yeachan-Heo/oh-my-claudecode';
 const CONVENTIONAL_RE = /^(?<type>[a-z]+)(?:\((?<scope>[^)]*)\))?:\s*(?<desc>.+)$/;
 function parseConventionalSubject(raw) {
@@ -14,8 +14,11 @@ function parseConventionalSubject(raw) {
 export function getLatestTag(options = {}) {
     const { cwd = process.cwd(), excludeTag, ref = 'HEAD' } = options;
     try {
-        const excludeArg = excludeTag ? ` --exclude ${JSON.stringify(excludeTag)}` : '';
-        return execSync(`git describe --tags --abbrev=0${excludeArg} ${JSON.stringify(ref)}`, {
+        const args = ['describe', '--tags', '--abbrev=0'];
+        if (excludeTag)
+            args.push('--exclude', excludeTag);
+        args.push('--', ref);
+        return execFileSync('git', args, {
             cwd,
             encoding: 'utf-8',
         }).trim();
@@ -196,10 +199,15 @@ export function generateChangelog(version, categories, prCount) {
 export function generateReleaseBody(version, changelog, contributors, prevTag, repoUrl = DEFAULT_REPO_URL) {
     let body = changelog;
     body += `\n### Install / Update\n\n`;
+    body += 'The npm CLI and the Claude Code marketplace/plugin are separate install tracks, not either/or replacements. Update whichever track you use; if you have both installed, update both. CLI-dependent skill paths such as `ask` and CLI-backed `team` require the `omc` CLI from the npm package.\n\n';
+    body += '**CLI / runtime:**\n\n';
     body += '```bash\n';
     body += `npm install -g oh-my-claude-sisyphus@${version}\n`;
     body += '```\n\n';
-    body += 'Or reinstall the plugin:\n```bash\nclaude /install-plugin oh-my-claudecode\n```\n';
+    body += '**Claude Code plugin:**\n\n';
+    body += '```text\n';
+    body += '/plugin marketplace update omc\n';
+    body += '```\n';
     if (prevTag) {
         body += `\n**Full Changelog**: ${repoUrl}/compare/${prevTag}...v${version}\n`;
     }
@@ -209,4 +217,52 @@ export function generateReleaseBody(version, changelog, contributors, prevTag, r
     }
     return body;
 }
-//# sourceMappingURL=release-generation.js.map
+// GitHub's heading-to-anchor rule: lowercase, drop punctuation, spaces become hyphens.
+function headingAnchor(heading) {
+    return heading.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-');
+}
+/**
+ * Stamps `## Unreleased: <title>` headings in the MIGRATION guide with the release version.
+ * Table-of-contents labels and `#unreleased-…` anchors in the same text follow; `anchors`
+ * lists every old and new anchor so other files can follow too.
+ */
+export function stampUnreleasedMigrationHeadings(content, version) {
+    const lines = content.split('\n');
+    const titles = new Set();
+    const anchors = [];
+    for (const line of lines) {
+        const heading = /^## Unreleased: (.+)$/.exec(line);
+        if (!heading)
+            continue;
+        titles.add(heading[1]);
+        anchors.push({
+            from: headingAnchor(`Unreleased: ${heading[1]}`),
+            to: headingAnchor(`v${version}: ${heading[1]}`),
+        });
+    }
+    // Only heading lines and table-of-contents lines carry the title. Matching them per line keeps
+    // a title that is a prefix of another ("Team Instance" vs "Team Instance Ownership") intact.
+    const stamped = lines.map((line) => {
+        const heading = /^## Unreleased: (.+)$/.exec(line);
+        if (heading)
+            return `## v${version}: ${heading[1]}`;
+        const toc = /^- \[Unreleased: (.+?)\]\(/.exec(line);
+        if (toc && titles.has(toc[1]))
+            return line.replace(`- [Unreleased: ${toc[1]}]`, () => `- [v${version}: ${toc[1]}]`);
+        return line;
+    }).join('\n');
+    return { content: rewriteAnchorLinks(stamped, anchors, '#'), anchors };
+}
+// Rewrites `<prefix><from>)` to `<prefix><to>)`. The closing parenthesis keeps each match exact,
+// so one anchor cannot match another that starts with it.
+function rewriteAnchorLinks(text, anchors, prefix) {
+    let updated = text;
+    for (const { from, to } of anchors) {
+        updated = updated.replaceAll(`${prefix}${from})`, `${prefix}${to})`);
+    }
+    return updated;
+}
+/** Rewrites `MIGRATION.md#<from>)` links in another file (e.g. docs/REFERENCE.md) to the stamped anchors. */
+export function rewriteMigrationLinks(reference, anchors) {
+    return rewriteAnchorLinks(reference, anchors, 'MIGRATION.md#');
+}

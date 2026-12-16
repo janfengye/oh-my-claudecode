@@ -15,7 +15,13 @@ export interface LspAggregationResult {
     errorCount: number;
     warningCount: number;
     filesChecked: number;
+    skippedFiles: Array<{
+        file: string;
+        reason: string;
+    }>;
+    installHints: string[];
 }
+export declare const LSP_DIAGNOSTICS_CONCURRENCY = 8;
 /**
  * Run LSP diagnostics on all TypeScript/JavaScript files in a directory
  * @param directory - Project directory to scan
@@ -23,4 +29,3 @@ export interface LspAggregationResult {
  * @returns Aggregated diagnostics from all files
  */
 export declare function runLspAggregatedDiagnostics(directory: string, extensions?: string[]): Promise<LspAggregationResult>;
-//# sourceMappingURL=lsp-aggregator.d.ts.map

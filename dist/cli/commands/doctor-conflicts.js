@@ -2,13 +2,34 @@
  * Conflict diagnostic command
  * Scans for and reports plugin coexistence issues.
  */
-import { readFileSync, existsSync, readdirSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { isOmcHook } from '../../installer/index.js';
+import { analyzeLegacyClaudeMd, decodeClaudeMdUtf8 } from '../../installer/claude-md-analysis.js';
+import { isClaudeMdEnabledInConfig } from '../../installer/claude-md-transaction.js';
 import { colors } from '../utils/formatting.js';
 import { getSkillsDir, listBuiltinSkillNames } from '../../features/builtin-skills/skills.js';
 import { inspectUnifiedMcpRegistrySync } from '../../installer/mcp-registry.js';
+import { findWorkspaceRoot, WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
+function hasActiveOmcPluginForDiagnostics() {
+    if (process.env.CLAUDE_PLUGIN_ROOT?.trim())
+        return true;
+    const settingsPath = join(getClaudeConfigDir(), 'settings.json');
+    if (!existsSync(settingsPath))
+        return false;
+    try {
+        const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+        for (const candidate of [settings.enabledPlugins, settings.plugins]) {
+            if (Array.isArray(candidate) && candidate.some((id) => typeof id === 'string' && id.toLowerCase().includes('oh-my-claudecode')))
+                return true;
+            if (candidate && typeof candidate === 'object' && Object.entries(candidate).some(([id, value]) => id.toLowerCase().includes('oh-my-claudecode') && value !== false))
+                return true;
+        }
+    }
+    catch { /* malformed settings are not proof of an active plugin */ }
+    return false;
+}
 /**
  * Collect hook entries from a single settings.json file.
  */
@@ -50,21 +71,21 @@ function collectHooksFromSettings(settingsPath) {
     return conflicts;
 }
 /**
- * Check for hook conflicts in both profile-level (~/.claude/settings.json)
- * and project-level (./.claude/settings.json).
- *
- * Claude Code settings precedence: project > profile > defaults.
- * We check both levels so the diagnostic is complete.
+ * Check for hook conflicts in profile settings (~/.claude/settings.json),
+ * project settings (./.claude/settings.json), and project-local settings
+ * (./.claude/settings.local.json).
  */
 export function checkHookConflicts() {
     const profileSettingsPath = join(getClaudeConfigDir(), 'settings.json');
     const projectSettingsPath = join(process.cwd(), '.claude', 'settings.json');
+    const localSettingsPath = join(process.cwd(), '.claude', 'settings.local.json');
     const profileHooks = collectHooksFromSettings(profileSettingsPath);
     const projectHooks = collectHooksFromSettings(projectSettingsPath);
-    // Deduplicate by event+command (same hook in both levels should appear once)
+    const localHooks = collectHooksFromSettings(localSettingsPath);
+    // Deduplicate by event+command (same hook in multiple files should appear once)
     const seen = new Set();
     const merged = [];
-    for (const hook of [...projectHooks, ...profileHooks]) {
+    for (const hook of [...localHooks, ...projectHooks, ...profileHooks]) {
         const key = `${hook.event}::${hook.command}`;
         if (!seen.has(key)) {
             seen.add(key);
@@ -73,108 +94,206 @@ export function checkHookConflicts() {
     }
     return merged;
 }
-/**
- * Check a single file for OMC markers.
- * Returns { hasMarkers, hasUserContent } or null on error.
- */
-function checkFileForOmcMarkers(filePath) {
-    if (!existsSync(filePath))
-        return null;
-    try {
-        const content = readFileSync(filePath, 'utf-8');
-        const hasStartMarker = content.includes('<!-- OMC:START -->');
-        const hasEndMarker = content.includes('<!-- OMC:END -->');
-        const hasMarkers = hasStartMarker && hasEndMarker;
-        let hasUserContent = false;
-        if (hasMarkers) {
-            const startIdx = content.indexOf('<!-- OMC:START -->');
-            const endIdx = content.indexOf('<!-- OMC:END -->');
-            const beforeMarker = content.substring(0, startIdx).trim();
-            const afterMarker = content.substring(endIdx + '<!-- OMC:END -->'.length).trim();
-            hasUserContent = beforeMarker.length > 0 || afterMarker.length > 0;
-        }
-        else {
-            hasUserContent = content.trim().length > 0;
-        }
-        return { hasMarkers, hasUserContent };
-    }
-    catch {
-        return null;
-    }
+function isWindowsUnsafePluginHookCommand(command) {
+    return command.includes('find-node.sh')
+        || command.includes('/bin/sh')
+        || /^sh\s/.test(command);
 }
 /**
- * Find companion CLAUDE-*.md files in the config directory.
- * These are files like CLAUDE-omc.md that users create as part of a
- * file-split pattern to keep OMC config separate from their own CLAUDE.md.
+ * Native Windows cannot execute plugin hooks that still route through sh/find-node.
+ * Detect stale cache manifests so doctor can point users at setup/update repair
+ * instead of reporting a generic hook conflict.
  */
-function findCompanionClaudeMdFiles(configDir) {
+export function checkWindowsUnsafePluginHooks() {
+    if (process.platform !== 'win32') {
+        return [];
+    }
+    const roots = [process.env.CLAUDE_PLUGIN_ROOT, ...readInstalledPluginRoots()]
+        .filter((root) => typeof root === 'string' && root.length > 0);
+    const seenRoots = new Set();
+    const unsafe = [];
+    for (const pluginRoot of roots) {
+        if (seenRoots.has(pluginRoot))
+            continue;
+        seenRoots.add(pluginRoot);
+        const hooksJsonPath = join(pluginRoot, 'hooks', 'hooks.json');
+        if (!existsSync(hooksJsonPath))
+            continue;
+        try {
+            const parsed = JSON.parse(readFileSync(hooksJsonPath, 'utf-8'));
+            for (const [event, groups] of Object.entries(parsed.hooks ?? {})) {
+                for (const group of groups) {
+                    for (const hook of group.hooks ?? []) {
+                        if (hook.type !== 'command' || typeof hook.command !== 'string')
+                            continue;
+                        const argText = Array.isArray(hook.args)
+                            ? hook.args.filter((item) => typeof item === 'string').join(' ')
+                            : '';
+                        const invocation = `${hook.command} ${argText}`.trim();
+                        if (isWindowsUnsafePluginHookCommand(invocation)) {
+                            unsafe.push({ pluginRoot, event, command: invocation });
+                        }
+                    }
+                }
+            }
+        }
+        catch {
+            // Ignore unreadable manifests; doctor should remain best-effort.
+        }
+    }
+    return unsafe;
+}
+function hasOutsideUserContent(content, outsideRanges, excludedRanges = []) {
+    for (const outside of outsideRanges) {
+        let remaining = [outside];
+        for (const excluded of excludedRanges) {
+            const next = [];
+            for (const range of remaining) {
+                if (excluded.end <= range.start || excluded.start >= range.end) {
+                    next.push(range);
+                    continue;
+                }
+                if (range.start < excluded.start)
+                    next.push({ start: range.start, end: excluded.start });
+                if (excluded.end < range.end)
+                    next.push({ start: excluded.end, end: range.end });
+            }
+            remaining = next;
+        }
+        if (remaining.some(range => content.slice(range.start, range.end).trim().length > 0))
+            return true;
+    }
+    return false;
+}
+function directClaudeMdReferences(content, configDir) {
+    const references = new Set();
+    for (const line of content.split(/\r?\n/)) {
+        if (/^@CLAUDE-[A-Za-z0-9][A-Za-z0-9_-]*\.md$/i.test(line)) {
+            references.add(join(configDir, line.slice(1)));
+        }
+    }
+    return [...references].sort();
+}
+function pathExistsWithoutFollowingSymlinks(filePath) {
+    try {
+        lstatSync(filePath);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function inspectClaudeMdFile(filePath, configDir, isMain) {
+    let stats;
+    try {
+        stats = lstatSync(filePath);
+    }
+    catch {
+        return {
+            status: { path: filePath, hasMarkers: false, hasUserContent: false, markerState: 'unreadable', exactLegacy: false, manualReview: false },
+            references: []
+        };
+    }
+    if (stats.isSymbolicLink()) {
+        return {
+            status: { path: filePath, hasMarkers: false, hasUserContent: false, markerState: 'symlink', exactLegacy: false, manualReview: false },
+            references: []
+        };
+    }
+    if (!stats.isFile()) {
+        return {
+            status: { path: filePath, hasMarkers: false, hasUserContent: false, markerState: 'unreadable', exactLegacy: false, manualReview: false },
+            references: []
+        };
+    }
+    let bytes;
+    try {
+        bytes = readFileSync(filePath);
+    }
+    catch {
+        return {
+            status: { path: filePath, hasMarkers: false, hasUserContent: false, markerState: 'unreadable', exactLegacy: false, manualReview: false },
+            references: []
+        };
+    }
+    let content;
+    try {
+        content = decodeClaudeMdUtf8(bytes, filePath);
+    }
+    catch {
+        return {
+            status: { path: filePath, hasMarkers: false, hasUserContent: false, markerState: 'invalid-utf8', exactLegacy: false, manualReview: false },
+            references: []
+        };
+    }
+    const analysis = analyzeLegacyClaudeMd(content);
+    const corrupt = analysis.markers.state === 'corrupt';
+    return {
+        status: {
+            path: filePath,
+            hasMarkers: analysis.markers.state === 'complete',
+            hasUserContent: corrupt
+                ? content.trim().length > 0
+                : hasOutsideUserContent(content, analysis.markers.outsideRanges, analysis.exactMatches),
+            markerState: analysis.markers.state,
+            exactLegacy: analysis.exactMatches.length > 0,
+            manualReview: corrupt || analysis.manualFindings.length > 0
+        },
+        references: isMain ? directClaudeMdReferences(content, configDir) : []
+    };
+}
+function genericClaudeMdFiles(configDir) {
     try {
         return readdirSync(configDir)
-            .filter(f => /^CLAUDE-.+\.md$/i.test(f))
-            .map(f => join(configDir, f));
+            .filter(name => /^CLAUDE-.+\.md$/i.test(name) && name.toLowerCase() !== 'claude-omc.md')
+            .sort()
+            .map(name => join(configDir, name));
     }
     catch {
         return [];
     }
 }
-/**
- * Check CLAUDE.md for OMC markers and user content.
- * Also checks companion files (CLAUDE-omc.md, etc.) for the file-split pattern
- * where users keep OMC config in a separate file.
- */
+/** Analyze main and companion CLAUDE files without following symlinks. */
 export function checkClaudeMdStatus() {
     const configDir = getClaudeConfigDir();
     const claudeMdPath = join(configDir, 'CLAUDE.md');
-    if (!existsSync(claudeMdPath)) {
-        return null;
+    const activePath = join(configDir, 'CLAUDE-omc.md');
+    const genericPaths = genericClaudeMdFiles(configDir);
+    const mainExists = pathExistsWithoutFollowingSymlinks(claudeMdPath);
+    const managementDisabled = !isClaudeMdEnabledInConfig(configDir);
+    if (!mainExists && !pathExistsWithoutFollowingSymlinks(activePath) && genericPaths.length === 0) {
+        // No guide on disk: stay silent unless the user deliberately opted out, so the opt-out stays visible.
+        return managementDisabled
+            ? { hasMarkers: false, hasUserContent: false, path: claudeMdPath, files: [], dirtyFiles: [], exactLegacyPaths: [], manualReviewPaths: [], managementDisabled }
+            : null;
     }
-    try {
-        // Check the main CLAUDE.md first
-        const mainResult = checkFileForOmcMarkers(claudeMdPath);
-        if (!mainResult)
-            return null;
-        if (mainResult.hasMarkers) {
-            return {
-                hasMarkers: true,
-                hasUserContent: mainResult.hasUserContent,
-                path: claudeMdPath
-            };
-        }
-        // No markers in main file - check companion files (file-split pattern)
-        const companions = findCompanionClaudeMdFiles(configDir);
-        for (const companionPath of companions) {
-            const companionResult = checkFileForOmcMarkers(companionPath);
-            if (companionResult?.hasMarkers) {
-                return {
-                    hasMarkers: true,
-                    hasUserContent: mainResult.hasUserContent,
-                    path: claudeMdPath,
-                    companionFile: companionPath
-                };
-            }
-        }
-        // No markers in main or companions - check if CLAUDE.md references a companion
-        const content = readFileSync(claudeMdPath, 'utf-8');
-        const companionRefPattern = /CLAUDE-[^\s)]+\.md/i;
-        const refMatch = content.match(companionRefPattern);
-        if (refMatch) {
-            // CLAUDE.md references a companion file but it doesn't have markers yet
-            return {
-                hasMarkers: false,
-                hasUserContent: mainResult.hasUserContent,
-                path: claudeMdPath,
-                companionFile: join(configDir, refMatch[0])
-            };
-        }
-        return {
-            hasMarkers: false,
-            hasUserContent: mainResult.hasUserContent,
-            path: claudeMdPath
-        };
+    const main = mainExists ? inspectClaudeMdFile(claudeMdPath, configDir, true) : null;
+    const candidatePaths = [...(mainExists ? [claudeMdPath] : []), activePath, ...(main?.references ?? []), ...genericPaths];
+    const seen = new Set();
+    const files = [];
+    for (const filePath of candidatePaths) {
+        if (seen.has(filePath))
+            continue;
+        seen.add(filePath);
+        if (filePath !== claudeMdPath && !pathExistsWithoutFollowingSymlinks(filePath))
+            continue;
+        files.push(filePath === claudeMdPath ? main.status : inspectClaudeMdFile(filePath, configDir, false).status);
     }
-    catch (_error) {
-        return null;
-    }
+    const markerFile = files.find(file => file.hasMarkers);
+    const companionFile = markerFile
+        ? markerFile.path === claudeMdPath ? undefined : markerFile.path
+        : main?.references[0];
+    return {
+        hasMarkers: markerFile !== undefined,
+        hasUserContent: files.some(file => file.hasUserContent),
+        path: claudeMdPath,
+        companionFile,
+        files,
+        dirtyFiles: files.filter(file => file.hasUserContent).map(file => file.path),
+        exactLegacyPaths: files.filter(file => file.exactLegacy).map(file => file.path),
+        manualReviewPaths: files.filter(file => file.manualReview || file.markerState === 'symlink' || file.markerState === 'unreadable' || file.markerState === 'invalid-utf8').map(file => file.path),
+        managementDisabled
+    };
 }
 /**
  * Check environment flags that affect OMC behavior
@@ -183,11 +302,11 @@ export function checkEnvFlags() {
     const disableOmc = process.env.DISABLE_OMC === 'true' || process.env.DISABLE_OMC === '1';
     const skipHooks = [];
     if (process.env.OMC_SKIP_HOOKS) {
-        skipHooks.push(...process.env.OMC_SKIP_HOOKS.split(',').map(h => h.trim()));
+        skipHooks.push(...process.env.OMC_SKIP_HOOKS.split(',').map(h => h.trim()).filter(Boolean));
     }
     return { disableOmc, skipHooks };
 }
-const SETUP_FALLBACK_SKILL_NAMES = new Set(['omc-reference']);
+const SETUP_FALLBACK_SKILL_NAMES = new Set(['omc-reference', 'wiki']);
 function parseSemverLikeVersion(version) {
     if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
         return null;
@@ -286,10 +405,10 @@ function isSupportedSetupFallbackSkill(legacySkillsDir, entry, baseName) {
     if (!SETUP_FALLBACK_SKILL_NAMES.has(baseName)) {
         return false;
     }
-    // scripts/setup-claude-md.sh intentionally syncs the raw bundled
-    // skills/omc-reference/SKILL.md file into ~/.claude/skills/omc-reference/SKILL.md
-    // as a Claude CLI fallback. Suppress only that exact, unmodified sync so real
-    // legacy collisions and user-edited omc-reference copies still surface.
+    // setup-claude-md.sh may sync the raw bundled wiki skill as a CLI fallback.
+    // Keep the retired omc-reference fallback for already-installed 4.x upgrades.
+    // Suppress only an exact byte-for-byte copy so real legacy collisions and
+    // user-edited fallback copies still surface, even with the plugin active.
     if (entry.toLowerCase() !== baseName) {
         return false;
     }
@@ -298,8 +417,36 @@ function isSupportedSetupFallbackSkill(legacySkillsDir, entry, baseName) {
         return false;
     }
     try {
-        const installedContent = readFileSync(installedSkillPath, 'utf-8');
+        const installedContent = readFileSync(installedSkillPath);
         return getSetupFallbackCanonicalSkillPaths(baseName).some(canonicalSkillPath => (existsSync(canonicalSkillPath)
+            && installedContent.equals(readFileSync(canonicalSkillPath))));
+    }
+    catch {
+        return false;
+    }
+}
+const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
+function isVerifiedStandaloneManagedSkill(legacySkillsDir, entry, baseName) {
+    if (hasActiveOmcPluginForDiagnostics()) {
+        return false;
+    }
+    if (entry.toLowerCase().endsWith('.md')) {
+        return false;
+    }
+    const skillDir = join(legacySkillsDir, entry);
+    const markerPath = join(skillDir, OMC_MANAGED_SKILL_MARKER);
+    const installedSkillPath = join(skillDir, 'SKILL.md');
+    if (!existsSync(markerPath) || !existsSync(installedSkillPath)) {
+        return false;
+    }
+    const canonicalNames = new Set([baseName]);
+    if (baseName.startsWith('omc-')) {
+        canonicalNames.add(baseName.slice('omc-'.length));
+    }
+    const canonicalPaths = Array.from(canonicalNames).flatMap((name) => getSetupFallbackCanonicalSkillPaths(name));
+    try {
+        const installedContent = readFileSync(installedSkillPath, 'utf-8');
+        return canonicalPaths.some((canonicalSkillPath) => (existsSync(canonicalSkillPath)
             && installedContent === readFileSync(canonicalSkillPath, 'utf-8')));
     }
     catch {
@@ -323,6 +470,9 @@ export function checkLegacySkills() {
             // Match .md files or directories whose name collides with a plugin skill
             const baseName = entry.replace(/\.md$/i, '').toLowerCase();
             if (pluginSkillNames.has(baseName)) {
+                if (isVerifiedStandaloneManagedSkill(legacySkillsDir, entry, baseName)) {
+                    continue;
+                }
                 if (isSupportedSetupFallbackSkill(legacySkillsDir, entry, baseName)) {
                     continue;
                 }
@@ -366,15 +516,19 @@ export function checkConfigIssues() {
             'configVersion',
             'taskTool',
             'taskToolConfig',
-            'defaultExecutionMode',
+            // 'defaultExecutionMode' intentionally NOT known: ultrawork and the
+            // generic execution-mode routing were removed in 5.0.0 and no runtime
+            // reads this key. A persisted value is stale and should surface here.
             'bashHistory',
             'agentTiers',
             'setupCompleted',
             'setupVersion',
+            'pendingLegacyMigration',
             'stopHookCallbacks',
             'notifications',
             'notificationProfiles',
             'hudEnabled',
+            'claudeMdEnabled',
             'autoUpgradePrompt',
             'nodeBinary',
             // Direct config readers / writers outside OMCConfig
@@ -396,6 +550,24 @@ export function checkConfigIssues() {
     return { unknownFields };
 }
 /**
+ * Check for .omc-workspace marker presence and OMC_STATE_DIR precedence.
+ *
+ * Reports:
+ *  - Whether a .omc-workspace marker was found (and where).
+ *  - Whether OMC_STATE_DIR is set.
+ *  - When both are set, emits a precedenceConflict flag (OMC_STATE_DIR wins per
+ *    the resolution-order principle: OMC_STATE_DIR > .omc-workspace > git > cwd).
+ */
+export function checkWorkspaceMarker() {
+    const markerRoot = findWorkspaceRoot();
+    const stateDirEnvValue = process.env.OMC_STATE_DIR && process.env.OMC_STATE_DIR.trim()
+        ? process.env.OMC_STATE_DIR.trim()
+        : null;
+    const stateDirEnvSet = stateDirEnvValue !== null;
+    const precedenceConflict = stateDirEnvSet && markerRoot !== null;
+    return { markerRoot, stateDirEnvSet, stateDirEnvValue, precedenceConflict };
+}
+/**
  * Run complete conflict check
  */
 export function runConflictCheck() {
@@ -404,25 +576,32 @@ export function runConflictCheck() {
     const legacySkills = checkLegacySkills();
     const envFlags = checkEnvFlags();
     const configIssues = checkConfigIssues();
+    const windowsUnsafePluginHooks = checkWindowsUnsafePluginHooks();
     const mcpRegistrySync = inspectUnifiedMcpRegistrySync();
+    const workspaceMarker = checkWorkspaceMarker();
     // Determine if there are actual conflicts
     const hasConflicts = hookConflicts.some(h => !h.isOmc) || // Non-OMC hooks present
         legacySkills.length > 0 || // Legacy skills colliding with plugin
         envFlags.disableOmc || // OMC is disabled
         envFlags.skipHooks.length > 0 || // Hooks are being skipped
         configIssues.unknownFields.length > 0 || // Unknown config fields
+        windowsUnsafePluginHooks.length > 0 || // Stale plugin hooks still use sh/find-node on Windows
         mcpRegistrySync.claudeMissing.length > 0 ||
         mcpRegistrySync.claudeMismatched.length > 0 ||
         mcpRegistrySync.codexMissing.length > 0 ||
-        mcpRegistrySync.codexMismatched.length > 0;
+        mcpRegistrySync.codexMismatched.length > 0 ||
+        (claudeMdStatus !== null && (claudeMdStatus.exactLegacyPaths.length > 0 || claudeMdStatus.manualReviewPaths.length > 0));
     // Note: Missing OMC markers is informational (normal for fresh install), not a conflict
+    // Note: workspaceMarker.precedenceConflict is a WARN, not a hard conflict
     return {
         hookConflicts,
         claudeMdStatus,
         legacySkills,
         envFlags,
         configIssues,
+        windowsUnsafePluginHooks,
         mcpRegistrySync,
+        workspaceMarker,
         hasConflicts
     };
 }
@@ -460,6 +639,9 @@ export function formatReport(report, json) {
         lines.push(colors.bold('📄 CLAUDE.md Status'));
         lines.push('');
         if (report.claudeMdStatus.hasMarkers) {
+            if (report.claudeMdStatus.managementDisabled) {
+                lines.push(`  ${colors.blue('ℹ')} Global CLAUDE.md management is disabled (claudeMdEnabled is false in .omc-config.json)`);
+            }
             if (report.claudeMdStatus.companionFile) {
                 lines.push(`  ${colors.green('✓')} OMC markers found in companion file`);
                 lines.push(`    ${colors.gray(`Companion: ${report.claudeMdStatus.companionFile}`)}`);
@@ -467,18 +649,34 @@ export function formatReport(report, json) {
             else {
                 lines.push(`  ${colors.green('✓')} OMC markers present`);
             }
-            if (report.claudeMdStatus.hasUserContent) {
-                lines.push(`  ${colors.green('✓')} User content preserved outside markers`);
+            if (report.claudeMdStatus.dirtyFiles.length > 0) {
+                lines.push(`  ${colors.green('✓')} User content outside managed ranges: ${report.claudeMdStatus.dirtyFiles.join(', ')}`);
             }
+        }
+        else if (report.claudeMdStatus.managementDisabled) {
+            lines.push(`  ${colors.blue('ℹ')} No OMC markers found (claudeMdEnabled is false in .omc-config.json; OMC does not manage CLAUDE.md)`);
         }
         else {
             lines.push(`  ${colors.yellow('⚠')} No OMC markers found`);
-            lines.push(`    ${colors.gray('Run /oh-my-claudecode:omc-setup to add markers')}`);
-            if (report.claudeMdStatus.hasUserContent) {
-                lines.push(`  ${colors.blue('ℹ')} User content present - will be preserved`);
+            lines.push(`    ${colors.gray('Run /oh-my-claudecode:omc-setup to add markers to the selected guide')}`);
+            if (report.claudeMdStatus.dirtyFiles.length > 0) {
+                lines.push(`  ${colors.blue('ℹ')} User content present: ${report.claudeMdStatus.dirtyFiles.join(', ')}`);
             }
         }
         lines.push(`  ${colors.gray(`Path: ${report.claudeMdStatus.path}`)}`);
+        if (report.claudeMdStatus.exactLegacyPaths.length > 0) {
+            lines.push(`  ${colors.yellow('⚠')} Exact legacy guide content: ${report.claudeMdStatus.exactLegacyPaths.join(', ')}`);
+            if (report.claudeMdStatus.managementDisabled) {
+                lines.push(`    ${colors.gray('Setup cleanup is skipped while claudeMdEnabled is false: re-enable claudeMdEnabled in .omc-config.json, or remove the legacy content manually.')}`);
+            }
+            else {
+                lines.push(`    ${colors.gray('Run /oh-my-claudecode:omc-setup for coordinator-backed cleanup with a verified backup.')}`);
+            }
+        }
+        if (report.claudeMdStatus.manualReviewPaths.length > 0) {
+            lines.push(`  ${colors.yellow('⚠')} Inspection-only review required: ${report.claudeMdStatus.manualReviewPaths.join(', ')}`);
+            lines.push(`    ${colors.gray('Manual, corrupt, symlinked, unreadable, or invalid UTF-8 files are never deleted automatically.')}`);
+        }
         lines.push('');
     }
     else {
@@ -511,6 +709,18 @@ export function formatReport(report, json) {
             lines.push(`    - ${skill.name} ${colors.gray(`(${skill.path})`)}`);
         }
         lines.push(`    ${colors.gray('These legacy files shadow plugin skills. Remove them or rename to avoid conflicts.')}`);
+        lines.push('');
+    }
+    // Windows plugin hook portability
+    if (report.windowsUnsafePluginHooks.length > 0) {
+        lines.push(colors.bold('🪟 Windows Plugin Hooks'));
+        lines.push('');
+        lines.push(`  ${colors.yellow('⚠')} Plugin hooks still route through sh/find-node on native Windows:`);
+        for (const hook of report.windowsUnsafePluginHooks) {
+            lines.push(`    - ${hook.event} ${colors.gray(`(${hook.pluginRoot})`)}`);
+            lines.push(`      ${colors.gray(hook.command)}`);
+        }
+        lines.push(`    ${colors.gray('Run /oh-my-claudecode:omc-setup or update/reinstall the plugin to rewrite hooks to direct node run.cjs commands.')}`);
         lines.push('');
     }
     // Config issues
@@ -559,6 +769,29 @@ export function formatReport(report, json) {
         }
     }
     lines.push('');
+    // Workspace marker
+    lines.push(colors.bold('🗂  Workspace Marker (.omc-workspace)'));
+    lines.push('');
+    const wm = report.workspaceMarker;
+    if (wm.markerRoot) {
+        lines.push(`  ${colors.green('✓')} ${WORKSPACE_MARKER} found`);
+        lines.push(`    ${colors.gray(`Marker root: ${wm.markerRoot}`)}`);
+    }
+    else {
+        lines.push(`  ${colors.gray('ℹ')} No ${WORKSPACE_MARKER} marker found (single-repo mode)`);
+    }
+    if (wm.stateDirEnvSet) {
+        lines.push(`  ${colors.green('✓')} OMC_STATE_DIR is set: ${wm.stateDirEnvValue}`);
+    }
+    else {
+        lines.push(`  ${colors.gray('ℹ')} OMC_STATE_DIR not set`);
+    }
+    if (wm.precedenceConflict) {
+        lines.push(`  ${colors.yellow('⚠')} Both OMC_STATE_DIR and ${WORKSPACE_MARKER} are active.`);
+        lines.push(`    ${colors.gray('OMC_STATE_DIR takes precedence (resolution order: OMC_STATE_DIR > .omc-workspace > git > cwd).')}`);
+        lines.push(`    ${colors.gray('If you intended .omc-workspace to anchor state, unset OMC_STATE_DIR.')}`);
+    }
+    lines.push('');
     // Summary
     lines.push(colors.gray('━'.repeat(60)));
     if (report.hasConflicts) {
@@ -580,4 +813,3 @@ export async function doctorConflictsCommand(options) {
     console.log(formatReport(report, options.json ?? false));
     return report.hasConflicts ? 1 : 0;
 }
-//# sourceMappingURL=doctor-conflicts.js.map

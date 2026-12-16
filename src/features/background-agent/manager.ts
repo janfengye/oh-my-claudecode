@@ -19,7 +19,6 @@ import type {
   LaunchInput,
   ResumeInput,
   TaskProgress,
-  ResumeContext,
 } from './types.js';
 
 /** Default task timeout: 30 minutes */
@@ -30,6 +29,8 @@ const BACKGROUND_TASKS_DIR = join(getClaudeConfigDir(), '.omc', 'background-task
 
 /**
  * Manages background tasks for the OMC system.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export class BackgroundManager {
   private tasks: Map<string, BackgroundTask> = new Map();
@@ -339,27 +340,6 @@ export class BackgroundManager {
   }
 
   /**
-   * Get resume context for a session
-   * Used by the resume_session tool to prepare continuation prompts
-   */
-  getResumeContext(sessionId: string): ResumeContext | null {
-    const task = this.findBySession(sessionId);
-    if (!task) {
-      return null;
-    }
-
-    return {
-      sessionId: task.sessionId,
-      previousPrompt: task.prompt,
-      toolCallCount: task.progress?.toolCalls ?? 0,
-      lastToolUsed: task.progress?.lastTool,
-      lastOutputSummary: task.progress?.lastMessage?.slice(0, 500),
-      startedAt: task.startedAt,
-      lastActivityAt: task.progress?.lastUpdate ?? task.startedAt,
-    };
-  }
-
-  /**
    * Get a task by ID
    */
   getTask(id: string): BackgroundTask | undefined {
@@ -566,6 +546,8 @@ let instance: BackgroundManager | undefined;
 
 /**
  * Get the singleton background manager instance
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getBackgroundManager(config?: BackgroundTaskConfig): BackgroundManager {
   if (!instance) {
@@ -576,6 +558,8 @@ export function getBackgroundManager(config?: BackgroundTaskConfig): BackgroundM
 
 /**
  * Reset the singleton (for testing)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function resetBackgroundManager(): void {
   if (instance) {

@@ -8,27 +8,8 @@
  * This module provides Node.js scripts (.mjs) for cross-platform support (Windows, macOS, Linux).
  * Bash scripts were deprecated in v3.8.6 and removed in v3.9.0.
  */
-/** Minimum required Node.js version for hooks (must match package.json engines) */
-export declare const MIN_NODE_VERSION = 20;
 /** Check if running on Windows */
 export declare function isWindows(): boolean;
-/** Get the hooks directory path */
-export declare function getHooksDir(): string;
-/**
- * Get the home directory environment variable for hook commands.
- * Returns the appropriate syntax for the current platform.
- */
-export declare function getHomeEnvVar(): string;
-/**
- * Ultrawork message - injected when ultrawork/ulw keyword detected
- * Ported from oh-my-opencode's keyword-detector/constants.ts
- */
-export declare const ULTRAWORK_MESSAGE: string;
-/**
- * Ultrathink/Think mode message
- * Ported from oh-my-opencode's think-mode hook
- */
-export declare const ULTRATHINK_MESSAGE = "<think-mode>\n\n**ULTRATHINK MODE ENABLED** - Extended reasoning activated.\n\nYou are now in deep thinking mode. Take your time to:\n1. Thoroughly analyze the problem from multiple angles\n2. Consider edge cases and potential issues\n3. Think through the implications of each approach\n4. Reason step-by-step before acting\n\nUse your extended thinking capabilities to provide the most thorough and well-reasoned response.\n\n</think-mode>\n\n---\n\n";
 /**
  * Search mode message
  * Ported from oh-my-opencode's keyword-detector
@@ -61,26 +42,13 @@ export declare const TDD_MESSAGE = "<tdd-mode>\n[TDD MODE ACTIVATED]\n\nTHE IRON
 export declare const TODO_CONTINUATION_PROMPT = "[SYSTEM REMINDER - TODO CONTINUATION]\n\nIncomplete tasks remain in your todo list. Continue working on the next pending task.\n\n- Proceed without asking for permission\n- Mark each task complete when finished\n- Do not stop until all tasks are done";
 /**
  * Ralph mode message - injected when ralph keyword detected
- * Auto-activates ultrawork for parallel execution
  */
-export declare const RALPH_MESSAGE = "[RALPH + ULTRAWORK MODE ACTIVATED]\n\nRalph mode auto-activates Ultrawork for maximum parallel execution. Follow these rules:\n\n### Parallel Execution\n- **PARALLEL**: Fire independent calls simultaneously - NEVER wait sequentially\n- **BACKGROUND FIRST**: Use Task(run_in_background=true) for long operations\n- **DELEGATE**: Route tasks to specialist agents immediately\n\n### Completion Requirements\n- Verify ALL requirements from the original task are met\n- Architect verification is MANDATORY before claiming completion\n- When FULLY complete, run `/oh-my-claudecode:cancel` to cleanly exit and clean up state files\n\nContinue working until the task is truly done.\n";
+export declare const RALPH_MESSAGE = "[RALPH MODE ACTIVATED]\n\nRalph mode persists until the requested work is verified complete. Follow these rules:\n\n### Execution\n- Work through every remaining requirement\n- Delegate independent specialist work when it improves correctness\n- Keep the durable Ralph state aligned with actual progress\n\n### Completion Requirements\n- Verify ALL requirements from the original task are met\n- Architect verification is MANDATORY before claiming completion\n- When FULLY complete, run `/oh-my-claudecode:cancel` to cleanly exit and clean up state files\n\nContinue working until the task is truly done.\n";
 /**
  * Prompt translation message - injected when non-English input detected
  * Reminds users to write prompts in English for consistent agent routing
  */
 export declare const PROMPT_TRANSLATION_MESSAGE = "[PROMPT TRANSLATION] Non-English input detected.\nWhen delegating via Task(), write prompt arguments in English for consistent agent routing.\nRespond to the user in their original language.\n";
-/** Node.js keyword detector hook script - loaded from templates/hooks/keyword-detector.mjs */
-export declare const KEYWORD_DETECTOR_SCRIPT_NODE: string;
-/** Node.js stop continuation hook script - loaded from templates/hooks/stop-continuation.mjs */
-export declare const STOP_CONTINUATION_SCRIPT_NODE: string;
-/** Node.js persistent mode hook script - loaded from templates/hooks/persistent-mode.mjs */
-export declare const PERSISTENT_MODE_SCRIPT_NODE: string;
-/** Node.js code simplifier hook script - loaded from templates/hooks/code-simplifier.mjs */
-export declare const CODE_SIMPLIFIER_SCRIPT_NODE: string;
-/** Node.js session start hook script - loaded from templates/hooks/session-start.mjs */
-export declare const SESSION_START_SCRIPT_NODE: string;
-/** Post-tool-use Node.js script - loaded from templates/hooks/post-tool-use.mjs */
-export declare const POST_TOOL_USE_SCRIPT_NODE: string;
 /**
  * Settings.json hooks configuration for Node.js (Cross-platform)
  * Uses node to run .mjs scripts directly
@@ -123,6 +91,13 @@ export declare const HOOKS_SETTINGS_CONFIG_NODE: {
                 command: string;
             }[];
         }[];
+        SessionEnd: {
+            hooks: {
+                type: "command";
+                command: string;
+                async: true;
+            }[];
+        }[];
     };
 };
 /**
@@ -133,4 +108,3 @@ export declare const HOOKS_SETTINGS_CONFIG_NODE: {
  * Kept for test compatibility only.
  */
 export declare function getHooksSettingsConfig(): typeof HOOKS_SETTINGS_CONFIG_NODE;
-//# sourceMappingURL=hooks.d.ts.map

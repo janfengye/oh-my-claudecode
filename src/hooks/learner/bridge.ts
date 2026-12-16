@@ -18,9 +18,11 @@ import {
 } from "fs";
 import { join, dirname, basename } from "path";
 import { homedir } from "os";
-import { OmcPaths } from "../../lib/worktree-paths.js";
+import { OmcPaths, getOmcRoot } from "../../lib/worktree-paths.js";
 import { parseYamlMetadata } from "./parser.js";
 import { expandTriggers } from "./transliteration-map.js";
+import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
+import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
 
 // Re-export constants
 export const USER_SKILLS_DIR = join(
@@ -29,7 +31,8 @@ export const USER_SKILLS_DIR = join(
   "skills",
   "omc-learned",
 );
-export const GLOBAL_SKILLS_DIR = join(homedir(), ".omc", "skills");
+// GLOBAL_SKILLS_DIR now respects OMC_HOME via getGlobalOmcConfigPath
+export const GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath("skills");
 export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
 export const PROJECT_AGENT_SKILLS_SUBDIR = join(".agents", "skills");
 export const SKILL_EXTENSION = ".md";
@@ -182,9 +185,6 @@ function summarizeSkillContent(content: string): string {
   return (firstUsefulLine || content.replace(/\s+/g, " ").trim()).slice(0, 240);
 }
 
-/** State file path */
-const STATE_FILE = `${OmcPaths.STATE}/skill-sessions.json`;
-
 // =============================================================================
 // Types
 // =============================================================================
@@ -242,23 +242,31 @@ interface SessionState {
  * Get state file path for a project.
  */
 function getStateFilePath(projectRoot: string): string {
-  return join(projectRoot, STATE_FILE);
+  return join(getOmcRoot(projectRoot), "state", "skill-sessions.json");
 }
 
 /**
  * Read session state from file.
+ * Session ids come from the hook payload, so the sessions map has no prototype: an id such as
+ * __proto__ or constructor is an entry of its own, and a write never changes the prototype of the map.
  */
 function readSessionState(projectRoot: string): SessionState {
   const stateFile = getStateFilePath(projectRoot);
   try {
     if (existsSync(stateFile)) {
-      const content = readFileSync(stateFile, "utf-8");
-      return JSON.parse(content);
+      const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+      const sessions = Object.assign(
+        Object.create(null),
+        state.sessions && typeof state.sessions === "object" && !Array.isArray(state.sessions)
+          ? state.sessions
+          : {},
+      );
+      return { ...state, sessions };
     }
   } catch {
     // Ignore read/parse errors
   }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 /**
@@ -282,7 +290,9 @@ export function getInjectedSkillPaths(
   projectRoot: string,
 ): string[] {
   const state = readSessionState(projectRoot);
-  const session = state.sessions[sessionId];
+  const session = Object.hasOwn(state.sessions, sessionId)
+    ? state.sessions[sessionId]
+    : undefined;
 
   if (!session) return [];
 
@@ -313,7 +323,9 @@ export function markSkillsInjected(
   }
 
   // Get existing paths for this session
-  const existing = state.sessions[sessionId]?.injectedPaths ?? [];
+  const existing = Object.hasOwn(state.sessions, sessionId)
+    ? (state.sessions[sessionId]?.injectedPaths ?? [])
+    : [];
 
   // Merge with new paths (dedupe)
   state.sessions[sessionId] = {
@@ -424,7 +436,9 @@ export function findSkillFiles(
 
   // 2. Search user-level skills from both directories (lower priority)
   if (scope === "user" || scope === "all") {
-    const userDirs = [GLOBAL_SKILLS_DIR, USER_SKILLS_DIR];
+    // Check all candidates for global skills (respects OMC_HOME and legacy paths)
+    const globalSkillsCandidates = getGlobalOmcConfigCandidates("skills");
+    const userDirs = [...globalSkillsCandidates, USER_SKILLS_DIR];
     for (const userDir of userDirs) {
       const userFiles: string[] = [];
       findSkillFilesRecursive(userDir, userFiles);
@@ -457,7 +471,8 @@ export function findSkillFiles(
  */
 export function parseSkillFile(content: string): ParseResult | null {
   const frontmatterRegex = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
-  const match = content.match(frontmatterRegex);
+  // A UTF-8 BOM (Windows editors) would otherwise hide the opening `---`.
+  const match = stripLeadingUtf8Bom(content).match(frontmatterRegex);
 
   if (!match) {
     // No frontmatter - still valid, use filename as name

@@ -72,6 +72,19 @@ describe('HUD Windows Compatibility', () => {
       expect(content).not.toContain('shell: true');
     });
 
+    it('shared HUD wrapper template hides the console window for every child process spawn (#4846)', () => {
+      // shell: isWin routes npm.cmd through cmd.exe, a console-subsystem binary; without
+      // windowsHide (CREATE_NO_WINDOW) Windows flashes a console window on each statusline
+      // render that reaches the npm fallback. Same class as #3379/#3482/#3498.
+      const templatePath = join(packageRoot, 'scripts', 'lib', 'hud-wrapper-template.txt');
+      const content = readFileSync(templatePath, 'utf-8');
+      // Lookbehind skips method calls such as RE.exec(name); the template imports spawn helpers by name.
+      const spawnCalls = content.match(/(?<![.\w])(?:execFileSync|execSync|spawnSync|execFile|spawn|exec)\(/g) ?? [];
+      const hiddenSpawns = content.match(/\bwindowsHide: true\b/g) ?? [];
+      expect(spawnCalls.length).toBeGreaterThan(0);
+      expect(hiddenSpawns.length).toBe(spawnCalls.length);
+    });
+
     it('pathToFileURL should correctly convert Unix paths', () => {
       const unixPath = '/home/user/test.js';
       expect(pathToFileURL(unixPath).href).toBe(
@@ -174,8 +187,8 @@ describe('HUD Windows Compatibility', () => {
     });
 
     it('shared HUD wrapper template should use pathToFileURL for dynamic imports', () => {
-      // After binary-weaving-mountain, plugin-setup.mjs writes the wrapper
-      // body sourced from scripts/lib/hud-wrapper-template.txt.
+      // After binary-weaving-mountain, the wrapper body is sourced from
+      // scripts/lib/hud-wrapper-template.txt.
       const templatePath = join(packageRoot, 'scripts', 'lib', 'hud-wrapper-template.txt');
       const content = readFileSync(templatePath, 'utf-8');
       expect(content).toContain('pathToFileURL } from "node:url"');
@@ -195,34 +208,32 @@ describe('HUD Windows Compatibility', () => {
 
       // Should NOT use ~ for plugin cache paths in bash commands
       expect(content).not.toMatch(/ls ~\/\.claude\/plugins\/cache/);
-      // Should use node -e for cross-platform compatibility
-      expect(content).toContain("node -e");
-      // Should use path.join for constructing paths
-      expect(content).toContain("p.join(d,'plugins','cache','omc','oh-my-claudecode')");
+      // The version checks are commands of one Node script (scripts/omc-doctor.mjs), called as `node "$S" <command>`, so
+      // they run the same on every platform; the skill holds no inline `node -e`.
+      expect(content).toContain('node "$S" step1');
+      expect(content).not.toContain('node -e');
+      // The script uses path.join for constructing paths
+      const scriptContent = readFileSync(join(packageRoot, 'scripts', 'omc-doctor.mjs'), 'utf-8');
+      expect(scriptContent).toContain("path.join(configDir, 'plugins', 'cache', market, 'oh-my-claudecode')");
       expect(content).not.toContain('ls ~/.claude/CLAUDE-*.md');
-      expect(content).toContain("find \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\" -maxdepth 1 -type f -name 'CLAUDE-*.md' -print 2>/dev/null");
+      // The shell blocks expand CLAUDE_CONFIG_DIR into $C first (a stored `~` is not expanded by the shell).
+      expect(content).toContain("find -L \"$C\" -maxdepth 1 -type f -iname 'CLAUDE-*.md' -print 2>/dev/null");
     });
 
-    it('hud skill should use cross-platform Node.js commands for plugin detection', () => {
+    it('hud skill should run the cross-platform setup script', () => {
       const hudPath = join(packageRoot, 'skills', 'hud', 'SKILL.md');
       const content = readFileSync(hudPath, 'utf-8');
 
-      // Step 1 and Step 2 should use node -e instead of ls/sort -V
       expect(content).not.toMatch(/ls ~\/\.claude\/plugins\/cache/);
       expect(content).not.toMatch(/sort -V/);
-      // Should use node for cross-platform path resolution
-      expect(content).toContain("node -e");
+      expect(content).toContain('node "${CLAUDE_PLUGIN_ROOT}/scripts/hud-setup.mjs"');
     });
 
-    it('hud skill should normalize statusLine command paths to forward slashes', () => {
-      const hudPath = join(packageRoot, 'skills', 'hud', 'SKILL.md');
-      const content = readFileSync(hudPath, 'utf-8');
+    it('hud setup script normalizes statusLine command paths to forward slashes', () => {
+      const content = readFileSync(join(packageRoot, 'scripts', 'hud-setup.mjs'), 'utf-8');
 
-      expect(content).toContain(".split(require('path').sep).join('/')");
-      expect(content).toContain('The command path MUST use forward slashes on all platforms');
-      expect(content).toContain('On Windows the path uses forward slashes (not backslashes):');
-      expect(content).toContain('"command": "node C:/Users/username/.claude/hud/omc-hud.mjs"');
-      expect(content).not.toContain('"command": "node C:\\Users\\username\\.claude\\hud\\omc-hud.mjs"');
+      expect(content).toContain(".replace(/\\\\/g, '/')");
+      expect(content).toContain('nodeBin: process.execPath');
     });
 
     it('usage-api should use path.join with separate segments', () => {

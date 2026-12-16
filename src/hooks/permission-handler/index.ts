@@ -1,7 +1,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 
 export interface PermissionRequestInput {
   session_id: string;
@@ -23,23 +24,15 @@ export interface HookOutput {
   continue: boolean;
   hookSpecificOutput?: {
     hookEventName: string;
-    decision?: {
-      behavior: 'allow' | 'deny' | 'ask';
-      reason?: string;
-    };
+    decision?:
+      | { behavior: 'allow'; updatedInput?: unknown; updatedPermissions?: unknown }
+      | { behavior: 'deny'; message?: string; interrupt?: boolean };
   };
 }
 
 const SAFE_PATTERNS = [
-  /^git (status|diff|log|branch|show|fetch)/,
-  /^npm run (lint|build|check|typecheck)/,
-  /^pnpm (lint|build|check|typecheck|run (lint|build|check|typecheck))/,
-  /^yarn (lint|build|check|typecheck|run (lint|build|check|typecheck))/,
-  /^tsc( |$)/,
-  /^gh (issue|pr) (view|list|status)\b/,
-  /^eslint /,
-  /^prettier /,
-  /^cargo (check|clippy|build)/,
+  /^git status$/,
+  /^gh (issue|pr) (view|list|status)(?=$| )/,
   /^ls( |$)/,
   // REMOVED: cat, head, tail - they allow reading arbitrary files
 ];
@@ -50,18 +43,25 @@ const SAFE_PATTERNS = [
 // and command substitution is already caught by $ detection
 const DANGEROUS_SHELL_CHARS = /[;&|`$()<>\n\r\t\0\\{}\[\]*?~!#]/;
 
-// Heredoc operator detection (<<, <<-, <<~, with optional quoting of delimiter)
-const HEREDOC_PATTERN = /<<[-~]?\s*['"]?\w+['"]?/;
+// Whitespace other than the bash blanks: Unicode spaces, vertical tab, form feed and carriage return. The shell keeps
+// such a character inside a word, so a command that contains one is never auto-allowed.
+const NON_BASH_SPACE_CHARS = /[^\S \t\n]/;
 
-/**
- * Patterns that are safe to auto-allow even when they contain heredoc content.
- * Matched against the first line of the command (before the heredoc body).
- * Issue #608: Prevents full heredoc body from being stored in settings.local.json.
- */
-const SAFE_HEREDOC_PATTERNS = [
-  /^git commit\b/,
-  /^git tag\b/,
-];
+const BASH_BLANKS = new Set([' ', '\t', '\n']);
+
+// Bash splits words on space, tab and newline only. String.prototype.trim() also removes U+00A0, U+FEFF, U+2028 and other
+// Unicode spaces that the shell keeps inside a word, so the checked command would differ from the one that runs.
+function trimBashBlanks(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && BASH_BLANKS.has(text.charAt(start))) {
+    start += 1;
+  }
+  while (end > start && BASH_BLANKS.has(text.charAt(end - 1))) {
+    end -= 1;
+  }
+  return text.slice(start, end);
+}
 
 const SAFE_RIPGREP_FLAGS = new Set([
   '-n',
@@ -109,6 +109,7 @@ export function getClaudePermissionAllowEntries(directory: string): string[] {
   const globalConfigDir = getClaudeConfigDir();
   const candidatePaths = [
     projectSettingsPath,
+    path.join(directory, '.claude', 'settings.json'),
     path.join(globalConfigDir, 'settings.local.json'),
     path.join(globalConfigDir, 'settings.json'),
   ];
@@ -142,7 +143,7 @@ export function hasClaudePermissionApproval(
     return true;
   }
 
-  const trimmedCommand = command?.trim();
+  const trimmedCommand = command && trimBashBlanks(command);
   if (!trimmedCommand) {
     return false;
   }
@@ -156,6 +157,7 @@ export function getClaudePermissionAskEntries(directory: string): string[] {
   const globalConfigDir = getClaudeConfigDir();
   const candidatePaths = [
     projectSettingsPath,
+    path.join(directory, '.claude', 'settings.json'),
     path.join(globalConfigDir, 'settings.local.json'),
     path.join(globalConfigDir, 'settings.json'),
   ];
@@ -204,7 +206,7 @@ export function hasClaudePermissionAsk(
     return hasGenericToolPermission(askEntries, toolName);
   }
 
-  const trimmedCommand = command?.trim();
+  const trimmedCommand = command && trimBashBlanks(command);
   if (!trimmedCommand) {
     return false;
   }
@@ -267,52 +269,56 @@ export function getBackgroundBashPermissionFallback(
     : { shouldFallback: true, missingTools: ['Bash'] };
 }
 
+// Words of a command as the shell splits them (scripts/lib/shell-parse.mjs, shared with the other shell guards).
+// Returns null for anything that is not a plain run of words: an unclosed quote, an operator or a redirection, an
+// empty word (the shell passes it as an argument, and dropping it would move the words after it into other argument
+// positions, such as the pattern of rg), or a word with whitespace other than the space (the shell keeps it inside the
+// word, and this guard does not check such names). Expansions do not reach this function: DANGEROUS_SHELL_CHARS
+// rejects $, backtick, backslash and the glob, brace and tilde characters before it runs.
 function tokenizeShellCommand(command: string): string[] | null {
-  const tokens: string[] = [];
-  let current = '';
-  let quote: '"' | "'" | null = null;
-
-  for (const char of command.trim()) {
-    if (quote) {
-      if (char === quote) {
-        quote = null;
-      } else {
-        current += char;
-      }
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
-
-    if (/\s/.test(char)) {
-      if (current) {
-        tokens.push(current);
-        current = '';
-      }
-      continue;
-    }
-
-    current += char;
-  }
-
-  if (quote) {
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.length > 0 || parsed.tokens.length === 0) {
     return null;
   }
 
-  if (current) {
-    tokens.push(current);
+  const words: string[] = [];
+  for (const token of parsed.tokens) {
+    if (token.type !== 'word') {
+      return null;
+    }
+    const word = wordValue(token, command);
+    if (word === '' || /[^\S ]/.test(word)) {
+      return null;
+    }
+    words.push(word);
   }
-
-  return tokens.length > 0 ? tokens : null;
+  return words;
 }
 
+const SENSITIVE_REPO_BASENAMES = new Set([
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  '.npmrc',
+  '.netrc',
+  '.pgpass',
+]);
+
+const SENSITIVE_REPO_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx'];
+
 function isSensitiveRepoRelativePath(repoRelativePath: string): boolean {
-  const normalized = repoRelativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normalized = repoRelativePath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
   if (!normalized || normalized === '.') {
     return false;
+  }
+
+  const basename = normalized.slice(normalized.lastIndexOf('/') + 1);
+  if (
+    SENSITIVE_REPO_BASENAMES.has(basename) ||
+    SENSITIVE_REPO_EXTENSIONS.some((extension) => basename.endsWith(extension))
+  ) {
+    return true;
   }
 
   return (
@@ -345,10 +351,13 @@ function isSafeRepoPath(
     return false;
   }
 
-  const worktreeRoot = getWorktreeRoot(cwd);
-  if (!worktreeRoot) {
+  // Literal git toplevel (no submodule→superproject climb) so the containment
+  // boundary stays the actual repo the path lives in (#3349 / PR #3350).
+  const worktreeProbe = probeGitTopLevel(cwd);
+  if (worktreeProbe.status !== 'ok') {
     return false;
   }
+  const worktreeRoot = worktreeProbe.root;
   const resolvedPath = path.resolve(cwd, inputPath);
 
   let canonicalPath = resolvedPath;
@@ -461,56 +470,9 @@ function isSafeRipgrepInspectionCommand(tokens: string[], cwd: string): boolean 
   return areSafeRepoPaths(cwd, searchPaths, { allowDirectory: false });
 }
 
-function isSafeTargetedVitestCommand(tokens: string[], cwd: string): boolean {
-  const supportedPrefixes: string[][] = [
-    ['vitest', 'run'],
-    ['pnpm', 'vitest', 'run'],
-    ['yarn', 'vitest', 'run'],
-  ];
-
-  const matchedPrefix = supportedPrefixes.find(prefix =>
-    prefix.every((part, index) => tokens[index] === part),
-  );
-
-  if (!matchedPrefix) {
-    return false;
-  }
-
-  const remaining = tokens.slice(matchedPrefix.length);
-  return remaining.length === 1 && isSafeRepoPath(cwd, remaining[0], { allowDirectory: false });
-}
-
-function isSafeTargetedPackageManagerTestCommand(tokens: string[], cwd: string): boolean {
-  const supportedPrefixes: string[][] = [
-    ['npm', 'test', '--', '--run'],
-    ['npm', 'run', 'test', '--', '--run'],
-    ['pnpm', 'test', '--', '--run'],
-    ['pnpm', 'run', 'test', '--', '--run'],
-    ['yarn', 'test', '--run'],
-  ];
-
-  const matchedPrefix = supportedPrefixes.find(prefix =>
-    prefix.every((part, index) => tokens[index] === part),
-  );
-
-  if (!matchedPrefix) {
-    return false;
-  }
-
-  const remaining = tokens.slice(matchedPrefix.length);
-  return remaining.length === 1 && isSafeRepoPath(cwd, remaining[0], { allowDirectory: false });
-}
-
-function isSafeTargetedNodeTestCommand(tokens: string[], cwd: string): boolean {
-  return tokens[0] === 'node'
-    && tokens[1] === '--test'
-    && tokens.length === 3
-    && isSafeRepoPath(cwd, tokens[2], { allowDirectory: false });
-}
-
 export function isSafeRepoInspectionCommand(command: string, cwd: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed)) {
+  const trimmed = trimBashBlanks(command);
+  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
@@ -525,38 +487,20 @@ export function isSafeRepoInspectionCommand(command: string, cwd: string): boole
     || isSafeRipgrepInspectionCommand(tokens, cwd);
 }
 
-export function isSafeTargetedLocalTestCommand(command: string, cwd: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed)) {
-    return false;
-  }
-
-  const tokens = tokenizeShellCommand(trimmed);
-  if (!tokens) {
-    return false;
-  }
-
-  return isSafeTargetedVitestCommand(tokens, cwd)
-    || isSafeTargetedPackageManagerTestCommand(tokens, cwd)
-    || isSafeTargetedNodeTestCommand(tokens, cwd);
-}
-
 export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean {
   return isSafeCommand(command)
-    || isSafeRepoInspectionCommand(command, cwd)
-    || isSafeTargetedLocalTestCommand(command, cwd)
-    || isHeredocWithSafeBase(command);
+    || isSafeRepoInspectionCommand(command, cwd);
 }
 
 /**
  * Check if a command matches safe patterns
  */
 export function isSafeCommand(command: string): boolean {
-  const trimmed = command.trim();
+  const trimmed = trimBashBlanks(command);
 
-  // SECURITY: Reject ANY command with shell metacharacters
+  // SECURITY: Reject ANY command with shell metacharacters or whitespace the shell does not split on
   // These allow command chaining that bypasses safe pattern checks
-  if (DANGEROUS_SHELL_CHARS.test(trimmed)) {
+  if (DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
@@ -564,38 +508,7 @@ export function isSafeCommand(command: string): boolean {
 }
 
 /**
- * Check if a command is a heredoc command with a safe base command.
- * Issue #608: Heredoc commands contain shell metacharacters (<<, \n, $, etc.)
- * that cause isSafeCommand() to reject them. When they fall through to Claude
- * Code's native permission flow and the user approves "Always allow", the entire
- * heredoc body (potentially hundreds of lines) gets stored in settings.local.json.
- *
- * This function detects heredoc commands and checks whether the base command
- * (first line) matches known-safe patterns, allowing auto-approval without
- * polluting settings.local.json.
- */
-export function isHeredocWithSafeBase(command: string): boolean {
-  const trimmed = command.trim();
-
-  // Heredoc commands from Claude Code are always multi-line
-  if (!trimmed.includes('\n')) {
-    return false;
-  }
-
-  // Must contain a heredoc operator
-  if (!HEREDOC_PATTERN.test(trimmed)) {
-    return false;
-  }
-
-  // Extract the first line as the base command
-  const firstLine = trimmed.split('\n')[0].trim();
-
-  // Check if the first line starts with a safe pattern
-  return SAFE_HEREDOC_PATTERNS.some(pattern => pattern.test(firstLine));
-}
-
-/**
- * Check if an active mode (autopilot/ultrawork/ralph/team) is running
+ * Check if an active supported mode is running
  */
 export function isActiveModeRunning(directory: string): boolean {
   const stateDir = path.join(getOmcRoot(directory), 'state');
@@ -607,7 +520,6 @@ export function isActiveModeRunning(directory: string): boolean {
   const activeStateFiles = [
     'autopilot-state.json',
     'ralph-state.json',
-    'ultrawork-state.json',
     'team-state.json',
     'omc-teams-state.json',
   ];
@@ -654,16 +566,12 @@ export function processPermissionRequest(input: PermissionRequestInput): HookOut
 
   // Auto-allow safe commands
   if (!shouldAskBashPermission && isSafeAutoApprovedCommand(command, input.cwd)) {
-    const reason = isHeredocWithSafeBase(command)
-      ? 'Safe command with heredoc content'
-      : 'Safe read-only or test command';
     return {
       continue: true,
       hookSpecificOutput: {
         hookEventName: 'PermissionRequest',
         decision: {
           behavior: 'allow',
-          reason,
         },
       },
     };

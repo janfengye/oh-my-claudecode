@@ -7,7 +7,7 @@
  *   omc team shutdown <team-name> [--force] Shutdown team
  *   omc team api <operation> --input '...'  Worker CLI API
  */
-import type { TeamTaskDelegationPlan } from '../../team/types.js';
+import { type TeamTaskDelegationPlan } from '../../team/types.js';
 export type DecompositionStrategy = 'numbered' | 'bulleted' | 'conjunction' | 'atomic';
 export interface DecompositionPlan {
     strategy: DecompositionStrategy;
@@ -80,4 +80,3 @@ export declare function buildTeamLaunchTasks(parsed: ParsedTeamArgs, decompositi
  *   omc team api <operation> [--input] ...  -> Worker CLI API
  */
 export declare function teamCommand(args: string[]): Promise<void>;
-//# sourceMappingURL=team.d.ts.map

@@ -12,11 +12,13 @@
  *   ├── page-slug.md   (knowledge pages)
  *   └── ...
  */
+import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, unlinkSync, mkdirSync } from 'fs';
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import { WIKI_SCHEMA_VERSION, } from './types.js';
 // ============================================================================
 // Constants
@@ -53,9 +55,6 @@ export function ensureWikiDir(root) {
     }
     return wikiDir;
 }
-// ============================================================================
-// Mutation Boundary
-// ============================================================================
 /**
  * Execute a function under the wiki-wide file lock.
  * All write operations MUST go through this boundary.
@@ -63,10 +62,14 @@ export function ensureWikiDir(root) {
  * Uses synchronous file lock (withFileLockSync) because wiki operations
  * are called from sync hook contexts (notepad pattern).
  */
-export function withWikiLock(root, fn) {
+export function withWikiLock(root, fn, options) {
     const wikiDir = ensureWikiDir(root);
     const lockPath = lockPathFor(join(wikiDir, '.wiki-lock'));
-    return withFileLockSync(lockPath, fn, { timeoutMs: 5_000, retryDelayMs: 50 });
+    const remainingMs = options?.deadlineAt === undefined
+        ? undefined
+        : Math.max(0, options.deadlineAt - Date.now());
+    const timeoutMs = Math.min(options?.timeoutMs ?? 5_000, remainingMs ?? Infinity);
+    return withFileLockSync(lockPath, fn, { timeoutMs, retryDelayMs: 50 });
 }
 // ============================================================================
 // Frontmatter Parsing
@@ -76,8 +79,9 @@ export function withWikiLock(root, fn) {
  * Expects content starting with `---\n...\n---\n`.
  */
 export function parseFrontmatter(raw) {
-    // Normalize CRLF to LF so files edited on Windows are still parseable
-    const normalized = raw.replace(/\r\n/g, '\n');
+    // Drop a leading UTF-8 BOM and normalize CRLF to LF so files saved by
+    // Windows editors are still parseable
+    const normalized = stripLeadingUtf8Bom(raw).replace(/\r\n/g, '\n');
     const match = normalized.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
     if (!match)
         return null;
@@ -112,11 +116,11 @@ function parseSimpleYaml(yaml) {
         const key = line.slice(0, colonIdx).trim();
         let value = line.slice(colonIdx + 1).trim();
         // Strip surrounding quotes and unescape
-        if ((value.startsWith('"') && value.endsWith('"')) ||
-            (value.startsWith("'") && value.endsWith("'"))) {
-            value = value.slice(1, -1).replace(/\\(\\|"|n|r)/g, (_, ch) => { if (ch === 'n')
-                return '\n'; if (ch === 'r')
-                return '\r'; return ch; });
+        if (value.startsWith('"') && value.endsWith('"')) {
+            value = unescapeYamlString(unquoteYamlScalar(value));
+        }
+        else if (value.startsWith("'") && value.endsWith("'")) {
+            value = unquoteYamlScalar(value);
         }
         if (key)
             result[key] = value;
@@ -129,19 +133,17 @@ function parseYamlArray(value) {
         return [];
     const trimmed = value.trim();
     if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-        return trimmed
-            .slice(1, -1)
-            .split(',')
-            .map(s => s.trim().replace(/^["']|["']$/g, '').replace(/\\(\\|"|n|r)/g, (_, ch) => { if (ch === 'n')
-            return '\n'; if (ch === 'r')
-            return '\r'; return ch; }))
+        return splitFlowSequenceItems(trimmed.slice(1, -1))
+            .map((item) => {
+            const scalar = item.trim();
+            const unquoted = unquoteYamlScalar(scalar);
+            return scalar.startsWith('"') && scalar.endsWith('"')
+                ? unescapeYamlString(unquoted)
+                : unquoted;
+        })
             .filter(Boolean);
     }
     return trimmed ? [trimmed] : [];
-}
-/** Escape a string for use inside YAML double quotes. */
-function escapeYaml(s) {
-    return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
 }
 /**
  * Serialize frontmatter + content to markdown string.
@@ -149,12 +151,12 @@ function escapeYaml(s) {
 export function serializePage(page) {
     const fm = page.frontmatter;
     const yaml = [
-        `title: "${escapeYaml(fm.title)}"`,
-        `tags: [${fm.tags.map(t => `"${escapeYaml(t)}"`).join(', ')}]`,
+        `title: "${escapeYamlString(fm.title)}"`,
+        `tags: [${fm.tags.map(t => `"${escapeYamlString(t)}"`).join(', ')}]`,
         `created: ${fm.created}`,
         `updated: ${fm.updated}`,
-        `sources: [${fm.sources.map(s => `"${escapeYaml(s)}"`).join(', ')}]`,
-        `links: [${fm.links.map(l => `"${escapeYaml(l)}"`).join(', ')}]`,
+        `sources: [${fm.sources.map(s => `"${escapeYamlString(s)}"`).join(', ')}]`,
+        `links: [${fm.links.map(l => `"${escapeYamlString(l)}"`).join(', ')}]`,
         `category: ${fm.category}`,
         `confidence: ${fm.confidence}`,
         `schemaVersion: ${fm.schemaVersion}`,
@@ -313,6 +315,17 @@ export function appendLogUnsafe(root, entry) {
     }
     atomicWriteFileSync(logPath, existing + logLine);
 }
+/**
+ * Write the reserved environment.md page. MUST be called inside withWikiLock.
+ *
+ * environment.md is a reserved file (excluded from index/listPages and
+ * rejected by writePageUnsafe), so project-memory feeding gets a dedicated
+ * write path — mirroring updateIndexUnsafe and appendLogUnsafe.
+ */
+export function writeEnvironmentUnsafe(root, page) {
+    const wikiDir = ensureWikiDir(root);
+    atomicWriteFileSync(join(wikiDir, ENVIRONMENT_FILE), serializePage(page));
+}
 // ============================================================================
 // Safe Write Operations (acquire lock internally)
 // ============================================================================
@@ -342,23 +355,115 @@ export function appendLog(root, entry) {
 // ============================================================================
 // Slug Utilities
 // ============================================================================
-/** Convert a title to a filename slug. */
-export function titleToSlug(title) {
-    const base = title
+const MAX_SLUG_LENGTH = 64;
+// 64 bits: for 10,000 pages with the same prefix, the chance of any collision is below 1 in 10^11.
+const TITLE_HASH_LENGTH = 16;
+/** The ASCII letters and digits of a title, joined with hyphens. Empty when there are none. */
+function asciiSlugBase(title) {
+    return title
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '')
-        .slice(0, 64);
+        .replace(/^-|-$/g, '');
+}
+function hashTitle(text) {
+    return createHash('sha256').update(text).digest('hex').slice(0, TITLE_HASH_LENGTH);
+}
+/** The hash in the old page-<hash>.md names. Similar titles can collide, so use it only to find old pages. */
+function legacyHashTitle(text) {
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) {
+        hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+    }
+    return Math.abs(hash).toString(16).padStart(8, '0');
+}
+/**
+ * Convert a title to a filename slug.
+ *
+ * To find the page of a title, use resolvePageFilename: pages saved by older
+ * versions can have another name.
+ */
+export function titleToSlug(title) {
+    const base = asciiSlugBase(title);
     if (!base) {
         // Non-ASCII-only titles (CJK, Cyrillic, etc.) produce an empty base.
         // Generate a deterministic hash-based fallback to avoid all such titles
         // colliding on the same ".md" hidden dotfile.
-        let hash = 0;
-        for (let i = 0; i < title.length; i++) {
-            hash = ((hash << 5) - hash + title.charCodeAt(i)) | 0;
-        }
-        return `page-${Math.abs(hash).toString(16).padStart(8, '0')}.md`;
+        return `page-${hashTitle(title)}.md`;
     }
-    return `${base}.md`;
+    // All words of the title. Case and punctuation do not count, the same as for
+    // ASCII titles. The order matters: punctuation after a word can change how its
+    // last letter is lowercased ("Σ"), and lowercasing can decompose a letter ("ΐ").
+    // Marks go with the character before them, such as the variation selector in "⚠️".
+    const words = title
+        .replace(/(?:[^\p{L}\p{M}\p{N}]\p{M}*)+/gu, '-')
+        .replace(/^-|-$/g, '')
+        .toLowerCase()
+        .normalize('NFC');
+    const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
+    if (!mixed && base.length <= MAX_SLUG_LENGTH)
+        return `${base}.md`;
+    // Include the words lost to ASCII conversion or truncation in the hash.
+    const key = mixed ? words : base;
+    const prefix = asciiSlugBase(key).slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
+    return `${prefix || 'page'}-${hashTitle(key)}.md`;
 }
-//# sourceMappingURL=storage.js.map
+/**
+ * The names older versions gave a page, latest first: the ASCII part of the title,
+ * or a weaker hash when there is none. v4.11.0 used ".md" instead of that hash.
+ */
+function legacyFilenames(title) {
+    const base = asciiSlugBase(title).slice(0, MAX_SLUG_LENGTH);
+    return base ? [`${base}.md`] : [`page-${legacyHashTitle(title)}.md`, '.md'];
+}
+function findPageFilename(title, getPage) {
+    const slug = titleToSlug(title);
+    const [legacy] = legacyFilenames(title);
+    if (legacy === slug || RESERVED_FILES.has(legacy))
+        return slug;
+    const page = getPage(legacy);
+    return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
+}
+/**
+ * Get the filename of the page with this title, whether or not it exists yet.
+ *
+ * Long ASCII titles used to be cut to 64 characters without a hash.
+ * Titles that mix ASCII and other letters used to be saved under the ASCII part
+ * alone ("jwt.md"), and titles without ASCII letters or digits under a shorter
+ * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
+ */
+export function resolvePageFilename(root, title) {
+    return findPageFilename(title, filename => readPage(root, filename));
+}
+/** Get the names in the [[wiki-link]] references of a text. */
+export function extractWikiLinkNames(content) {
+    const matches = content.match(/\[\[([^\]]+)\]\]/g) ?? [];
+    return [...new Set(matches.map(m => m.slice(2, -2).trim()))];
+}
+/**
+ * Get the links of a page, with legacy names replaced by the current ones.
+ *
+ * Links are stored as filenames, so "[[JWT 만료 정책]]" can be stored as "jwt.md"
+ * while its page is now "jwt-e139ecc177c37cb5.md". The titles are still in the content.
+ * A stored link is dropped only when it has no page and every title behind it
+ * has one under another name.
+ */
+export function resolveStoredLinks(page, getPage) {
+    const namesByLegacy = new Map();
+    for (const name of extractWikiLinkNames(page.content)) {
+        for (const legacy of legacyFilenames(name)) {
+            const names = namesByLegacy.get(legacy);
+            if (names)
+                names.push(name);
+            else
+                namesByLegacy.set(legacy, [name]);
+        }
+    }
+    return [...new Set(page.frontmatter.links.flatMap(link => {
+            const names = namesByLegacy.get(link) ?? [];
+            const moved = names
+                .map(name => findPageFilename(name, getPage))
+                .filter(filename => filename !== link && getPage(filename));
+            const isReplaced = names.length > 0 && moved.length === names.length && !getPage(link);
+            return isReplaced ? moved : [link, ...moved];
+        }))];
+}

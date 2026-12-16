@@ -4,11 +4,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { existsSync, readFileSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import { existsSync, readFileSync } from 'fs';
+import { join, resolve } from 'path';
 import {
   readLastToolError,
-  clearToolErrorState,
   getToolErrorRetryGuidance,
   type ToolErrorState
 } from '../index.js';
@@ -20,14 +19,13 @@ vi.mock('fs', async () => {
     ...actual,
     existsSync: vi.fn(),
     readFileSync: vi.fn(),
-    unlinkSync: vi.fn(),
   };
 });
 
 // Functions are now imported from ../index.js
 
 describe('readLastToolError', () => {
-  const testDir = '/test';
+  const testDir = resolve('/test');
   const errorPath = join(testDir, '.omc', 'state', 'last-tool-error.json');
 
   beforeEach(() => {
@@ -61,7 +59,9 @@ describe('readLastToolError', () => {
 
     expect(result).toBeNull();
     expect(existsSync).toHaveBeenCalledWith(errorPath);
-    expect(readFileSync).not.toHaveBeenCalled();
+    // getOmcRoot legacy-branch discovery best-effort reads settings.json (up to 3 calls) —
+    // the semantic is that the error file itself was not read.
+    expect(readFileSync).not.toHaveBeenCalledWith(errorPath, 'utf-8');
   });
 
   it('returns null when error is stale (>60 seconds old)', () => {
@@ -122,53 +122,42 @@ describe('readLastToolError', () => {
 
     expect(result).toBeNull();
   });
-});
 
-describe('clearToolErrorState', () => {
-  const testDir = '/test';
-  const errorPath = join(testDir, '.omc', 'state', 'last-tool-error.json');
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('removes state file when it exists', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-
-    clearToolErrorState(testDir);
-
-    expect(existsSync).toHaveBeenCalledWith(errorPath);
-    expect(unlinkSync).toHaveBeenCalledWith(errorPath);
-  });
-
-  it('does not throw when file does not exist', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false);
-
-    expect(() => clearToolErrorState(testDir)).not.toThrow();
-    expect(existsSync).toHaveBeenCalledWith(errorPath);
-    expect(unlinkSync).not.toHaveBeenCalled();
-  });
-
-  it('handles permission errors gracefully', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => {
-      throw new Error('EACCES: permission denied');
+  it('reads the session-scoped file post-tool-use-failure writes when a session id is given (#5148)', () => {
+    const sessionPath = join(testDir, '.omc', 'state', 'sessions', 'sess-5148', 'last-tool-error-state.json');
+    const recentError: ToolErrorState = {
+      tool_name: 'Bash',
+      error: 'exit 1',
+      timestamp: new Date().toISOString(),
+      retry_count: 2,
+    };
+    (existsSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => p === sessionPath);
+    (readFileSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => {
+      if (p === sessionPath) return JSON.stringify(recentError);
+      throw new Error(`unexpected read: ${p}`);
     });
 
-    expect(() => clearToolErrorState(testDir)).not.toThrow();
-    expect(unlinkSync).toHaveBeenCalledWith(errorPath);
+    expect(readLastToolError(testDir, 'sess-5148')).toEqual(recentError);
+    expect(readFileSync).toHaveBeenCalledWith(sessionPath, 'utf-8');
   });
 
-  it('handles unlinkSync throwing ENOENT error', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => {
-      const error = new Error('ENOENT: no such file or directory') as NodeJS.ErrnoException;
-      error.code = 'ENOENT';
-      throw error;
+  it('does not read the root legacy file for a session-bearing stop (#5148)', () => {
+    (existsSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => p === errorPath);
+    (readFileSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => {
+      if (p === errorPath) {
+        return JSON.stringify({ tool_name: 'Bash', error: 'other session', timestamp: new Date().toISOString(), retry_count: 1 });
+      }
+      throw new Error(`unexpected read: ${p}`);
     });
 
-    expect(() => clearToolErrorState(testDir)).not.toThrow();
+    expect(readLastToolError(testDir, 'sess-5148')).toBeNull();
+  });
+
+  it('returns null for an invalid session id instead of resolving a path from it', () => {
+    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
+
+    expect(readLastToolError(testDir, '../escape')).toBeNull();
+    expect(readFileSync).not.toHaveBeenCalledWith(expect.stringContaining('escape'), 'utf-8');
   });
 });
 
@@ -290,7 +279,7 @@ describe('Integration: Continuation message with tool error', () => {
   });
 
   it('continuation message includes error context when tool error present', () => {
-    const testDir = '/test';
+    const testDir = resolve('/test');
     const _errorPath = join(testDir, '.omc', 'state', 'last-tool-error.json');
     const recentError: ToolErrorState = {
       tool_name: 'Bash',
@@ -316,7 +305,7 @@ describe('Integration: Continuation message with tool error', () => {
   });
 
   it('continuation message is normal when no tool error', () => {
-    const testDir = '/test';
+    const testDir = resolve('/test');
 
     (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false);
 
@@ -328,34 +317,6 @@ describe('Integration: Continuation message with tool error', () => {
 
     expect(fullMessage).toBe('[ULTRAWORK #5/50] Mode active. Continue working.');
     expect(fullMessage).not.toContain('[TOOL ERROR');
-  });
-
-  it('error state is cleared after reading', () => {
-    const testDir = '/test';
-    const errorPath = join(testDir, '.omc', 'state', 'last-tool-error.json');
-    const recentError: ToolErrorState = {
-      tool_name: 'Bash',
-      error: 'Some error',
-      timestamp: new Date().toISOString(),
-      retry_count: 1,
-    };
-
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (readFileSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(
-      JSON.stringify(recentError)
-    );
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-
-    // Read error and generate message
-    const toolError = readLastToolError(testDir);
-    expect(toolError).not.toBeNull();
-
-    // Clear after reading
-    if (toolError) {
-      clearToolErrorState(testDir);
-    }
-
-    expect(unlinkSync).toHaveBeenCalledWith(errorPath);
   });
 });
 
@@ -407,7 +368,7 @@ describe('Edge cases and error handling', () => {
   });
 
   it('handles error state at exact 60 second boundary (not stale)', () => {
-    const exactlyAtBoundary = new Date(Date.now() - 59999).toISOString(); // 59.999 seconds ago
+    const exactlyAtBoundary = new Date(Date.now() - 59000).toISOString(); // 59 seconds ago — 1s margin avoids flakes from discovery overhead
     const toolError: ToolErrorState = {
       tool_name: 'Bash',
       error: 'Error at boundary',

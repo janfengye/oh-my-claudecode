@@ -14,19 +14,11 @@
 import * as fs from "fs";
 import * as path from "path";
 import { atomicWriteJsonSync } from "../../lib/atomic-write.js";
-import { OmcPaths, getWorktreeRoot, validateWorkingDirectory, } from "../../lib/worktree-paths.js";
-import { getGlobalOmcStateRoot, getLegacyOmcPath } from "../../utils/paths.js";
+import { getWorktreeRoot, getOmcRoot } from "../../lib/worktree-paths.js";
+import { getLegacyOmcPath } from "../../utils/paths.js";
+import { GLOBAL_STATE_DIR, getLocalStateDir } from "./state-paths.js";
 import { StateLocation, DEFAULT_STATE_CONFIG, } from "./types.js";
-// Standard state directories
-/** Get the absolute path to the local state directory, resolved from the git worktree root. */
-function getLocalStateDir() {
-    return path.join(validateWorkingDirectory(), OmcPaths.STATE);
-}
-/**
- * @deprecated for mode state. Global state directory is only used for analytics and daemon state.
- * Mode state should use LOCAL_STATE_DIR exclusively.
- */
-const GLOBAL_STATE_DIR = getGlobalOmcStateRoot();
+export { cleanupOrphanedStates, listStates } from "./list-cleanup.js";
 /** Maximum age for state files before they are considered stale (4 hours) */
 const MAX_STATE_AGE_MS = 4 * 60 * 60 * 1000;
 // Read cache: avoids re-reading unchanged state files within TTL
@@ -80,6 +72,14 @@ export function ensureStateDir(location) {
     if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
     }
+}
+function resolveLegacyStatePath(legacyPath) {
+    return path.isAbsolute(legacyPath)
+        ? legacyPath
+        : path.join(getWorktreeRoot() || process.cwd(), legacyPath);
+}
+function warnStateReadFailure(kind, filePath, error) {
+    console.warn(`Failed to read ${kind} from ${filePath}:`, error);
 }
 /**
  * Read state from file
@@ -144,16 +144,13 @@ export function readState(name, location = StateLocation.LOCAL, options) {
         }
         catch (error) {
             // Invalid JSON or read error - treat as not found
-            console.warn(`Failed to read state from ${standardPath}:`, error);
+            warnStateReadFailure("state", standardPath, error);
         }
     }
     // Try legacy locations
     if (checkLegacy) {
         for (const legacyPath of legacyPaths) {
-            // Resolve relative paths
-            const resolvedPath = path.isAbsolute(legacyPath)
-                ? legacyPath
-                : path.join(getWorktreeRoot() || process.cwd(), legacyPath);
+            const resolvedPath = resolveLegacyStatePath(legacyPath);
             if (fs.existsSync(resolvedPath)) {
                 try {
                     const content = fs.readFileSync(resolvedPath, "utf-8");
@@ -166,7 +163,7 @@ export function readState(name, location = StateLocation.LOCAL, options) {
                     };
                 }
                 catch (error) {
-                    console.warn(`Failed to read legacy state from ${resolvedPath}:`, error);
+                    warnStateReadFailure("legacy state", resolvedPath, error);
                 }
             }
         }
@@ -251,9 +248,7 @@ export function clearState(name, location) {
     // Remove from legacy locations
     const legacyPaths = getLegacyPaths(name, location ?? StateLocation.LOCAL);
     for (const legacyPath of legacyPaths) {
-        const resolvedPath = path.isAbsolute(legacyPath)
-            ? legacyPath
-            : path.join(getWorktreeRoot() || process.cwd(), legacyPath);
+        const resolvedPath = resolveLegacyStatePath(legacyPath);
         try {
             if (fs.existsSync(resolvedPath)) {
                 fs.unlinkSync(resolvedPath);
@@ -324,118 +319,6 @@ export function migrateState(name, location = StateLocation.LOCAL) {
     };
 }
 /**
- * List all state files
- *
- * Returns information about all state files in the specified location(s).
- */
-export function listStates(options) {
-    const results = [];
-    const includeLegacy = options?.includeLegacy ?? false;
-    const pattern = options?.pattern;
-    // Helper to check if name matches pattern
-    const matchesPattern = (name) => {
-        if (!pattern)
-            return true;
-        // Simple glob: * matches anything
-        const regex = new RegExp("^" + pattern.replace(/\*/g, ".*") + "$");
-        return regex.test(name);
-    };
-    // Helper to add state files from a directory
-    const addStatesFromDir = (dir, location, isLegacy = false) => {
-        if (!fs.existsSync(dir))
-            return;
-        try {
-            const files = fs.readdirSync(dir);
-            for (const file of files) {
-                if (!file.endsWith(".json"))
-                    continue;
-                const name = file.slice(0, -5); // Remove .json
-                if (!matchesPattern(name))
-                    continue;
-                const filePath = path.join(dir, file);
-                const stats = fs.statSync(filePath);
-                results.push({
-                    name,
-                    path: filePath,
-                    location,
-                    size: stats.size,
-                    modified: stats.mtime,
-                    isLegacy,
-                });
-            }
-        }
-        catch (error) {
-            console.warn(`Failed to list states from ${dir}:`, error);
-        }
-    };
-    // Check standard locations
-    if (!options?.location || options.location === StateLocation.LOCAL) {
-        addStatesFromDir(getLocalStateDir(), StateLocation.LOCAL);
-    }
-    if (!options?.location || options.location === StateLocation.GLOBAL) {
-        addStatesFromDir(GLOBAL_STATE_DIR, StateLocation.GLOBAL);
-    }
-    // Check legacy locations if requested
-    if (includeLegacy) {
-        // Add logic to scan legacy locations
-        // This would require knowing all possible legacy locations
-        // For now, we skip this as legacy locations are name-specific
-    }
-    return results;
-}
-/**
- * Cleanup orphaned state files
- *
- * Removes state files that haven't been modified in a long time.
- * Useful for cleaning up abandoned states.
- */
-export function cleanupOrphanedStates(options) {
-    const maxAgeDays = options?.maxAgeDays ?? 30;
-    const dryRun = options?.dryRun ?? false;
-    const exclude = options?.exclude ?? [];
-    const result = {
-        deleted: [],
-        wouldDelete: dryRun ? [] : undefined,
-        spaceFreed: 0,
-        errors: [],
-    };
-    const cutoffDate = new Date();
-    cutoffDate.setDate(cutoffDate.getDate() - maxAgeDays);
-    const states = listStates({ includeLegacy: false });
-    for (const state of states) {
-        // Skip excluded patterns
-        if (exclude.some((pattern) => {
-            const regex = new RegExp("^" + pattern.replace(/\*/g, ".*") + "$");
-            return regex.test(state.name);
-        })) {
-            continue;
-        }
-        // Check if old enough
-        if (state.modified > cutoffDate) {
-            continue;
-        }
-        // Delete or record for dry run
-        if (dryRun) {
-            result.wouldDelete?.push(state.path);
-            result.spaceFreed += state.size;
-        }
-        else {
-            try {
-                fs.unlinkSync(state.path);
-                result.deleted.push(state.path);
-                result.spaceFreed += state.size;
-            }
-            catch (error) {
-                result.errors.push({
-                    path: state.path,
-                    error: error instanceof Error ? error.message : String(error),
-                });
-            }
-        }
-    }
-    return result;
-}
-/**
  * Determine whether a state's metadata indicates staleness.
  *
  * A state is stale when **both** `updatedAt` and `heartbeatAt` (if present)
@@ -478,7 +361,7 @@ export function isStateStale(meta, now, maxAgeMs) {
  */
 export function cleanupStaleStates(directory, maxAgeMs = MAX_STATE_AGE_MS) {
     const stateDir = directory
-        ? path.join(directory, ".omc", "state")
+        ? path.join(getOmcRoot(directory), "state")
         : getLocalStateDir();
     if (!fs.existsSync(stateDir))
         return 0;

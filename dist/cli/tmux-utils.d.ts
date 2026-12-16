@@ -11,6 +11,8 @@ export interface TmuxExecOptions {
 }
 export declare function tmuxEnv(): NodeJS.ProcessEnv;
 export declare function isNativeWindowsShell(): boolean;
+export declare function quoteForCmd(arg: string): string;
+export declare function escapeForCmdSet(value: string): string;
 export declare function tmuxExec(args: string[], opts?: TmuxExecOptions & Omit<ExecFileSyncOptionsWithStringEncoding, 'env' | 'encoding'> & {
     encoding?: BufferEncoding;
 }): string;
@@ -124,4 +126,3 @@ export declare function createHudWatchPane(cwd: string, hudCmd: string): string 
  * Kill tmux pane by ID
  */
 export declare function killTmuxPane(paneId: string): void;
-//# sourceMappingURL=tmux-utils.d.ts.map

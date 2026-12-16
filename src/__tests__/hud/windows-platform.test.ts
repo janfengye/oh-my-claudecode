@@ -3,6 +3,13 @@ import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:child_process')>()),
+  execFileSync: vi.fn(),
+}));
+
+import { execFileSync } from 'node:child_process';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const packageRoot = join(__dirname, '..', '..', '..');
@@ -14,7 +21,7 @@ const packageRoot = join(__dirname, '..', '..', '..');
  * 1. Checking bridge NODE_PATH separator uses platform-aware logic
  * 2. Mocking process.platform to test Windows code paths
  * 3. Verifying ASCII fallback for emoji on Windows
- * 4. Verifying shell option for git execSync on Windows
+ * 4. Verifying git HUD uses shell-free execFileSync argv on Windows
  * 5. Verifying safe mode auto-enable on Windows
  *
  * Related: GitHub Issue #739
@@ -31,10 +38,6 @@ function getSeparator(platform: string): string {
   return isWin32(platform) ? ';' : ':';
 }
 
-function getShellOption(platform: string): string | undefined {
-  return isWin32(platform) ? 'cmd.exe' : undefined;
-}
-
 function getSafeMode(configSafeMode: boolean, platform: string): boolean {
   return configSafeMode !== false && (configSafeMode || isWin32(platform));
 }
@@ -46,7 +49,6 @@ describe('Windows HUD Platform Fixes (#739)', () => {
   describe('P0: Bridge NODE_PATH separator', () => {
     const bridgeFiles = [
       'bridge/mcp-server.cjs',
-      'bridge/team-bridge.cjs',
     ];
 
     for (const file of bridgeFiles) {
@@ -73,7 +75,6 @@ describe('Windows HUD Platform Fixes (#739)', () => {
 
     const buildScripts = [
       'scripts/build-mcp-server.mjs',
-      'scripts/build-bridge-entry.mjs',
     ];
 
     for (const script of buildScripts) {
@@ -188,27 +189,27 @@ describe('Windows HUD Platform Fixes (#739)', () => {
   });
 
   // =========================================================================
-  // P1: Git shell option on Windows
+  // P1: Git execFileSync argv on Windows
   // =========================================================================
-  describe('P1: Git execSync shell option', () => {
-    it('git.ts should use conditional shell option', () => {
-      const content = readFileSync(
-        join(packageRoot, 'src', 'hud', 'elements', 'git.ts'),
-        'utf-8',
+  describe('P1: Git shell-free execFileSync on Windows', () => {
+    it('invokes git with separate argv and hidden Windows process options', async () => {
+      const cwd = 'C:\\repo folder; & echo owned\\worktree';
+      vi.mocked(execFileSync).mockReturnValue('feature/space;name\\branch\n');
+      const { getGitBranch, resetGitCache } = await import('../../hud/elements/git.js');
+      resetGitCache();
+
+      expect(getGitBranch(cwd)).toBe('feature/space;name\\branch');
+      expect(execFileSync).toHaveBeenCalledWith(
+        'git',
+        ['branch', '--show-current'],
+        {
+          cwd,
+          encoding: 'utf-8',
+          timeout: 1000,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
       );
-      expect(content).toContain("shell: process.platform === 'win32' ? 'cmd.exe' : undefined");
-    });
-
-    it('shell option logic should produce cmd.exe on win32', () => {
-      expect(getShellOption('win32')).toBe('cmd.exe');
-    });
-
-    it('shell option logic should produce undefined on darwin', () => {
-      expect(getShellOption('darwin')).toBeUndefined();
-    });
-
-    it('shell option logic should produce undefined on linux', () => {
-      expect(getShellOption('linux')).toBeUndefined();
     });
   });
 

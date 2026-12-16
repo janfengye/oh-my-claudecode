@@ -6,34 +6,45 @@
  * - No OMC HUD pane spawning in tmux launch paths
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 vi.mock('child_process', async (importOriginal) => {
     const actual = await importOriginal();
     return {
         ...actual,
         execFileSync: vi.fn(),
+        spawnSync: vi.fn(),
     };
 });
-vi.mock('../tmux-utils.js', () => ({
-    resolveLaunchPolicy: vi.fn(),
-    buildTmuxSessionName: vi.fn(() => 'test-session'),
-    buildTmuxShellCommand: vi.fn((cmd, args) => `${cmd} ${args.join(' ')}`),
-    buildTmuxShellCommandWithEnv: vi.fn((cmd, args, envVars) => {
-        const envPart = Object.entries(envVars).map(([k, v]) => `${k}=${v}`).join(' ');
-        return envPart ? `${envPart} ${cmd} ${args.join(' ')}` : `${cmd} ${args.join(' ')}`;
-    }),
-    isNativeWindowsShell: vi.fn(() => false),
-    wrapWithLoginShell: vi.fn((cmd) => cmd),
-    quoteShellArg: vi.fn((s) => s),
-    isClaudeAvailable: vi.fn(() => true),
-    isTmuxAvailable: vi.fn(() => true),
-    tmuxExec: vi.fn(),
-}));
-import { runClaude, launchCommand, extractNotifyFlag, extractOpenClawFlag, extractTelegramFlag, extractDiscordFlag, extractSlackFlag, extractWebhookFlag, normalizeClaudeLaunchArgs, isPrintMode, prepareOmcLaunchConfigDir, buildEnvExportPrefix, hasMadmaxFlag, TMUX_ENV_FORWARD } from '../launch.js';
-import { resolveLaunchPolicy, buildTmuxShellCommand, buildTmuxShellCommandWithEnv, isNativeWindowsShell, wrapWithLoginShell, isTmuxAvailable, tmuxExec, } from '../tmux-utils.js';
+vi.mock('../tmux-utils.js', async (importOriginal) => {
+    const actual = await importOriginal();
+    return {
+        ...actual,
+        resolveLaunchPolicy: vi.fn(),
+        buildTmuxSessionName: vi.fn(() => 'test-session'),
+        buildTmuxShellCommand: vi.fn(actual.buildTmuxShellCommand),
+        buildTmuxShellCommandWithEnv: vi.fn(actual.buildTmuxShellCommandWithEnv),
+        isNativeWindowsShell: vi.fn(actual.isNativeWindowsShell),
+        wrapWithLoginShell: vi.fn(actual.wrapWithLoginShell),
+        quoteShellArg: vi.fn(actual.quoteShellArg),
+        isClaudeAvailable: vi.fn(() => true),
+        isTmuxAvailable: vi.fn(() => true),
+        tmuxExec: vi.fn(),
+    };
+});
+import { isSensitiveTmuxEnvironmentVariable, runClaude, launchCommand, extractNotifyFlag, extractOpenClawFlag, extractTelegramFlag, extractDiscordFlag, extractSlackFlag, extractWebhookFlag, normalizeClaudeLaunchArgs, isPrintMode, prepareOmcLaunchConfigDir, buildEnvExportPrefix, buildSensitiveEnvFilePrefix, buildTmuxClaudeCommand, hasMadmaxFlag, TMUX_ENV_FORWARD } from '../launch.js';
+import { resolveLaunchPolicy, buildTmuxShellCommand, buildTmuxShellCommandWithEnv, isNativeWindowsShell, wrapWithLoginShell, quoteShellArg, isTmuxAvailable, tmuxExec, } from '../tmux-utils.js';
+function mockValidTmuxPane() {
+    vi.mocked(tmuxExec).mockImplementation((args) => {
+        if (args[0] === 'display-message' && args.includes('#S'))
+            return 'test-session';
+        if (args[0] === 'display-message' && args.includes('#{pane_id}'))
+            return process.env.TMUX_PANE ?? '';
+        return '';
+    });
+}
 // ---------------------------------------------------------------------------
 // extractNotifyFlag
 // ---------------------------------------------------------------------------
@@ -108,12 +119,18 @@ describe('normalizeClaudeLaunchArgs', () => {
 // ---------------------------------------------------------------------------
 describe('runClaude — exit code propagation', () => {
     let processExitSpy;
+    let stderrSpy;
+    beforeEach(() => {
+        process.env.OMC_TEAM_MULTIPLEXER = 'tmux';
+    });
     beforeEach(() => {
         vi.resetAllMocks();
         processExitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined);
+        stderrSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     });
     afterEach(() => {
         processExitSpy.mockRestore();
+        stderrSpy.mockRestore();
     });
     describe('direct policy', () => {
         beforeEach(() => {
@@ -150,61 +167,243 @@ describe('runClaude — exit code propagation', () => {
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).not.toHaveBeenCalled();
         });
-        it('uses shell:true on win32 so claude.cmd can launch', () => {
+        it('launches claude via COMSPEC with verbatim args on win32 (no shell:true, #4154)', () => {
+            const originalPlatform = process.platform;
+            const originalComspec = process.env.COMSPEC;
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            process.env.COMSPEC = 'C:\\Windows\\System32\\cmd.exe';
+            try {
+                vi.mocked(spawnSync).mockReturnValue({ status: 0 });
+                runClaude('/tmp', ['--resume', 'a b'], 'sid');
+                expect(vi.mocked(execFileSync)).not.toHaveBeenCalled();
+                expect(vi.mocked(spawnSync)).toHaveBeenCalledWith('C:\\Windows\\System32\\cmd.exe', ['/d', '/s', '/c', 'claude --resume "a b"'], { cwd: '/tmp', stdio: 'inherit', windowsVerbatimArguments: true });
+            }
+            finally {
+                Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+                if (originalComspec === undefined)
+                    delete process.env.COMSPEC;
+                else
+                    process.env.COMSPEC = originalComspec;
+            }
+        });
+        it('maps cmd.exe exit 9009 on win32 to the claude-not-found error', () => {
             const originalPlatform = process.platform;
             Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-            execFileSync.mockReturnValue(Buffer.from(''));
-            runClaude('/tmp', ['--resume'], 'sid');
-            expect(vi.mocked(execFileSync)).toHaveBeenCalledWith('claude', ['--resume'], {
-                cwd: '/tmp',
-                stdio: 'inherit',
-                shell: true,
-            });
-            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined));
+            const errSpy = vi.spyOn(console, 'error').mockImplementation(() => { });
+            try {
+                vi.mocked(spawnSync).mockReturnValue({ status: 9009 });
+                runClaude('/tmp', [], 'sid');
+                expect(errSpy).toHaveBeenCalledWith('[omc] Error: claude CLI not found in PATH.');
+                expect(exitSpy).toHaveBeenCalledWith(1);
+            }
+            finally {
+                exitSpy.mockRestore();
+                errSpy.mockRestore();
+                Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            }
         });
     });
     describe('inside-tmux policy', () => {
         beforeEach(() => {
             resolveLaunchPolicy.mockReturnValue('inside-tmux');
             process.env.TMUX_PANE = '%0';
+            mockValidTmuxPane();
         });
         afterEach(() => {
             delete process.env.TMUX_PANE;
         });
         it('propagates Claude non-zero exit code', () => {
             const err = Object.assign(new Error('Command failed'), { status: 3 });
-            execFileSync.mockImplementation(() => { throw err; });
+            vi.mocked(tmuxExec).mockImplementation((args) => {
+                if (args[0] === 'display-message')
+                    return '%0';
+                if (args[0] === 'respawn-pane')
+                    throw err;
+                return '';
+            });
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).toHaveBeenCalledWith(3);
         });
         it('exits with code 1 when status is null', () => {
             const err = Object.assign(new Error('Command failed'), { status: null });
-            execFileSync.mockImplementation(() => { throw err; });
+            vi.mocked(tmuxExec).mockImplementation((args) => {
+                if (args[0] === 'display-message')
+                    return '%0';
+                if (args[0] === 'respawn-pane')
+                    throw err;
+                return '';
+            });
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).toHaveBeenCalledWith(1);
         });
-        it('uses shell:true on win32 so claude.cmd can launch inside tmux', () => {
+        it('respawns the current pane on win32 so claude.cmd replaces the launcher', () => {
             const originalPlatform = process.platform;
             Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-            execFileSync.mockReturnValue(Buffer.from(''));
+            vi.mocked(isNativeWindowsShell).mockReturnValue(true);
             runClaude('/tmp', ['--continue'], 'sid');
-            expect(vi.mocked(execFileSync)).toHaveBeenCalledWith('claude', ['--continue'], {
-                cwd: '/tmp',
-                stdio: 'inherit',
-                shell: true,
-            });
+            expect(vi.mocked(tmuxExec)).toHaveBeenCalledWith(['respawn-pane', '-k', '-t', '%0', '-c', '/tmp', '--', expect.stringContaining('claude')], { stdio: 'inherit' });
             Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+        });
+        it('fails safely without an invoking pane id', () => {
+            delete process.env.TMUX_PANE;
+            runClaude('/tmp', [], 'sid');
+            expect(processExitSpy).toHaveBeenCalledWith(1);
+            expect(stderrSpy).toHaveBeenCalledWith('[omc] Error: unable to identify the invoking tmux pane; refusing to respawn Claude.');
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'respawn-pane')).toBe(false);
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'set-option')).toBe(false);
+        });
+        it('fails safely when TMUX_PANE is stale', () => {
+            process.env.TMUX_PANE = '%999';
+            vi.mocked(tmuxExec).mockImplementation((args) => {
+                if (args[0] === 'display-message')
+                    return '%0';
+                return '';
+            });
+            runClaude('/tmp', [], 'sid');
+            expect(processExitSpy).toHaveBeenCalledWith(1);
+            expect(stderrSpy).toHaveBeenCalledWith('[omc] Error: unable to identify the invoking tmux pane; refusing to respawn Claude.');
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'respawn-pane')).toBe(false);
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'set-option')).toBe(false);
+        });
+        it('authenticates TMUX_PANE against the invoking client instead of targeting it', () => {
+            process.env.TMUX_PANE = '%1';
+            vi.mocked(tmuxExec).mockImplementation((args) => {
+                if (args[0] === 'display-message' && args.includes('#{pane_id}'))
+                    return '%0';
+                return '';
+            });
+            runClaude('/tmp', [], 'sid');
+            const paneQuery = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'display-message' && args.includes('#{pane_id}'))?.[0] ?? [];
+            expect(paneQuery).not.toContain('-t');
+            expect(processExitSpy).toHaveBeenCalledWith(1);
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'set-option')).toBe(false);
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'respawn-pane')).toBe(false);
+        });
+        it('keeps the command separator limited to the native Windows psmux path', () => {
+            const originalPlatform = process.platform;
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+            runClaude('/tmp', ['--continue'], 'sid');
+            const windowsRespawn = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'respawn-pane')?.[0] ?? [];
+            expect(windowsRespawn.at(-2)).toBe('--');
+            expect(String(windowsRespawn.at(-1))).toContain('claude');
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            vi.clearAllMocks();
+            process.env.TMUX_PANE = '%0';
+            mockValidTmuxPane();
+            vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+            runClaude('/tmp', ['--continue'], 'sid');
+            const posixRespawn = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'respawn-pane')?.[0] ?? [];
+            expect(posixRespawn).not.toContain('--');
+        });
+        it('forwards effective provider credentials without putting the value on a command line', () => {
+            const savedApiKey = process.env.ANTHROPIC_API_KEY;
+            const secret = "key with spaces; it's still one value";
+            // Clear other credential-shaped variables from the host shell so the
+            // env.sh body anchor below is deterministic on dev machines.
+            const savedSensitive = {};
+            for (const key of Object.keys(process.env)) {
+                if (key !== 'ANTHROPIC_API_KEY' && isSensitiveTmuxEnvironmentVariable(key)) {
+                    savedSensitive[key] = process.env[key];
+                    delete process.env[key];
+                }
+            }
+            process.env.ANTHROPIC_API_KEY = secret;
+            try {
+                runClaude('/tmp', [], 'sid');
+                const command = String(vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'respawn-pane')?.[0].at(-1));
+                // The command reaches tmux as an argument, so anything interpolated
+                // into it is readable via /proc/<pid>/cmdline and
+                // #{pane_start_command}. The credential must travel by 0600 file.
+                expect(command).not.toContain(secret);
+                expect(command).not.toContain('key with spaces');
+                expect(command).toMatch(/omc-launch-env-[^'\s]*\/env\.sh/);
+                expect(command).toContain('rm -f ');
+                const envFile = command.match(/(\/[^'\s]*omc-launch-env-[^'\s]*\/env\.sh)/)?.[1];
+                expect(envFile).toBeDefined();
+                expect(lstatSync(envFile).mode & 0o777).toBe(0o600);
+                const body = readFileSync(envFile, 'utf8');
+                // Shell-quoted in the file, so assert the export shape plus the
+                // distinctive payload rather than the raw value.
+                expect(body).toMatch(/^export ANTHROPIC_API_KEY='/);
+                expect(body).toContain('key with spaces');
+                expect(body).toContain('still one value');
+                rmSync(dirname(envFile), { recursive: true, force: true });
+            }
+            finally {
+                for (const [key, value] of Object.entries(savedSensitive)) {
+                    if (value === undefined)
+                        delete process.env[key];
+                    else
+                        process.env[key] = value;
+                }
+                if (savedApiKey === undefined)
+                    delete process.env.ANTHROPIC_API_KEY;
+                else
+                    process.env.ANTHROPIC_API_KEY = savedApiKey;
+            }
+        });
+        it('keeps provider credentials off the native psmux respawn command line', () => {
+            const originalPlatform = process.platform;
+            const savedApiKey = process.env.ANTHROPIC_API_KEY;
+            const secret = 'native-respawn-secret';
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            process.env.ANTHROPIC_API_KEY = secret;
+            vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+            try {
+                runClaude('/tmp', [], 'sid');
+                const command = String(vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'respawn-pane')?.[0].at(-1));
+                expect(command).not.toContain(secret);
+                expect(command).toContain('call ');
+                expect(command).toContain('env.cmd');
+                const envFileMatch = command.match(/call (?:"([^"]+)"|(\S+env\.cmd))/);
+                const envFile = envFileMatch?.[1] ?? envFileMatch?.[2];
+                expect(envFile).toBeDefined();
+                expect(readFileSync(envFile, 'utf8')).toContain(`set "ANTHROPIC_API_KEY=${secret}"`);
+                rmSync(dirname(envFile), { recursive: true, force: true });
+            }
+            finally {
+                Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+                if (savedApiKey === undefined)
+                    delete process.env.ANTHROPIC_API_KEY;
+                else
+                    process.env.ANTHROPIC_API_KEY = savedApiKey;
+            }
+        });
+        it('keeps non-sensitive forwarded variables in the inline export prefix', () => {
+            const savedNotify = process.env.OMC_NOTIFY;
+            process.env.OMC_NOTIFY = 'plain value';
+            try {
+                runClaude('/tmp', [], 'sid');
+                const command = String(vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'respawn-pane')?.[0].at(-1));
+                expect(command).toContain('export OMC_NOTIFY=');
+                expect(command).toContain('plain value');
+            }
+            finally {
+                if (savedNotify === undefined)
+                    delete process.env.OMC_NOTIFY;
+                else
+                    process.env.OMC_NOTIFY = savedNotify;
+            }
         });
         it('exits with code 1 on ENOENT', () => {
             const err = Object.assign(new Error('Not found'), { code: 'ENOENT' });
-            execFileSync.mockImplementation(() => { throw err; });
+            vi.mocked(tmuxExec).mockImplementation((args) => {
+                if (args[0] === 'display-message')
+                    return '%0';
+                if (args[0] === 'respawn-pane')
+                    throw err;
+                return '';
+            });
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).toHaveBeenCalledWith(1);
         });
         it('does not call process.exit on success', () => {
-            execFileSync.mockReturnValue(Buffer.from(''));
+            mockValidTmuxPane();
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).not.toHaveBeenCalled();
+            expect(vi.mocked(tmuxExec).mock.calls.some(([args]) => args[0] === 'respawn-pane')).toBe(true);
         });
     });
 });
@@ -216,8 +415,13 @@ describe('runClaude OMC HUD behavior', () => {
         vi.resetAllMocks();
         execFileSync.mockReturnValue(Buffer.from(''));
     });
+    afterEach(() => {
+        delete process.env.TMUX_PANE;
+    });
     it('does not build an omc hud --watch command inside tmux', () => {
         resolveLaunchPolicy.mockReturnValue('inside-tmux');
+        process.env.TMUX_PANE = '%0';
+        mockValidTmuxPane();
         runClaude('/tmp/cwd', [], 'test-session');
         const calls = vi.mocked(buildTmuxShellCommand).mock.calls;
         const omcHudCall = calls.find(([cmd, args]) => cmd === 'node' && Array.isArray(args) && args.includes('hud'));
@@ -248,7 +452,7 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
     it('uses session-targeted mouse option instead of global (-t sessionName, not -g)', () => {
         runClaude('/tmp', [], 'sid');
         const tmuxCalls = vi.mocked(tmuxExec).mock.calls;
-        const tmuxCall = tmuxCalls.find(([args]) => args[0] === 'set-option');
+        const tmuxCall = tmuxCalls.find(([args]) => args[0] === 'set-option' && args.includes('mouse'));
         expect(tmuxCall).toBeDefined();
         const tmuxArgs = tmuxCall[0];
         expect(tmuxArgs).toContain('-t');
@@ -270,11 +474,23 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
     it('places mouse mode setup before attach-session', () => {
         runClaude('/tmp', [], 'sid');
         const tmuxCalls = vi.mocked(tmuxExec).mock.calls.map(([args]) => args);
-        const mouseIdx = tmuxCalls.findIndex((args) => args[0] === 'set-option');
+        const mouseIdx = tmuxCalls.findIndex((args) => args[0] === 'set-option' && args.includes('mouse'));
         const attachIdx = tmuxCalls.findIndex((args) => args[0] === 'attach-session');
         expect(mouseIdx).toBeGreaterThanOrEqual(0);
         expect(attachIdx).toBeGreaterThanOrEqual(0);
         expect(mouseIdx).toBeLessThan(attachIdx);
+    });
+    it('applies session-scoped OSC 52 clipboard options before attach-session', () => {
+        runClaude('/tmp', [], 'sid');
+        const tmuxCalls = vi.mocked(tmuxExec).mock.calls.map(([args]) => args);
+        expect(tmuxCalls).toContainEqual(['set-option', '-t', 'test-session', 'set-clipboard', 'on']);
+        expect(tmuxCalls).toContainEqual(['show-options', '-t', 'test-session', '-v', 'terminal-features']);
+        expect(tmuxCalls).toContainEqual(['set-option', '-at', 'test-session', 'terminal-features', ',*:clipboard']);
+        expect(tmuxCalls.find((args) => args.includes('set-clipboard'))).not.toContain('-g');
+        const clipboardIdx = tmuxCalls.findIndex((args) => args.includes('set-clipboard'));
+        const attachIdx = tmuxCalls.findIndex((args) => args[0] === 'attach-session');
+        expect(clipboardIdx).toBeGreaterThanOrEqual(0);
+        expect(attachIdx).toBeGreaterThan(clipboardIdx);
     });
     it('preserves a valid detached session when attach-session is interrupted', () => {
         vi.mocked(tmuxExec).mockImplementation((args) => {
@@ -287,6 +503,9 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
         const tmuxCalls = vi.mocked(tmuxExec).mock.calls.map(([args]) => args);
         expect(tmuxCalls.map((args) => args[0])).toEqual([
             'new-session',
+            'set-option',
+            'show-options',
+            'set-option',
             'set-option',
             'attach-session',
             'has-session',
@@ -306,6 +525,31 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
         expect(vi.mocked(tmuxExec).mock.calls).toHaveLength(1);
         expect(vi.mocked(execFileSync).mock.calls.find(([cmd, args]) => cmd === 'claude' && args[0] === '--dangerously-skip-permissions')).toBeDefined();
     });
+    it('cleans secure credential artifacts before falling back after new-session failure', () => {
+        const savedApiKey = process.env.ANTHROPIC_API_KEY;
+        const secret = 'new-session-failure-secret';
+        process.env.ANTHROPIC_API_KEY = secret;
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        vi.mocked(tmuxExec).mockImplementation((args) => {
+            if (args[0] === 'new-session')
+                throw new Error('tmux launch failed');
+            return '';
+        });
+        try {
+            runClaude('/tmp', [], 'sid');
+            const command = String(vi.mocked(tmuxExec).mock.calls[0][0].at(-1));
+            const envFile = command.match(/(\/[^'\s]*omc-launch-env-[^'\s]*\/env\.sh)/)?.[1];
+            expect(envFile).toBeDefined();
+            expect(existsSync(envFile)).toBe(false);
+            expect(existsSync(dirname(envFile))).toBe(false);
+        }
+        finally {
+            if (savedApiKey === undefined)
+                delete process.env.ANTHROPIC_API_KEY;
+            else
+                process.env.ANTHROPIC_API_KEY = savedApiKey;
+        }
+    });
 });
 // ---------------------------------------------------------------------------
 // runClaude — inside-tmux mouse configuration (issue #890)
@@ -317,31 +561,150 @@ describe('runClaude inside-tmux — mouse configuration (issue #890)', () => {
         processExitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined);
         resolveLaunchPolicy.mockReturnValue('inside-tmux');
         execFileSync.mockReturnValue(Buffer.from(''));
+        process.env.TMUX_PANE = '%0';
+        mockValidTmuxPane();
     });
     afterEach(() => {
         processExitSpy.mockRestore();
+        delete process.env.TMUX_PANE;
     });
     it('enables mouse mode before launching claude', () => {
         runClaude('/tmp', [], 'sid');
         // tmuxExec should have been called for mouse config
         const tmuxCalls = vi.mocked(tmuxExec).mock.calls;
-        expect(tmuxCalls.length).toBeGreaterThanOrEqual(1);
-        expect(tmuxCalls[0][0]).toEqual(['set-option', 'mouse', 'on']);
-        // execFileSync should have been called for claude
-        const claudeCalls = vi.mocked(execFileSync).mock.calls;
-        expect(claudeCalls.find(([cmd]) => cmd === 'claude')).toBeDefined();
+        const mouseCall = tmuxCalls.find(([args]) => args[0] === 'set-option' && args.includes('mouse'));
+        expect(mouseCall?.[0]).toEqual(['set-option', 'mouse', 'on']);
+        // respawn-pane should replace the launcher with Claude in the current pane
+        const respawnCall = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'respawn-pane');
+        expect(respawnCall).toBeDefined();
+        expect(String(respawnCall?.[0].at(-1))).toContain('claude');
     });
     it('still launches claude even if tmux mouse config fails', () => {
-        execFileSync.mockImplementation((cmd) => {
-            if (cmd === 'tmux')
+        vi.mocked(tmuxExec).mockImplementation((args) => {
+            if (args[0] === 'display-message')
+                return '%0';
+            if (args[0] === 'set-option')
                 throw new Error('tmux set-option failed');
-            return Buffer.from('');
+            return '';
         });
         runClaude('/tmp', [], 'sid');
-        // tmux calls fail but claude should still be called
-        const calls = vi.mocked(execFileSync).mock.calls;
-        const claudeCall = calls.find(([cmd]) => cmd === 'claude');
-        expect(claudeCall).toBeDefined();
+        // tmux calls fail but the pane respawn should still be attempted
+        const calls = vi.mocked(tmuxExec).mock.calls;
+        const respawnCall = calls.find(([args]) => args[0] === 'respawn-pane');
+        expect(respawnCall).toBeDefined();
+    });
+});
+// ---------------------------------------------------------------------------
+// buildTmuxClaudeCommand — pane process identity (issue #4005)
+// ---------------------------------------------------------------------------
+describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () => {
+    it('uses real nested POSIX quoting and exec-replaces into claude', () => {
+        const args = ['--model', 'sonnet', 'prompt with spaces', "it's"];
+        const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+        const pathologicalConfigDir = `value with spaces; it's "$HOME" $(printf unsafe)`;
+        process.env.CLAUDE_CONFIG_DIR = pathologicalConfigDir;
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        try {
+            const command = buildTmuxClaudeCommand(args);
+            expect(command).toContain('CLAUDE_CONFIG_DIR');
+            expect(command).toContain('value with spaces');
+            expect(command).toContain('$HOME');
+            expect(command).toContain('command -v claude');
+            expect(command).toContain('claude CLI not found in PATH.');
+            expect(command).toContain('exit 127; }; ');
+            expect(command).toContain('exec');
+            expect(command).toContain('claude');
+            expect(vi.mocked(buildTmuxShellCommand)).toHaveBeenCalledWith('claude', args);
+            const execIndex = command.lastIndexOf('exec ');
+            expect(execIndex).toBeGreaterThanOrEqual(0);
+            // The pane's final process image must be the agent binary, never a node
+            // wrapper. Only the exec target is asserted: forwarded values such as PATH
+            // legitimately mention node on toolchain-provisioned machines.
+            const execTarget = command.slice(execIndex);
+            expect(execTarget).toContain('claude');
+            expect(execTarget).not.toMatch(/\bnode\b/);
+        }
+        finally {
+            if (savedConfigDir === undefined) {
+                delete process.env.CLAUDE_CONFIG_DIR;
+            }
+            else {
+                process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+            }
+        }
+    });
+    it('groups the native Windows availability guard before the env and Claude chain', () => {
+        const originalPlatform = process.platform;
+        const originalEnv = { ...process.env };
+        const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
+        try {
+            for (const name of Object.keys(process.env))
+                delete process.env[name];
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            process.env.CLAUDE_CONFIG_DIR = '/tmp/omc-native-windows-test';
+            vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+            const command = buildTmuxClaudeCommand([]);
+            const shellCommandMarker = '/c "';
+            const shellCommandIndex = command.indexOf(shellCommandMarker);
+            expect(shellCommandIndex).toBeGreaterThanOrEqual(0);
+            const nativeCommand = command
+                .slice(shellCommandIndex + shellCommandMarker.length, -1)
+                .replace(/""/g, '"');
+            // Security: NoDefaultCurrentDirectoryInExePath must be set before where check
+            expect(nativeCommand).toMatch(/^set "NoDefaultCurrentDirectoryInExePath=1" && \(where claude >nul 2>nul \|\| \(echo \[omc\] Error: claude CLI not found in PATH\. 1>&2 & exit \/b 1\)\) && /);
+            expect(nativeCommand).toContain(')) && exec set "CLAUDE_CONFIG_DIR=/tmp/omc-native-windows-test" && claude');
+            const guardSeparator = nativeCommand.indexOf(')) && ');
+            expect(guardSeparator).toBeGreaterThanOrEqual(0);
+            const claudeIndex = nativeCommand.indexOf('claude', guardSeparator + ')) && '.length);
+            expect(claudeIndex).toBeGreaterThan(guardSeparator);
+        }
+        finally {
+            for (const name of Object.keys(process.env))
+                delete process.env[name];
+            Object.assign(process.env, originalEnv);
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            if (originalNativeWindowsImplementation) {
+                vi.mocked(isNativeWindowsShell).mockImplementation(originalNativeWindowsImplementation);
+            }
+            else {
+                vi.mocked(isNativeWindowsShell).mockReset();
+            }
+        }
+    });
+    it('sets NoDefaultCurrentDirectoryInExePath=1 in the Windows launch command before where claude check', () => {
+        const originalPlatform = process.platform;
+        const originalEnv = { ...process.env };
+        const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
+        try {
+            for (const name of Object.keys(process.env))
+                delete process.env[name];
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+            const command = buildTmuxClaudeCommand([]);
+            const shellCommandMarker = '/c "';
+            const shellCommandIndex = command.indexOf(shellCommandMarker);
+            expect(shellCommandIndex).toBeGreaterThanOrEqual(0);
+            const nativeCommand = command
+                .slice(shellCommandIndex + shellCommandMarker.length, -1)
+                .replace(/""/g, '"');
+            // Security requirement: NoDefaultCurrentDirectoryInExePath=1 must be set
+            // BEFORE the 'where claude' check to prevent execution of planted executables
+            expect(nativeCommand).toContain('set "NoDefaultCurrentDirectoryInExePath=1" && (where claude');
+            // Verify it appears at the start of the command
+            expect(nativeCommand).toMatch(/^set "NoDefaultCurrentDirectoryInExePath=1" &&/);
+        }
+        finally {
+            for (const name of Object.keys(process.env))
+                delete process.env[name];
+            Object.assign(process.env, originalEnv);
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            if (originalNativeWindowsImplementation) {
+                vi.mocked(isNativeWindowsShell).mockImplementation(originalNativeWindowsImplementation);
+            }
+            else {
+                vi.mocked(isNativeWindowsShell).mockReset();
+            }
+        }
     });
 });
 // ---------------------------------------------------------------------------
@@ -715,14 +1078,19 @@ describe('launchCommand — env var propagation', () => {
 });
 describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () => {
     const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    const originalClaudeMcpConfigPath = process.env.CLAUDE_MCP_CONFIG_PATH;
     const originalHome = process.env.HOME;
+    const originalUserProfile = process.env.USERPROFILE;
     let tempRoot = null;
     const originalClaudecode = process.env.CLAUDECODE;
     beforeEach(() => {
         vi.resetAllMocks();
         delete process.env.CLAUDECODE;
+        delete process.env.CLAUDE_MCP_CONFIG_PATH;
         tempRoot = mkdtempSync(join(tmpdir(), 'omc-launch-profile-'));
+        // homedir() reads USERPROFILE on Windows and HOME elsewhere.
         process.env.HOME = join(tempRoot, 'home');
+        process.env.USERPROFILE = join(tempRoot, 'home');
         execFileSync.mockReturnValue(Buffer.from(''));
         resolveLaunchPolicy.mockReturnValue('direct');
         // Clear CLAUDECODE to avoid "already inside CC session" exit
@@ -739,11 +1107,23 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
         else {
             process.env.HOME = originalHome;
         }
+        if (originalUserProfile === undefined) {
+            delete process.env.USERPROFILE;
+        }
+        else {
+            process.env.USERPROFILE = originalUserProfile;
+        }
         if (originalClaudeConfigDir === undefined) {
             delete process.env.CLAUDE_CONFIG_DIR;
         }
         else {
             process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
+        }
+        if (originalClaudeMcpConfigPath === undefined) {
+            delete process.env.CLAUDE_MCP_CONFIG_PATH;
+        }
+        else {
+            process.env.CLAUDE_MCP_CONFIG_PATH = originalClaudeMcpConfigPath;
         }
         if (originalClaudecode === undefined) {
             delete process.env.CLAUDECODE;
@@ -841,6 +1221,9 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
             symlinkSync: vi.fn(() => {
                 throw new Error('symlink unavailable');
             }),
+            linkSync: vi.fn(() => {
+                throw new Error('hardlink unavailable');
+            }),
         }));
         try {
             const { prepareOmcLaunchConfigDir: prepareWithFailedSymlink } = await import('../launch.js');
@@ -848,11 +1231,52 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
             mkdirSync(configDir, { recursive: true });
             const credentialsPath = join(configDir, '.credentials.json');
             writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-            writeFileSync(credentialsPath, '{"accessToken":"test-only-token"}');
+            writeFileSync(credentialsPath, JSON.stringify({ accessToken: 'test-only-token', expiresAt: 1000 }));
+            expect(() => prepareWithFailedSymlink(configDir)).toThrow(/Unable to mirror Claude credentials without copying credential content/);
+            expect(copyFileSyncSpy).not.toHaveBeenCalledWith(credentialsPath, expect.stringContaining('.credentials.json'));
+        }
+        finally {
+            vi.doUnmock('fs');
+            vi.resetModules();
+        }
+    });
+    it.skipIf(process.platform === 'win32')('falls back to a hard link when credential symlink creation fails and remains reconcilable', async () => {
+        vi.resetModules();
+        const actualFs = await vi.importActual('node:fs');
+        vi.doMock('fs', () => ({
+            ...actualFs,
+            symlinkSync: vi.fn(() => {
+                throw new Error('symlink unavailable');
+            }),
+        }));
+        try {
+            const { prepareOmcLaunchConfigDir: prepareWithFailedSymlink } = await import('../launch.js');
+            const configDir = join(tempRoot, '.claude');
+            mkdirSync(configDir, { recursive: true });
+            writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+            writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+                oauthAccount: { accountUuid: 'same-account' },
+            }));
+            const credentialsPath = join(configDir, '.credentials.json');
+            writeFileSync(credentialsPath, JSON.stringify({
+                claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 },
+            }));
             const runtimeDir = prepareWithFailedSymlink(configDir);
             const runtimeCredentialsPath = join(runtimeDir, '.credentials.json');
-            expect(existsSync(runtimeCredentialsPath)).toBe(false);
-            expect(copyFileSyncSpy).not.toHaveBeenCalledWith(credentialsPath, runtimeCredentialsPath);
+            expect(lstatSync(runtimeCredentialsPath).isSymbolicLink()).toBe(false);
+            expect(statSync(runtimeCredentialsPath).ino).toBe(statSync(credentialsPath).ino);
+            rmSync(runtimeCredentialsPath, { force: true });
+            writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+                oauthAccount: { accountUuid: 'same-account' },
+            }));
+            writeFileSync(runtimeCredentialsPath, JSON.stringify({
+                claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 },
+            }));
+            const rebuiltRuntimeDir = prepareWithFailedSymlink(configDir);
+            const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+            expect(baseCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+            expect(lstatSync(join(rebuiltRuntimeDir, '.credentials.json')).isSymbolicLink()).toBe(false);
+            expect(statSync(join(rebuiltRuntimeDir, '.credentials.json')).ino).toBe(statSync(credentialsPath).ino);
         }
         finally {
             vi.doUnmock('fs');
@@ -868,6 +1292,598 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
         const rebuiltRuntimeDir = prepareOmcLaunchConfigDir(configDir);
         expect(rebuiltRuntimeDir).toBe(runtimeDir);
         expect(readFileSync(join(rebuiltRuntimeDir, '.claude.json'), 'utf-8')).toBe('{"session":"keep-me"}');
+    });
+    it('seeds missing runtime .claude.json mcpServers from source .claude.json', () => {
+        // The default layout: ~/.claude keeps its MCP servers in ~/.claude.json.
+        const homeDir = join(tempRoot, 'home');
+        const configDir = join(homeDir, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                github: { command: 'node', args: ['github-mcp.js'] },
+            },
+            sourceOnly: true,
+        }, null, 2));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(runtimeDir, '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson).toEqual({
+            mcpServers: {
+                github: { command: 'node', args: ['github-mcp.js'] },
+            },
+        });
+    });
+    it('seeds runtime mcpServers from the .claude.json inside a CLAUDE_CONFIG_DIR profile, not ~/.claude.json', () => {
+        const homeDir = join(tempRoot, 'home');
+        const profileDir = join(homeDir, '.claude-work');
+        mkdirSync(profileDir, { recursive: true });
+        writeFileSync(join(profileDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        // ~/.claude.json belongs to the default profile. With CLAUDE_CONFIG_DIR set,
+        // Claude Code reads the profile's own .claude.json, and omc setup syncs the
+        // MCP registry into it.
+        writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                'personal-notes': { command: 'node', args: ['personal-notes.js'] },
+            },
+        }, null, 2));
+        writeFileSync(join(profileDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                'work-docs': { command: 'node', args: ['work-docs.js'] },
+            },
+        }, null, 2));
+        process.env.CLAUDE_CONFIG_DIR = profileDir;
+        // No argument: the config dir comes from CLAUDE_CONFIG_DIR, as in launchCommand.
+        const runtimeDir = prepareOmcLaunchConfigDir();
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(runtimeDir, '.claude.json'), 'utf-8'));
+        expect(runtimeDir).toBe(join(profileDir, '.omc-launch'));
+        expect(runtimeClaudeJson.mcpServers).toEqual({
+            'work-docs': { command: 'node', args: ['work-docs.js'] },
+        });
+    });
+    it('seeds runtime mcpServers from the profile .claude.json when no .claude.json sits beside the profile', () => {
+        const profileDir = join(tempRoot, 'profiles', 'work');
+        mkdirSync(profileDir, { recursive: true });
+        writeFileSync(join(profileDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(profileDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                'work-docs': { command: 'node', args: ['work-docs.js'] },
+            },
+        }, null, 2));
+        const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(runtimeDir, '.claude.json'), 'utf-8'));
+        expect(existsSync(join(tempRoot, 'profiles', '.claude.json'))).toBe(false);
+        expect(runtimeClaudeJson).toEqual({
+            mcpServers: {
+                'work-docs': { command: 'node', args: ['work-docs.js'] },
+            },
+        });
+    });
+    it('seeds runtime mcpServers from CLAUDE_MCP_CONFIG_PATH, the file omc setup syncs into, when it is set', () => {
+        const profilesDir = join(tempRoot, 'profiles');
+        const profileDir = join(profilesDir, 'work');
+        // Here the file next to the profile, which OMC used before it followed CLAUDE_CONFIG_DIR.
+        const mcpConfigPath = join(profilesDir, '.claude.json');
+        mkdirSync(profileDir, { recursive: true });
+        writeFileSync(join(profileDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(profileDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                'work-docs': { command: 'node', args: ['work-docs.js'] },
+            },
+        }, null, 2));
+        writeFileSync(mcpConfigPath, JSON.stringify({
+            mcpServers: {
+                'team-docs': { command: 'node', args: ['team-docs.js'] },
+            },
+        }, null, 2));
+        process.env.CLAUDE_CONFIG_DIR = profileDir;
+        process.env.CLAUDE_MCP_CONFIG_PATH = mcpConfigPath;
+        const runtimeDir = prepareOmcLaunchConfigDir();
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(runtimeDir, '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson.mcpServers).toEqual({
+            'team-docs': { command: 'node', args: ['team-docs.js'] },
+        });
+    });
+    it('seeds only runtime mcpServers from CLAUDE_MCP_CONFIG_PATH for the default ~/.claude', () => {
+        const homeDir = join(tempRoot, 'home');
+        const configDir = join(homeDir, '.claude');
+        const mcpConfigPath = join(tempRoot, 'custom', 'claude-mcp.json');
+        mkdirSync(configDir, { recursive: true });
+        mkdirSync(dirname(mcpConfigPath), { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({
+            hasCompletedOnboarding: true,
+            mcpServers: {
+                github: { command: 'node', args: ['github-mcp.js'] },
+            },
+        }, null, 2));
+        writeFileSync(mcpConfigPath, JSON.stringify({
+            mcpServers: {
+                'team-docs': { command: 'node', args: ['team-docs.js'] },
+            },
+        }, null, 2));
+        process.env.CLAUDE_MCP_CONFIG_PATH = mcpConfigPath;
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(runtimeDir, '.claude.json'), 'utf-8'));
+        // Onboarding state still comes from ~/.claude.json.
+        expect(runtimeClaudeJson).toEqual({
+            hasCompletedOnboarding: true,
+            mcpServers: {
+                'team-docs': { command: 'node', args: ['team-docs.js'] },
+            },
+        });
+    });
+    it('refreshes runtime mcpServers from source while preserving runtime metadata', () => {
+        const homeDir = join(tempRoot, 'home');
+        const configDir = join(homeDir, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                exa: { command: 'node', args: ['old-exa.js'] },
+            },
+        }, null, 2));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            session: 'keep-me',
+            projects: { '/repo': { history: ['keep'] } },
+            mcpServers: {
+                exa: { command: 'node', args: ['stale-exa.js'] },
+            },
+        }, null, 2));
+        writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({
+            mcpServers: {
+                exa: { command: 'node', args: ['new-exa.js'] },
+                playwright: { command: 'npx', args: ['@playwright/mcp'] },
+            },
+            sourceOnly: 'not copied',
+        }, null, 2));
+        const rebuiltRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(rebuiltRuntimeDir, '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson).toEqual({
+            session: 'keep-me',
+            projects: { '/repo': { history: ['keep'] } },
+            mcpServers: {
+                exa: { command: 'node', args: ['new-exa.js'] },
+                playwright: { command: 'npx', args: ['@playwright/mcp'] },
+            },
+        });
+    });
+    it('seeds onboarding completion and version from source .claude.json', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            hasCompletedOnboarding: true,
+            lastOnboardingVersion: '2.1',
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(runtimeDir, '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson.hasCompletedOnboarding).toBe(true);
+        expect(runtimeClaudeJson.lastOnboardingVersion).toBe('2.1');
+    });
+    it('inherits onboarding without mcpServers while preserving runtime session and projects', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            session: 'keep-session',
+            projects: { '/repo': { history: ['keep-project'] } },
+        }));
+        const rebuiltRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(rebuiltRuntimeDir, '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson.hasCompletedOnboarding).toBe(true);
+        expect(runtimeClaudeJson.session).toBe('keep-session');
+        expect(runtimeClaudeJson.projects).toEqual({ '/repo': { history: ['keep-project'] } });
+        expect(runtimeClaudeJson.mcpServers).toBeUndefined();
+    });
+    it('replaces mismatched oauthAccount and deletes it when source removes the account', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        const sourceClaudeJsonPath = join(tempRoot, '.claude.json');
+        writeFileSync(sourceClaudeJsonPath, JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            session: 'keep-session',
+            oauthAccount: { accountUuid: 'runtime-account' },
+        }));
+        let runtimeClaudeJson = JSON.parse(readFileSync(join(prepareOmcLaunchConfigDir(configDir), '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson.oauthAccount).toEqual({ accountUuid: 'source-account' });
+        expect(runtimeClaudeJson.session).toBe('keep-session');
+        writeFileSync(sourceClaudeJsonPath, JSON.stringify({ oauthAccount: null }));
+        runtimeClaudeJson = JSON.parse(readFileSync(join(prepareOmcLaunchConfigDir(configDir), '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson.oauthAccount).toBeUndefined();
+        expect(runtimeClaudeJson.session).toBe('keep-session');
+    });
+    it('promotes a fresher nested runtime credential and preserves unrelated base keys', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100, refreshToken: 'base-refresh' },
+            unrelated: 'preserve-me',
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200, refreshToken: 'runtime-refresh' },
+        }));
+        const rebuiltRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        const runtimeCredentialsPath = join(rebuiltRuntimeDir, '.credentials.json');
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+        expect(baseCredentials.unrelated).toBe('preserve-me');
+        expect(lstatSync(runtimeCredentialsPath).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(runtimeCredentialsPath)).toBe(credentialsPath);
+    });
+    it('promotes a fresher credential when UUID matches despite stale email metadata', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account', emailAddress: 'Current@Example.com' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account', emailAddress: 'stale@example.COM' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+    });
+    it('promotes a fresher credential when a shared email identity matches case-insensitively', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { emailAddress: 'User@Example.com' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { emailAddress: 'user@example.COM' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+    });
+    it('blocks credential promotion when account emails appear only in different fields', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { emailAddress: 'same@example.com' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { email: 'same@example.com' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+    });
+    it('does not promote a high-expiry runtime credential without an access token', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 } }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { refreshToken: 'runtime-refresh', expiresAt: 999 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+        expect(baseCredentials.claudeAiOauth.expiresAt).toBe(100);
+    });
+    it('does not resurrect a runtime credential when the base credential file is missing', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeCredentialsPath = join(runtimeDir, '.credentials.json');
+        writeFileSync(runtimeCredentialsPath, JSON.stringify({
+            accessToken: 'runtime-token',
+            expiresAt: 999,
+        }));
+        const rebuiltRuntimeDir = prepareOmcLaunchConfigDir(configDir);
+        expect(existsSync(join(configDir, '.credentials.json'))).toBe(false);
+        expect(existsSync(join(rebuiltRuntimeDir, '.credentials.json'))).toBe(false);
+    });
+    it('blocks credential promotion when source and runtime account identities differ', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 } }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'different-account' } }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 999 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+        expect(baseCredentials.claudeAiOauth.expiresAt).toBe(100);
+    });
+    it('blocks credential promotion when credential account identities conflict despite matching metadata', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100, accountUuid: 'base-account' },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 999, accountUuid: 'runtime-account' },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+        expect(baseCredentials.claudeAiOauth.expiresAt).toBe(100);
+    });
+    it('blocks credential promotion when credential email identities conflict despite matching metadata', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: {
+                accessToken: 'base-token',
+                expiresAt: 100,
+                emailAddress: 'base@example.com',
+            },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: {
+                accessToken: 'runtime-token',
+                expiresAt: 999,
+                emailAddress: 'runtime@example.com',
+            },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+        expect(baseCredentials.claudeAiOauth.expiresAt).toBe(100);
+    });
+    it('blocks credential promotion when only the base credential has a stable identity', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'stale-account' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: {
+                accessToken: 'base-token',
+                refreshToken: 'base-refresh',
+                expiresAt: 100,
+                accountUuid: 'current-account',
+            },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'stale-account' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 999 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+        expect(baseCredentials.claudeAiOauth.refreshToken).toBe('base-refresh');
+    });
+    it('promotes a fresher credential when credential UUID matches despite stale email', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({
+            claudeAiOauth: {
+                accessToken: 'base-token',
+                expiresAt: 100,
+                accountUuid: 'same-account',
+                emailAddress: 'current@example.com',
+            },
+        }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: {
+                accessToken: 'runtime-token',
+                expiresAt: 999,
+                accountUuid: 'same-account',
+                emailAddress: 'stale@example.com',
+            },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+    });
+    it('blocks credential promotion when either account identity is missing', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(credentialsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 } }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        // Runtime has no oauthAccount after a forced rewrite
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ session: 'no-account-meta' }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 999 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        const baseCredentials = JSON.parse(readFileSync(credentialsPath, 'utf-8'));
+        expect(baseCredentials.claudeAiOauth.accessToken).toBe('base-token');
+        expect(baseCredentials.claudeAiOauth.expiresAt).toBe(100);
+    });
+    it('inherits lastOnboardingVersion using semver-aware comparison', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ lastOnboardingVersion: '2.10.0' }));
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ lastOnboardingVersion: '2.9.0' }));
+        const rebuilt = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJson = JSON.parse(readFileSync(join(rebuilt, '.claude.json'), 'utf-8'));
+        expect(runtimeClaudeJson.lastOnboardingVersion).toBe('2.10.0');
+    });
+    it('updates a symlink target during credential promotion without replacing the symlink', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+        const targetCredentialsPath = join(tempRoot, 'credentials-target.json');
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(targetCredentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 },
+            unrelated: 'preserve-me',
+        }));
+        symlinkSync(targetCredentialsPath, credentialsPath);
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        expect(lstatSync(credentialsPath).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(credentialsPath)).toBe(targetCredentialsPath);
+        const targetCredentials = JSON.parse(readFileSync(targetCredentialsPath, 'utf-8'));
+        expect(targetCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+        expect(targetCredentials.unrelated).toBe('preserve-me');
+    });
+    it.skipIf(process.platform === 'win32')('resolves a credential symlink chain beyond the former depth cap without replacing links', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        const finalCredentialsPath = join(tempRoot, 'credentials-final.json');
+        const chainPaths = Array.from({ length: 20 }, (_, index) => join(tempRoot, `credentials-link-${index}.json`));
+        const credentialsPath = join(configDir, '.credentials.json');
+        writeFileSync(finalCredentialsPath, JSON.stringify({
+            claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 },
+        }));
+        for (let index = chainPaths.length - 1; index >= 0; index -= 1) {
+            symlinkSync(chainPaths[index + 1] ?? finalCredentialsPath, chainPaths[index]);
+        }
+        symlinkSync(chainPaths[0], credentialsPath);
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
+            oauthAccount: { accountUuid: 'same-account' },
+        }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({
+            claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 },
+        }));
+        prepareOmcLaunchConfigDir(configDir);
+        expect(lstatSync(credentialsPath).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(credentialsPath)).toBe(chainPaths[0]);
+        for (let index = 0; index < chainPaths.length; index += 1) {
+            expect(lstatSync(chainPaths[index]).isSymbolicLink()).toBe(true);
+            expect(readlinkSync(chainPaths[index])).toBe(chainPaths[index + 1] ?? finalCredentialsPath);
+        }
+        expect(lstatSync(finalCredentialsPath).isSymbolicLink()).toBe(false);
+        const finalCredentials = JSON.parse(readFileSync(finalCredentialsPath, 'utf-8'));
+        expect(finalCredentials.claudeAiOauth.accessToken).toBe('runtime-token');
+    });
+    it.skipIf(process.platform === 'win32')('fails closed for a credential symlink cycle without mutating the final target', () => {
+        const configDir = join(tempRoot, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        writeFileSync(join(tempRoot, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+        const first = join(tempRoot, 'cycle-a.json');
+        const second = join(tempRoot, 'cycle-b.json');
+        const credentialsPath = join(configDir, '.credentials.json');
+        symlinkSync(second, first);
+        symlinkSync(first, second);
+        symlinkSync(first, credentialsPath);
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+        rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+        writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'runtime-token', expiresAt: 200 } }));
+        expect(() => prepareOmcLaunchConfigDir(configDir)).toThrow(/Unable to read or parse base Claude credentials/);
+        expect(readlinkSync(credentialsPath)).toBe(first);
+        expect(readlinkSync(second)).toBe(first);
+    });
+    it('preserves runtime .claude.json when source .claude.json is absent, invalid, or has no mcpServers', () => {
+        const homeDir = join(tempRoot, 'home');
+        const configDir = join(homeDir, '.claude');
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+        const runtimeDir = prepareOmcLaunchConfigDir(configDir);
+        const runtimeClaudeJsonPath = join(runtimeDir, '.claude.json');
+        writeFileSync(runtimeClaudeJsonPath, '{"session":"keep-absent"}');
+        prepareOmcLaunchConfigDir(configDir);
+        expect(readFileSync(runtimeClaudeJsonPath, 'utf-8')).toBe('{"session":"keep-absent"}');
+        writeFileSync(join(homeDir, '.claude.json'), '{not json');
+        writeFileSync(runtimeClaudeJsonPath, '{"session":"keep-invalid"}');
+        prepareOmcLaunchConfigDir(configDir);
+        expect(readFileSync(runtimeClaudeJsonPath, 'utf-8')).toBe('{"session":"keep-invalid"}');
+        writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({ projects: {} }, null, 2));
+        writeFileSync(runtimeClaudeJsonPath, '{"session":"keep-no-mcp"}');
+        prepareOmcLaunchConfigDir(configDir);
+        expect(readFileSync(runtimeClaudeJsonPath, 'utf-8')).toBe('{"session":"keep-no-mcp"}');
     });
     it('removes non-mirrored runtime junk across runtime config dir rebuilds', () => {
         const configDir = join(tempRoot, '.claude');
@@ -1002,29 +2018,29 @@ describe('buildEnvExportPrefix', () => {
     it('builds export statement for a single set var', () => {
         process.env.TEST_VAR_A = '/some/path';
         const result = buildEnvExportPrefix(['TEST_VAR_A']);
-        expect(result).toBe('export TEST_VAR_A=/some/path; ');
+        expect(result).toBe("export TEST_VAR_A='/some/path'; ");
     });
     it('builds semicolon-separated exports for multiple set vars', () => {
         process.env.TEST_VAR_A = 'aaa';
         process.env.TEST_VAR_B = 'bbb';
         const result = buildEnvExportPrefix(['TEST_VAR_A', 'TEST_VAR_B', 'TEST_VAR_C']);
-        expect(result).toBe('export TEST_VAR_A=aaa; export TEST_VAR_B=bbb; ');
+        expect(result).toBe("export TEST_VAR_A='aaa'; export TEST_VAR_B='bbb'; ");
     });
     it('skips unset vars and only exports defined ones', () => {
         process.env.TEST_VAR_B = 'only-b';
         const result = buildEnvExportPrefix(testVars);
-        expect(result).toBe('export TEST_VAR_B=only-b; ');
+        expect(result).toBe("export TEST_VAR_B='only-b'; ");
     });
     it('exports vars with empty string values', () => {
         process.env.TEST_VAR_A = '';
         const result = buildEnvExportPrefix(['TEST_VAR_A']);
-        expect(result).toBe('export TEST_VAR_A=; ');
+        expect(result).toBe("export TEST_VAR_A=''; ");
     });
 });
 // ---------------------------------------------------------------------------
-// buildEnvExportPrefix — shell quoting (uses real quoteShellArg via mock passthrough)
+// buildEnvExportPrefix — shell quoting
 // ---------------------------------------------------------------------------
-describe('buildEnvExportPrefix — quoting delegation', () => {
+describe('buildEnvExportPrefix — quoting', () => {
     const saved = process.env.TEST_QUOTE_VAR;
     afterEach(() => {
         if (saved !== undefined) {
@@ -1034,11 +2050,10 @@ describe('buildEnvExportPrefix — quoting delegation', () => {
             delete process.env.TEST_QUOTE_VAR;
         }
     });
-    it('delegates value quoting to quoteShellArg', async () => {
-        process.env.TEST_QUOTE_VAR = 'has spaces';
-        buildEnvExportPrefix(['TEST_QUOTE_VAR']);
-        const { quoteShellArg: mockQuote } = vi.mocked(await import('../tmux-utils.js'));
-        expect(mockQuote).toHaveBeenCalledWith('has spaces');
+    it('preserves nested apostrophes and shell metacharacters literally', () => {
+        process.env.TEST_QUOTE_VAR = `a'b "$HOME"; $(touch /tmp/should-not-run)`;
+        expect(buildEnvExportPrefix(['TEST_QUOTE_VAR'])).toBe(`export TEST_QUOTE_VAR='a'"'"'b "$HOME"; $(touch /tmp/should-not-run)'; `);
+        expect(quoteShellArg(`a'b "$HOME"; $(touch /tmp/should-not-run)`)).toContain(`'"'"'`);
     });
 });
 // ---------------------------------------------------------------------------
@@ -1078,7 +2093,7 @@ describe('runClaude outside-tmux — env forwarding', () => {
         runClaude('/tmp', [], 'sid');
         const wrapCall = vi.mocked(wrapWithLoginShell).mock.calls[0];
         expect(wrapCall).toBeDefined();
-        expect(wrapCall[0]).toContain('export CLAUDE_CONFIG_DIR=/custom/config');
+        expect(wrapCall[0]).toContain("export CLAUDE_CONFIG_DIR='/custom/config';");
     });
     it('places env exports before the sleep/claude command', () => {
         process.env.CLAUDE_CONFIG_DIR = '/custom/config';
@@ -1090,19 +2105,112 @@ describe('runClaude outside-tmux — env forwarding', () => {
         expect(exportIdx).toBeGreaterThanOrEqual(0);
         expect(sleepIdx).toBeGreaterThan(exportIdx);
     });
-    it('does not inject exports when no forwarded vars are set', () => {
-        delete process.env.CLAUDE_CONFIG_DIR;
-        delete process.env.OMC_NOTIFY;
-        delete process.env.OMC_OPENCLAW;
-        delete process.env.OMC_TELEGRAM;
-        delete process.env.OMC_DISCORD;
-        delete process.env.OMC_SLACK;
-        delete process.env.OMC_WEBHOOK;
-        delete process.env.OMC_PLUGIN_ROOT;
+    it('forwards POSIX credentials through a path-only new-session transport', () => {
+        const savedApiKey = process.env.ANTHROPIC_API_KEY;
+        const secret = "new-session secret; it's not inline";
+        process.env.ANTHROPIC_API_KEY = secret;
         vi.mocked(isNativeWindowsShell).mockReturnValue(false);
-        runClaude('/tmp', [], 'sid');
-        const cmdString = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
-        expect(cmdString).not.toContain('export ');
+        try {
+            runClaude('/tmp', [], 'sid');
+            const newSessionArgs = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'new-session')?.[0];
+            const command = String(newSessionArgs?.at(-1));
+            expect(command).not.toContain(secret);
+            expect(command).toContain('omc-launch-env-');
+            expect(command).toContain('/env.sh');
+            const envFile = command.match(/(\/[^'\s]*omc-launch-env-[^'\s]*\/env\.sh)/)?.[1];
+            expect(envFile).toBeDefined();
+            expect(lstatSync(envFile).mode & 0o777).toBe(0o600);
+            expect(readFileSync(envFile, 'utf8')).toContain("export ANTHROPIC_API_KEY='");
+            expect(readFileSync(envFile, 'utf8')).toContain('new-session secret');
+            rmSync(dirname(envFile), { recursive: true, force: true });
+        }
+        finally {
+            if (savedApiKey === undefined)
+                delete process.env.ANTHROPIC_API_KEY;
+            else
+                process.env.ANTHROPIC_API_KEY = savedApiKey;
+        }
+    });
+    it('returns an idempotent secure transport cleanup handle', () => {
+        const savedApiKey = process.env.ANTHROPIC_API_KEY;
+        process.env.ANTHROPIC_API_KEY = 'cleanup-secret';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        try {
+            const transport = buildSensitiveEnvFilePrefix(['ANTHROPIC_API_KEY']);
+            expect(transport.paths).toHaveLength(2);
+            expect(transport.prefix).toContain('omc-launch-env-');
+            expect(existsSync(transport.paths[0])).toBe(true);
+            expect(existsSync(transport.paths[1])).toBe(true);
+            transport.cleanup();
+            transport.cleanup();
+            expect(existsSync(transport.paths[0])).toBe(false);
+            expect(existsSync(transport.paths[1])).toBe(false);
+        }
+        finally {
+            if (savedApiKey === undefined)
+                delete process.env.ANTHROPIC_API_KEY;
+            else
+                process.env.ANTHROPIC_API_KEY = savedApiKey;
+        }
+    });
+    it('does not inject exports when no forwarded vars are set', () => {
+        const saved = { ...process.env };
+        for (const name of Object.keys(process.env))
+            delete process.env[name];
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        try {
+            runClaude('/tmp', [], 'sid');
+            const cmdString = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
+            expect(cmdString).not.toContain('export ');
+        }
+        finally {
+            for (const name of Object.keys(process.env))
+                delete process.env[name];
+            Object.assign(process.env, saved);
+        }
+    });
+    it('does not forward TERM because tmux owns the pane terminal type', () => {
+        const savedTerm = process.env.TERM;
+        process.env.TERM = 'outer-term-should-not-leak';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        try {
+            runClaude('/tmp', [], 'sid');
+            const command = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
+            expect(command).not.toContain('TERM=');
+            expect(command).not.toContain('export TERM');
+        }
+        finally {
+            if (savedTerm === undefined)
+                delete process.env.TERM;
+            else
+                process.env.TERM = savedTerm;
+        }
+    });
+    it('canonicalizes a Windows Path entry to PATH when forwarding the live environment', () => {
+        const originalPlatform = process.platform;
+        const savedPath = process.env.PATH;
+        const savedPathCasing = process.env.Path;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        delete process.env.PATH;
+        process.env.Path = 'C:\\live\\claude-bin';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        try {
+            runClaude('/tmp', [], 'sid');
+            const command = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
+            expect(command).toContain("export PATH='C:\\live\\claude-bin';");
+            expect(command).not.toContain('export Path=');
+        }
+        finally {
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            if (savedPath === undefined)
+                delete process.env.PATH;
+            else
+                process.env.PATH = savedPath;
+            if (savedPathCasing === undefined)
+                delete process.env.Path;
+            else
+                process.env.Path = savedPathCasing;
+        }
     });
     it('passes a cmd-friendly raw command string into login-shell wrapping on native Windows', () => {
         const originalPlatform = process.platform;
@@ -1110,13 +2218,60 @@ describe('runClaude outside-tmux — env forwarding', () => {
         process.env.CLAUDE_CONFIG_DIR = 'C:\\Users\\bellman\\config dir';
         vi.mocked(isNativeWindowsShell).mockReturnValue(true);
         runClaude('/tmp', ['--print-system-prompt', 'hello world'], 'sid');
-        expect(vi.mocked(buildTmuxShellCommandWithEnv)).toHaveBeenCalledWith('claude', ['--print-system-prompt', 'hello world'], { CLAUDE_CONFIG_DIR: 'C:\\Users\\bellman\\config dir' });
+        expect(vi.mocked(buildTmuxShellCommandWithEnv)).toHaveBeenCalledWith('claude', ['--print-system-prompt', 'hello world'], expect.objectContaining({ CLAUDE_CONFIG_DIR: 'C:\\Users\\bellman\\config dir' }));
         const rawCommand = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
         expect(rawCommand).toContain('CLAUDE_CONFIG_DIR=C:\\Users\\bellman\\config dir');
-        expect(rawCommand).toContain('claude --print-system-prompt hello world');
+        expect(rawCommand).toContain('claude --print-system-prompt "hello world"');
         expect(rawCommand).not.toContain('sleep 0.3');
         expect(rawCommand).not.toContain('tcflush');
         Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+    });
+    it('keeps credential values off the native psmux command line while preserving percent escaping', () => {
+        const originalPlatform = process.platform;
+        const savedApiKey = process.env.ANTHROPIC_API_KEY;
+        const secret = 'literal%PATH%';
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        process.env.ANTHROPIC_API_KEY = secret;
+        vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+        try {
+            runClaude('/tmp', [], 'sid');
+            const rawCommand = String(vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'new-session')?.[0].at(-1));
+            expect(rawCommand).not.toContain(secret);
+            expect(rawCommand).not.toContain('literal%%%%PATH%%%%');
+            expect(rawCommand).toContain('call ');
+            expect(rawCommand).toContain('env.cmd');
+            const envFileMatch = rawCommand.match(/call (?:"([^"]+)"|(\S+env\.cmd))/);
+            const envFile = envFileMatch?.[1] ?? envFileMatch?.[2];
+            expect(envFile).toBeDefined();
+            expect(readFileSync(envFile, 'utf8')).toContain(`set "ANTHROPIC_API_KEY=literal%%PATH%%"`);
+            rmSync(dirname(envFile), { recursive: true, force: true });
+            const envArgs = vi.mocked(buildTmuxShellCommandWithEnv).mock.calls.at(-1)?.[2];
+            expect(envArgs).not.toHaveProperty('ANTHROPIC_API_KEY');
+        }
+        finally {
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            if (savedApiKey === undefined)
+                delete process.env.ANTHROPIC_API_KEY;
+            else
+                process.env.ANTHROPIC_API_KEY = savedApiKey;
+        }
+    });
+    it('rejects newline values before composing a native psmux command', async () => {
+        const originalPlatform = process.platform;
+        const savedApiKey = process.env.ANTHROPIC_API_KEY;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        process.env.ANTHROPIC_API_KEY = 'line\nbreak';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+        try {
+            await expect(runClaude('/tmp', [], 'sid')).rejects.toThrow('Native Windows tmux command values cannot contain NUL, CR, or LF characters');
+        }
+        finally {
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+            if (savedApiKey === undefined)
+                delete process.env.ANTHROPIC_API_KEY;
+            else
+                process.env.ANTHROPIC_API_KEY = savedApiKey;
+        }
     });
     it('keeps POSIX preflight commands on MSYS2 Windows shells', () => {
         const originalPlatform = process.platform;
@@ -1125,7 +2280,7 @@ describe('runClaude outside-tmux — env forwarding', () => {
         vi.mocked(isNativeWindowsShell).mockReturnValue(false);
         runClaude('/tmp', ['--print-system-prompt', 'hello world'], 'sid');
         const rawCommand = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
-        expect(rawCommand).toContain('export CLAUDE_CONFIG_DIR=/custom/config');
+        expect(rawCommand).toContain("export CLAUDE_CONFIG_DIR='/custom/config';");
         expect(rawCommand).toContain('sleep 0.3');
         expect(rawCommand).toContain("perl -e 'use POSIX;tcflush(0,TCIFLUSH)' 2>/dev/null;");
         Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
@@ -1158,6 +2313,7 @@ describe('runClaude — --madmax on macOS forces tmux', () => {
     let processExitSpy;
     let stderrSpy;
     const savedTmux = process.env.TMUX;
+    const savedTmuxPane = process.env.TMUX_PANE;
     const originalPlatform = process.platform;
     beforeEach(() => {
         vi.resetAllMocks();
@@ -1175,6 +2331,12 @@ describe('runClaude — --madmax on macOS forces tmux', () => {
         }
         else {
             delete process.env.TMUX;
+        }
+        if (savedTmuxPane !== undefined) {
+            process.env.TMUX_PANE = savedTmuxPane;
+        }
+        else {
+            delete process.env.TMUX_PANE;
         }
     });
     it('exits 1 with brew hint when --madmax is used on darwin without tmux', () => {
@@ -1233,6 +2395,8 @@ describe('runClaude — --madmax on macOS forces tmux', () => {
     it('skips the install check when already inside tmux on darwin --madmax', () => {
         Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
         process.env.TMUX = '/tmp/tmux-501/default,1234,0';
+        process.env.TMUX_PANE = '%0';
+        mockValidTmuxPane();
         vi.mocked(isTmuxAvailable).mockReturnValue(false); // would normally fail, but TMUX env wins
         vi.mocked(resolveLaunchPolicy).mockReturnValue('inside-tmux');
         runClaude('/tmp', ['--madmax'], 'sid');

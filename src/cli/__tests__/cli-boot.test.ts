@@ -5,7 +5,7 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
@@ -16,17 +16,17 @@ const CLI_ENTRY = join(__dirname, '../../../bridge/cli.cjs');
 const CLI_SOURCE = join(__dirname, '../index.ts');
 
 // ---------------------------------------------------------------------------
-// Static: no duplicate command names in src/cli/index.ts
+// Static: no duplicate sibling command names in src/cli/index.ts
 // ---------------------------------------------------------------------------
 describe('CLI command registration — no duplicates', () => {
-  it('has no duplicate .command() names in src/cli/index.ts', () => {
+  it('has no duplicate sibling .command() registrations in src/cli/index.ts', () => {
     const source = readFileSync(CLI_SOURCE, 'utf-8');
-    // Match program.command('name') or .command('name') — capture the command name
-    const commandPattern = /\.command\(\s*['"]([^'"[\s]+)/g;
+    // Track the receiver so different parents may both have a `list` command.
+    const commandPattern = /\b(program|[A-Za-z_$][\w$]*Cmd)\s*\.command\(\s*['"]([^'"[\s]+)/g;
     const names: string[] = [];
     let match: RegExpExecArray | null;
     while ((match = commandPattern.exec(source)) !== null) {
-      names.push(match[1]);
+      names.push(`${match[1]}.${match[2]}`);
     }
 
     const seen = new Set<string>();
@@ -38,7 +38,7 @@ describe('CLI command registration — no duplicates', () => {
       seen.add(name);
     }
 
-    expect(duplicates, `Duplicate command names found: ${duplicates.join(', ')}`).toEqual([]);
+    expect(duplicates, `Duplicate sibling command registrations found: ${duplicates.join(', ')}`).toEqual([]);
   });
 });
 
@@ -67,7 +67,25 @@ describe('CLI runtime boot', () => {
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
+});
 
+describe('CLI command visibility', () => {
+  it('omc --help omits hidden internal and unreferenced commands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const help = buildProgram().helpInformation();
+    vi.unstubAllEnvs();
+
+    expect(help).toMatch(/^ {2}setup\s/m);
+    expect(help).toMatch(/^ {2}interop\s/m);
+    for (const name of ['info', 'test-prompt', 'update-reconcile', 'alias-retirement']) {
+      expect(help).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
+    }
+  });
+});
+
+describe('CLI launch flags', () => {
   it('omc --madmax does not throw duplicate command error', () => {
     // --madmax maps to --dangerously-skip-permissions for claude launch.
     // In test env, claude binary isn't available so it may fail for other reasons,

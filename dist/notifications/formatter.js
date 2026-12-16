@@ -66,25 +66,6 @@ export function formatSessionStart(payload) {
     return lines.join("\n");
 }
 /**
- * Format session-stop notification message.
- * Sent when persistent mode blocks a stop (mode is still active).
- */
-export function formatSessionStop(payload) {
-    const lines = [`# Session Continuing`, ""];
-    if (payload.activeMode) {
-        lines.push(`**Mode:** ${payload.activeMode}`);
-    }
-    if (payload.iteration != null && payload.maxIterations != null) {
-        lines.push(`**Iteration:** ${payload.iteration}/${payload.maxIterations}`);
-    }
-    if (payload.incompleteTasks != null && payload.incompleteTasks > 0) {
-        lines.push(`**Incomplete tasks:** ${payload.incompleteTasks}`);
-    }
-    lines.push("");
-    lines.push(buildFooter(payload, true));
-    return lines.join("\n");
-}
-/**
  * Format session-end notification message.
  * Full summary with duration, agents, modes, and context.
  */
@@ -360,6 +341,25 @@ export function formatAgentCall(payload) {
     return lines.join("\n");
 }
 /**
+ * Format approval-request notification message.
+ * Notifies the user that a graph run is paused on a human approval gate.
+ */
+export function formatApprovalRequest(payload) {
+    const lines = [`🔔 Approval Required`, ""];
+    if (payload.question) {
+        lines.push(payload.question);
+        lines.push("");
+    }
+    if (payload.approval) {
+        lines.push(`Run: \`${payload.approval.runId}\` | Activation: \`${payload.approval.activationId}\``);
+        lines.push("");
+    }
+    lines.push(`Reply or run \`omc graph approvals decide\` to approve/deny.`);
+    lines.push("");
+    lines.push(buildFooter(payload, true));
+    return lines.join("\n");
+}
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -368,6 +368,24 @@ export function formatAskUserQuestion(payload) {
     if (payload.question) {
         lines.push(`**Question:** ${payload.question}`);
         lines.push("");
+    }
+    if (payload.askUserQuestionPrompts?.length) {
+        for (const [promptIndex, prompt] of payload.askUserQuestionPrompts.entries()) {
+            if (payload.askUserQuestionPrompts.length > 1) {
+                lines.push(`**${prompt.header || `Question ${promptIndex + 1}`}:** ${prompt.question}`);
+            }
+            if (prompt.options.length > 0 || prompt.allowOther !== false) {
+                lines.push("**Options:**");
+                prompt.options.forEach((option, optionIndex) => {
+                    const description = option.description ? ` — ${option.description}` : "";
+                    lines.push(`${optionIndex + 1}. ${option.label}${description}`);
+                });
+                if (prompt.allowOther !== false) {
+                    lines.push(`${prompt.options.length + 1}. ${prompt.otherLabel || "Other"} — reply with free text`);
+                }
+                lines.push("");
+            }
+        }
     }
     lines.push(`Claude is waiting for your response.`);
     lines.push("");
@@ -382,18 +400,17 @@ export function formatNotification(payload) {
     switch (payload.event) {
         case "session-start":
             return formatSessionStart(payload);
-        case "session-stop":
-            return formatSessionStop(payload);
         case "session-end":
             return formatSessionEnd(payload);
         case "session-idle":
             return formatSessionIdle(payload);
         case "ask-user-question":
             return formatAskUserQuestion(payload);
+        case "approval-request":
+            return formatApprovalRequest(payload);
         case "agent-call":
             return formatAgentCall(payload);
         default:
             return payload.message || `Event: ${payload.event}`;
     }
 }
-//# sourceMappingURL=formatter.js.map

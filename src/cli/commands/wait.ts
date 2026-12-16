@@ -30,7 +30,7 @@ import {
   runDaemonForeground,
   isDaemonRunning,
 } from '../../features/rate-limit-wait/index.js';
-import type { DaemonConfig } from '../../features/rate-limit-wait/types.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS, type DaemonConfig } from '../../features/rate-limit-wait/types.js';
 
 export interface WaitOptions {
   json?: boolean;
@@ -101,6 +101,9 @@ export async function waitCommand(options: WaitOptions): Promise<void> {
       console.log(chalk.gray('   apt install tmux   (Linux)\n'));
     } else if (!daemonRunning) {
       console.log(chalk.cyan('💡 Want to auto-resume when the limit clears?'));
+      console.log(chalk.gray('   Claude Code 2.1.234+ resumes an interactive session logged in with claude.ai by itself'));
+      console.log(chalk.gray('   (autoContinueAtUsageLimit) when the reset is within 24 h. See that setting for the limits.'));
+      console.log(chalk.gray('   The daemon adds resume for the other cases.'));
       console.log(chalk.white('   Run: ') + chalk.green('omc wait --start'));
       console.log(chalk.gray('   (or: omc wait daemon start)\n'));
     } else {
@@ -108,7 +111,12 @@ export async function waitCommand(options: WaitOptions): Promise<void> {
       console.log(chalk.gray('  Your session will resume automatically when the limit clears.\n'));
     }
   } else if (isRateLimitStatusDegraded(rateLimitStatus)) {
-    console.log(chalk.yellow.bold('⚠️  Usage API Rate Limited'));
+    const degradedTitle = rateLimitStatus.apiErrorReason === 'rate_limited'
+      ? '⚠️  Usage API Rate Limited'
+      : rateLimitStatus.usingStaleData
+        ? '⚠️  Usage Data Stale'
+        : '⚠️  Usage API Error';
+    console.log(chalk.yellow.bold(degradedTitle));
     console.log(chalk.yellow(`\n${formatRateLimitStatus(rateLimitStatus)}\n`));
 
     if (daemonRunning) {
@@ -211,10 +219,9 @@ export async function waitDaemonCommand(
   action: 'start' | 'stop',
   options: WaitDaemonOptions
 ): Promise<void> {
-  const config: DaemonConfig = {
-    verbose: options.verbose,
-    pollIntervalMs: options.interval ? options.interval * 1000 : undefined,
-  };
+  const config: DaemonConfig = {};
+  if (options.verbose !== undefined) config.verbose = options.verbose;
+  if (options.interval !== undefined) config.pollIntervalMs = options.interval * 1000;
 
   if (action === 'start') {
     if (options.foreground) {
@@ -223,9 +230,10 @@ export async function waitDaemonCommand(
     } else {
       const result = startDaemon(config);
       if (result.success) {
+        const seconds = options.interval ?? DEFAULT_POLL_INTERVAL_SECONDS;
         console.log(chalk.green(`✓ ${result.message}`));
         console.log(chalk.gray('\nThe daemon will:'));
-        console.log(chalk.gray('  • Poll rate limit status every minute'));
+        console.log(chalk.gray(`  • Poll rate limit status every ${seconds} second${seconds === 1 ? '' : 's'}`));
         console.log(chalk.gray('  • Track blocked Claude Code sessions in tmux'));
         console.log(chalk.gray('  • Auto-resume sessions when rate limit clears'));
         console.log(chalk.gray('\nUse "omc wait status" to check daemon status'));
@@ -262,7 +270,9 @@ export async function waitDetectCommand(options: WaitDetectOptions): Promise<voi
     process.exit(1);
   }
 
-  console.log(chalk.blue('Scanning for blocked Claude Code sessions...\n'));
+  if (!options.json) {
+    console.log(chalk.blue('Scanning for blocked Claude Code sessions...\n'));
+  }
 
   const config: DaemonConfig = {
     paneLinesToCapture: options.lines,

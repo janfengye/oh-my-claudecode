@@ -4,12 +4,13 @@
  * Renders git repository name and branch information.
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { resolve, basename } from 'node:path';
 import { dim, cyan, green, red } from '../colors.js';
 import type { HudLabels } from '../types.js';
 import { DEFAULT_HUD_LABELS } from '../types.js';
+import { stripTrailingSlashes } from '../../utils/url.js';
 
 const CACHE_TTL_MS = 30_000;
 
@@ -35,6 +36,16 @@ const repoCache = new Map<string, CacheEntry<string | null>>();
 const branchCache = new Map<string, CacheEntry<string | null>>();
 const worktreeCache = new Map<string, CacheEntry<WorktreeDetection>>();
 const statusCache = new Map<string, CacheEntry<GitStatusCounts | null>>();
+
+function git(args: string[], cwd?: string): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf-8',
+    timeout: 1000,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  }).trim();
+}
 
 /**
  * Clear all git caches. Call in tests beforeEach to ensure a clean slate.
@@ -64,20 +75,15 @@ export function getGitRepoName(cwd?: string): string | null {
 
   let result: string | null = null;
   try {
-    const url = execSync('git remote get-url origin', {
-      cwd,
-      encoding: 'utf-8',
-      timeout: 1000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32' ? 'cmd.exe' : undefined,
-    }).trim();
+    const url = git(['remote', 'get-url', 'origin'], cwd);
 
     if (!url) {
       result = null;
     } else {
+      const normalizedUrl = stripTrailingSlashes(url);
       // Extract repo name from URL
       // Handles: https://github.com/user/repo.git, git@github.com:user/repo.git
-      const match = url.match(/\/([^/]+?)(?:\.git)?$/) || url.match(/:([^/]+?)(?:\.git)?$/);
+      const match = normalizedUrl.match(/\/([^/]+?)(?:\.git)?$/) || normalizedUrl.match(/:([^/]+?)(?:\.git)?$/);
       result = match ? match[1].replace(/\.git$/, '') : null;
     }
   } catch {
@@ -103,13 +109,7 @@ export function getGitBranch(cwd?: string): string | null {
 
   let result: string | null = null;
   try {
-    const branch = execSync('git branch --show-current', {
-      cwd,
-      encoding: 'utf-8',
-      timeout: 1000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32' ? 'cmd.exe' : undefined,
-    }).trim();
+    const branch = git(['branch', '--show-current'], cwd);
 
     result = branch || null;
   } catch {
@@ -135,18 +135,10 @@ export function getWorktreeInfo(cwd?: string): WorktreeDetection {
     return cached.value;
   }
 
-  const execOpts = {
-    cwd,
-    encoding: 'utf-8' as BufferEncoding,
-    timeout: 1000,
-    stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
-    shell: process.platform === 'win32' ? 'cmd.exe' : undefined,
-  };
-
   let result: WorktreeDetection = { isWorktree: false, worktreeName: null };
   try {
-    const gitDir = (execSync('git rev-parse --git-dir', execOpts) as string).trim();
-    const gitCommonDir = (execSync('git rev-parse --git-common-dir', execOpts) as string).trim();
+    const gitDir = git(['rev-parse', '--git-dir'], cwd);
+    const gitCommonDir = git(['rev-parse', '--git-common-dir'], cwd);
 
     // Canonicalize via realpathSync to handle symlinked repo paths
     let resolvedGitDir = resolve(key, gitDir);
@@ -175,13 +167,13 @@ export function getWorktreeInfo(cwd?: string): WorktreeDetection {
 export function renderGitRepo(cwd?: string): string | null {
   const repo = getGitRepoName(cwd);
   if (!repo) return null;
-  return `${dim('repo:')}${cyan(repo)}`;
+  return `${dim('repo:[')}${cyan(repo)}${dim(']')}`;
 }
 
 /**
  * Render git branch element.
  * When inside a linked worktree, appends the worktree name as suffix:
- *   branch:feature-x (wt:my-wt)
+ *   branch:[feature-x] wt:[my-wt]
  *
  * @param cwd - Working directory
  * @returns Formatted branch name or null
@@ -192,10 +184,10 @@ export function renderGitBranch(cwd?: string): string | null {
 
   const wtInfo = getWorktreeInfo(cwd);
   if (wtInfo.isWorktree && wtInfo.worktreeName) {
-    return `${dim('branch:')}${cyan(branch)} ${dim('(wt:')}${cyan(wtInfo.worktreeName)}${dim(')')}`;
+    return `${dim('branch:[')}${cyan(branch)}${dim(']')} ${dim('wt:[')}${cyan(wtInfo.worktreeName)}${dim(']')}`;
   }
 
-  return `${dim('branch:')}${cyan(branch)}`;
+  return `${dim('branch:[')}${cyan(branch)}${dim(']')}`;
 }
 
 /**
@@ -215,13 +207,7 @@ export function getGitStatusCounts(cwd?: string): GitStatusCounts | null {
 
   let result: GitStatusCounts | null = null;
   try {
-    const output = execSync('git --no-optional-locks status --porcelain -b', {
-      cwd,
-      encoding: 'utf-8',
-      timeout: 1000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32' ? 'cmd.exe' : undefined,
-    }).trim();
+    const output = git(['--no-optional-locks', 'status', '--porcelain', '-b'], cwd);
 
     let staged = 0, modified = 0, untracked = 0, ahead = 0, behind = 0;
 

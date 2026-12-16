@@ -1,7 +1,7 @@
 /**
  * Oh-My-ClaudeCode
  *
- * A multi-agent orchestration system for the Claude Agent SDK.
+ * A multi-agent orchestration library and Claude Code plugin runtime with Agent SDK helpers.
  * Inspired by oh-my-opencode, reimagined for Claude Code.
  *
  * Main features:
@@ -12,6 +12,7 @@
  * - Continuation enforcement: Ensures tasks complete before stopping
  * - Magic keywords: Special triggers for enhanced behaviors
  */
+import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
@@ -32,13 +33,18 @@ REPO_OWNER, REPO_NAME, GITHUB_API_URL, CLAUDE_CONFIG_DIR, VERSION_FILE,
 // Auto-update functions
 getInstalledVersion, saveVersionMetadata, checkForUpdates, performUpdate, formatUpdateNotification, shouldCheckForUpdates, backgroundUpdateCheck, compareVersions } from './features/auto-update.js';
 export * from './shared/index.js';
+// Lookout pre-flight danger scanning API.
+export { LookoutError, resolveBriefArg, scanLookout } from './features/lookout/index.js';
 // Hooks module exports
 export * from './hooks/index.js';
+// Team recovery and worker checkpoint public clients.
+export { recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome, readRecoverDeadWorkerV2Result, teamPublishTaskRecoveryCheckpoint, } from './team/index.js';
 // Features module exports (boulder-state, context-injector)
-export { BOULDER_DIR, BOULDER_FILE, BOULDER_STATE_PATH, NOTEPAD_DIR, NOTEPAD_BASE_PATH, PLANNER_PLANS_DIR, PLAN_EXTENSION, getBoulderFilePath, readBoulderState, writeBoulderState, appendSessionId, clearBoulderState, findPlannerPlans, getPlanProgress, getPlanName, createBoulderState, getPlanSummaries, hasBoulder, getActivePlanPath, 
+export { BOULDER_DIR, BOULDER_FILE, BOULDER_STATE_PATH, NOTEPAD_DIR, NOTEPAD_BASE_PATH, PLANNER_PLANS_DIR, PLAN_EXTENSION, getBoulderFilePath, readBoulderState, writeBoulderState, appendSessionId, clearBoulderState, findPlannerPlans, getPlanProgress, getPlanName, createBoulderState, getPlanSummaries, hasBoulder, getActivePlanPath, } from './features/boulder-state/index.js';
+export { 
 // Context Injector
-ContextCollector, contextCollector, injectPendingContext, injectContextIntoText, createContextInjectorHook } from './features/index.js';
-export { searchSessionHistory, parseSinceSpec } from './features/index.js';
+ContextCollector, contextCollector, injectPendingContext, injectContextIntoText, createContextInjectorHook } from './features/context-injector/index.js';
+export { searchSessionHistory, parseSinceSpec } from './features/session-history-search/index.js';
 // Agent module exports (modular agent system)
 export { isGptModel, isClaudeModel, getDefaultModelForCategory, 
 // Utilities
@@ -54,8 +60,9 @@ export { install, isInstalled, getInstallInfo, isClaudeInstalled, CLAUDE_CONFIG_
 /**
  * Create a OMC orchestration session
  *
- * This prepares all the configuration and options needed
- * to run a query with the Claude Agent SDK.
+ * Prepare configuration and options needed to run a local Node.js query
+ * with the Claude Agent SDK. This helper does not install or drive the
+ * interactive Claude Code plugin UI.
  *
  * @example
  * ```typescript
@@ -66,7 +73,7 @@ export { install, isInstalled, getInstallInfo, isClaudeInstalled, CLAUDE_CONFIG_
  *
  * // Use with Claude Agent SDK
  * for await (const message of query({
- *   prompt: session.processPrompt("ultrawork refactor the authentication module"),
+ *   prompt: session.processPrompt("analyze the authentication module"),
  *   ...session.queryOptions
  * })) {
  *   console.log(message);
@@ -74,16 +81,17 @@ export { install, isInstalled, getInstallInfo, isClaudeInstalled, CLAUDE_CONFIG_
  * ```
  */
 export function createOmcSession(options) {
+    const workingDirectory = resolve(options?.workingDirectory ?? process.cwd());
     // Load configuration
-    const loadedConfig = options?.skipConfigLoad ? {} : loadConfig();
+    const loadedConfig = options?.skipConfigLoad ? {} : loadConfig(workingDirectory);
     const config = {
         ...loadedConfig,
         ...options?.config
     };
     // Find and load context files
+    const contextFiles = findContextFiles(workingDirectory);
     let contextAddition = '';
     if (!options?.skipContextInjection && config.features?.autoContextInjection !== false) {
-        const contextFiles = findContextFiles(options?.workingDirectory);
         if (contextFiles.length > 0) {
             contextAddition = `\n\n## Project Context\n\n${loadContextFromFiles(contextFiles)}`;
         }
@@ -140,13 +148,14 @@ export function createOmcSession(options) {
     const state = {
         activeAgents: new Map(),
         backgroundTasks: [],
-        contextFiles: findContextFiles(options?.workingDirectory)
+        contextFiles
     };
     // Create background task manager
     const backgroundTaskManager = createBackgroundTaskManager(state, config);
     return {
         queryOptions: {
             options: {
+                cwd: workingDirectory,
                 systemPrompt,
                 agents,
                 mcpServers: {
@@ -164,6 +173,10 @@ export function createOmcSession(options) {
         backgroundTasks: backgroundTaskManager,
         shouldRunInBackground: (command) => shouldRunInBackgroundFn(command, backgroundTaskManager.getRunningCount(), backgroundTaskManager.getMaxTasks())
     };
+}
+/** Promise-based counterpart with the same ready in-process server. */
+export async function createOmcSessionAsync(options) {
+    return createOmcSession(options);
 }
 /**
  * Quick helper to process a prompt with OMC enhancements
@@ -185,4 +198,3 @@ export function getOmcSystemPrompt(options) {
     }
     return prompt;
 }
-//# sourceMappingURL=index.js.map

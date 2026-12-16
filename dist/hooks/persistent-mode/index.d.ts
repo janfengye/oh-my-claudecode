@@ -1,13 +1,12 @@
 /**
  * Persistent Mode Hook
  *
- * Unified handler for persistent work modes: ultrawork, ralph, and todo-continuation.
+ * Unified handler for persistent work modes (ralph, autopilot, autoresearch, ralplan, team, skill-active).
  * This hook intercepts Stop events and enforces work continuation based on:
- * 1. Active ultrawork mode with pending todos
- * 2. Active ralph loop (until cancelled via /oh-my-claudecode:cancel)
- * 3. Any pending todos (general enforcement)
+ * 1. Active ralph loop (until cancelled via /oh-my-claudecode:cancel)
+ * 2. Any pending todos (general enforcement)
  *
- * Priority order: Ralph > Ultrawork > Todo Continuation
+ * Priority order: Ralph > Todo Continuation
  */
 import { StopContext } from '../todo-continuation/index.js';
 import type { IdleNotificationRepoState } from './idle-repo-state.js';
@@ -23,14 +22,18 @@ export interface PersistentModeResult {
     shouldBlock: boolean;
     /** Message to inject into context */
     message: string;
-    /** Which mode triggered the block */
-    mode: 'ralph' | 'ultrawork' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'none';
+    /**
+     * Which mode triggered the block.
+     * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
+     */
+    mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
     /** Additional metadata */
     metadata?: {
         todoCount?: number;
         iteration?: number;
         maxIterations?: number;
         reinforcementCount?: number;
+        /** @deprecated No longer set; removed in the next major. */
         todoContinuationAttempts?: number;
         phase?: string;
         tasksCompleted?: number;
@@ -46,23 +49,15 @@ export declare function shouldWriteStateBack(statePath: string | null | undefine
  */
 export declare function hasPendingOwnedAsyncWork(directory: string, sessionId?: string): boolean;
 /**
- * Read last tool error from state directory.
+ * Read the last tool error recorded for this session.
  * Returns null if file doesn't exist or error is stale (>60 seconds old).
  */
-export declare function readLastToolError(directory: string): ToolErrorState | null;
-/**
- * Clear tool error state file atomically.
- */
-export declare function clearToolErrorState(directory: string): void;
+export declare function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null;
 /**
  * Generate retry guidance message for tool errors.
  * After 5+ retries, suggests alternative approaches.
  */
 export declare function getToolErrorRetryGuidance(toolError: ToolErrorState | null): string;
-/**
- * Reset todo-continuation attempt counter (call when todos actually change)
- */
-export declare function resetTodoContinuationAttempts(sessionId: string): void;
 /**
  * Read the session-idle notification cooldown in seconds from global OMC config.
  * Default: 60 seconds. 0 = disabled (no cooldown).
@@ -84,8 +79,10 @@ export declare function shouldSendIdleNotification(stateDir: string, sessionId?:
  */
 export declare function recordIdleNotificationSent(stateDir: string, sessionId?: string, repoState?: IdleNotificationRepoState | null): void;
 /**
- * Main persistent mode checker
- * Checks all persistent modes in priority order and returns appropriate action
+ * Main persistent mode checker.
+ * Resolves which mode (if any) should block, then applies the thinking-only
+ * streak guard so an active mode cannot loop forever re-injecting continuation
+ * prompts while the agent only emits thinking blocks and never tool_use (#3280).
  */
 export declare function checkPersistentModes(sessionId?: string, directory?: string, stopContext?: StopContext): Promise<PersistentModeResult>;
 /**
@@ -97,4 +94,3 @@ export declare function createHookOutput(result: PersistentModeResult): {
     continue: boolean;
     message?: string;
 };
-//# sourceMappingURL=index.d.ts.map

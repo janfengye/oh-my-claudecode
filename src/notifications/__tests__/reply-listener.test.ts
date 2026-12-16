@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { sanitizeReplyInput } from "../reply-listener.js";
+import { buildReplyInjectionSteps, sanitizeReplyInput } from "../reply-listener.js";
 
 describe("reply-listener", () => {
   describe("sanitizeReplyInput", () => {
@@ -18,6 +18,20 @@ describe("reply-listener", () => {
 
       const sanitized = sanitizeReplyInput(input);
       expect(sanitized).toBe(expected);
+    });
+
+    it("normalizes every CR/LF line ending before reply injection", () => {
+      const text = "first\rsecond\r\nthird\nfourth";
+      expect(sanitizeReplyInput(text)).toBe("first second third fourth");
+      expect(buildReplyInjectionSteps(text, "telegram", {
+        includePrefix: false, maxMessageLength: 500,
+      })).toEqual([
+        { kind: "literal", value: "first second third fourth" },
+        { kind: "key", value: "Enter" },
+      ]);
+      expect(buildReplyInjectionSteps("a\rb", "telegram", {
+        includePrefix: true, maxMessageLength: 19,
+      })[0]).toEqual({ kind: "literal", value: "[reply:telegram] a " });
     });
 
     it("escapes backticks", () => {
@@ -62,6 +76,39 @@ describe("reply-listener", () => {
       expect(result).toContain('\\$(sub)');
       expect(result).toContain('\\${var}');
       expect(result).not.toContain('\x00');
+    });
+  });
+
+  describe("AskUserQuestion reply injection", () => {
+    it("targets the Other/free-text field before submitting mobile reply text", () => {
+      const steps = buildReplyInjectionSteps(
+        "Use SQLite for tests",
+        "telegram",
+        { includePrefix: false, maxMessageLength: 500 },
+        { event: "ask-user-question", askUserQuestionOptionCount: 2, askUserQuestionAllowOther: true },
+      );
+
+      expect(steps).toEqual([
+        { kind: "key", value: "Down" },
+        { kind: "key", value: "Down" },
+        { kind: "key", value: "Enter" },
+        { kind: "literal", value: "Use SQLite for tests" },
+        { kind: "key", value: "Enter" },
+      ]);
+    });
+
+    it("keeps normal reply injection semantics for non AskUserQuestion messages", () => {
+      const steps = buildReplyInjectionSteps(
+        "continue",
+        "slack",
+        { includePrefix: true, maxMessageLength: 500 },
+        { event: "session-idle" },
+      );
+
+      expect(steps).toEqual([
+        { kind: "literal", value: "[reply:slack] continue" },
+        { kind: "key", value: "Enter" },
+      ]);
     });
   });
 
@@ -264,7 +311,7 @@ describe("reply-listener", () => {
     });
 
     it("detects stale PID file", () => {
-      const pid = 99999; // Non-existent process
+      const pid = 2_147_483_647; // Outside the supported PID range on test platforms
 
       // isProcessAlive would return false
       let isRunning = false;
@@ -331,6 +378,9 @@ describe("reply-listener", () => {
 
       expect(source).toContain("resolveDaemonModulePath");
       expect(source).toContain("['notifications', 'reply-listener.js']");
+      expect(source).toContain("pathToFileURL(modulePath).href");
+      expect(source).toContain("import(${JSON.stringify(moduleUrl)})");
+      expect(source).not.toContain("import('${modulePath}')");
     });
 
   });

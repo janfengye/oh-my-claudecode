@@ -6,6 +6,8 @@
  * blocking hooks.
  */
 import { request as httpsRequest } from "https";
+import { connect as netConnect } from "net";
+import { connect as tlsConnect } from "tls";
 import { parseMentionAllowedMentions, validateSlackMention, validateSlackChannel, validateSlackUsername, } from "./config.js";
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -13,6 +15,149 @@ const SEND_TIMEOUT_MS = 10_000;
 const DISPATCH_TIMEOUT_MS = 15_000;
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
+const TELEGRAM_API_HOST = "api.telegram.org";
+const TELEGRAM_API_PORT = 443;
+function firstEnvValue(names) {
+    for (const name of names) {
+        const value = process.env[name]?.trim();
+        if (value)
+            return value;
+    }
+    return undefined;
+}
+function normalizeNoProxyEntry(entry) {
+    if (!entry.startsWith("http://") && !entry.startsWith("https://")) {
+        return entry;
+    }
+    try {
+        const url = new URL(entry);
+        // URL.port drops explicit scheme-default ports, so inspect the raw authority.
+        const authority = entry
+            .slice(entry.indexOf("://") + 3)
+            .split(/[\\/?#]/, 1)[0] ?? "";
+        const hostPort = authority.slice(authority.lastIndexOf("@") + 1);
+        const hasExplicitPort = /:\d+$/.test(hostPort);
+        if (!url.port && !hasExplicitPort)
+            return url.hostname.toLowerCase();
+        const port = url.port || (url.protocol === "https:" ? "443" : "80");
+        return `${url.hostname.toLowerCase()}:${port}`;
+    }
+    catch {
+        return entry;
+    }
+}
+function shouldBypassProxy(hostname, port) {
+    const noProxy = firstEnvValue(["NO_PROXY", "no_proxy"]);
+    if (!noProxy)
+        return false;
+    const host = hostname.toLowerCase();
+    return noProxy.split(",").some((rawEntry) => {
+        const entry = rawEntry.trim().toLowerCase();
+        if (!entry)
+            return false;
+        if (entry === "*")
+            return true;
+        const normalizedEntry = normalizeNoProxyEntry(entry);
+        const match = /^(.*?)(?::(\d+))?$/.exec(normalizedEntry);
+        if (!match || (match[2] && Number(match[2]) !== port))
+            return false;
+        const entryHost = match[1].startsWith(".") ? match[1].slice(1) : match[1];
+        return host === entryHost || host.endsWith(`.${entryHost}`);
+    });
+}
+function getTelegramProxyUrl() {
+    if (shouldBypassProxy(TELEGRAM_API_HOST, TELEGRAM_API_PORT))
+        return undefined;
+    const proxy = firstEnvValue([
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]);
+    if (!proxy)
+        return undefined;
+    try {
+        return new URL(proxy);
+    }
+    catch {
+        return undefined;
+    }
+}
+function createTelegramProxyConnection(proxyUrl) {
+    return ((_options, callback) => {
+        const proxyHost = proxyUrl.hostname;
+        const proxyPort = Number(proxyUrl.port || (proxyUrl.protocol === "https:" ? 443 : 80));
+        const connectSocket = proxyUrl.protocol === "https:"
+            ? tlsConnect({ host: proxyHost, port: proxyPort, servername: proxyHost })
+            : netConnect({ host: proxyHost, port: proxyPort });
+        let tlsSocket;
+        let settled = false;
+        const handshakeTimer = setTimeout(() => {
+            fail(new Error("Proxy CONNECT timeout"));
+        }, SEND_TIMEOUT_MS);
+        const fail = (error) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(handshakeTimer);
+            connectSocket.destroy();
+            tlsSocket?.destroy();
+            callback(error);
+        };
+        connectSocket.once("error", fail);
+        connectSocket.once(proxyUrl.protocol === "https:" ? "secureConnect" : "connect", () => {
+            const auth = proxyUrl.username || proxyUrl.password
+                ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString("base64")}\r\n`
+                : "";
+            connectSocket.write(`CONNECT ${TELEGRAM_API_HOST}:${TELEGRAM_API_PORT} HTTP/1.1\r\n` +
+                `Host: ${TELEGRAM_API_HOST}:${TELEGRAM_API_PORT}\r\n` +
+                auth +
+                "Connection: close\r\n\r\n");
+        });
+        let response = Buffer.alloc(0);
+        connectSocket.on("data", (chunk) => {
+            response = Buffer.concat([response, chunk]);
+            const headerEnd = response.indexOf("\r\n\r\n");
+            if (headerEnd === -1)
+                return;
+            const statusLine = response.toString("ascii", 0, headerEnd).split("\r\n")[0] || "";
+            const status = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine)?.[1];
+            if (!status || !status.startsWith("2")) {
+                fail(new Error(`Proxy CONNECT failed: ${status || "unknown"}`));
+                return;
+            }
+            connectSocket.removeAllListeners("data");
+            connectSocket.removeListener("error", fail);
+            tlsSocket = tlsConnect({ socket: connectSocket, servername: TELEGRAM_API_HOST }, () => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(handshakeTimer);
+                callback(null, tlsSocket);
+            });
+            tlsSocket.once("error", fail);
+        });
+        return undefined;
+    });
+}
+function telegramRequestOptions(bodyLength, botToken) {
+    const options = {
+        hostname: TELEGRAM_API_HOST,
+        path: `/bot${botToken}/sendMessage`,
+        method: "POST",
+        family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
+        headers: {
+            "Content-Type": "application/json",
+            "Content-Length": bodyLength,
+        },
+        timeout: SEND_TIMEOUT_MS,
+    };
+    const proxyUrl = getTelegramProxyUrl();
+    if (proxyUrl) {
+        options.createConnection = createTelegramProxyConnection(proxyUrl);
+    }
+    return options;
+}
 /**
  * Compose Discord message content with mention prefix.
  * Enforces the 2000-char Discord content limit by truncating the message body.
@@ -212,17 +357,7 @@ export async function sendTelegram(config, payload) {
             parse_mode: config.parseMode || "Markdown",
         });
         const result = await new Promise((resolve) => {
-            const req = httpsRequest({
-                hostname: "api.telegram.org",
-                path: `/bot${config.botToken}/sendMessage`,
-                method: "POST",
-                family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
-                headers: {
-                    "Content-Type": "application/json",
-                    "Content-Length": Buffer.byteLength(body),
-                },
-                timeout: SEND_TIMEOUT_MS,
-            }, (res) => {
+            const req = httpsRequest(telegramRequestOptions(Buffer.byteLength(body), config.botToken), (res) => {
                 // Collect response chunks to parse message_id
                 const chunks = [];
                 res.on("data", (chunk) => chunks.push(chunk));
@@ -424,6 +559,7 @@ export async function sendWebhook(config, payload) {
                 reason: payload.reason,
                 active_mode: payload.activeMode,
                 question: payload.question,
+                ask_user_question_prompts: payload.askUserQuestionPrompts,
                 ...(payload.replyChannel && { channel: payload.replyChannel }),
                 ...(payload.replyTarget && { to: payload.replyTarget }),
                 ...(payload.replyThread && { thread_id: payload.replyThread }),
@@ -559,114 +695,3 @@ export async function dispatchNotifications(config, event, payload, platformMess
             clearTimeout(timer);
     }
 }
-// ============================================================================
-// CUSTOM INTEGRATION DISPATCH (Added for Notification Refactor)
-// ============================================================================
-import { execFile } from "child_process";
-import { promisify } from "util";
-import { interpolateTemplate } from "./template-engine.js";
-import { getCustomIntegrationsForEvent } from "./config.js";
-const execFileAsync = promisify(execFile);
-/**
- * Send a webhook notification for a custom integration.
- */
-export async function sendCustomWebhook(integration, payload) {
-    const config = integration.config;
-    try {
-        // Interpolate template variables
-        const url = interpolateTemplate(config.url, payload);
-        const body = interpolateTemplate(config.bodyTemplate, payload);
-        // Prepare headers
-        const headers = {};
-        for (const [key, value] of Object.entries(config.headers)) {
-            headers[key] = interpolateTemplate(value, payload);
-        }
-        // Use native fetch (Node.js 18+)
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), config.timeout);
-        try {
-            const response = await fetch(url, {
-                method: config.method,
-                headers,
-                body: config.method !== 'GET' ? body : undefined,
-                signal: controller.signal,
-            });
-            if (!response.ok) {
-                return {
-                    platform: "webhook",
-                    success: false,
-                    error: `HTTP ${response.status}: ${response.statusText}`,
-                };
-            }
-            return {
-                platform: "webhook",
-                success: true,
-            };
-        }
-        finally {
-            clearTimeout(timeout);
-        }
-    }
-    catch (error) {
-        return {
-            platform: "webhook",
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-        };
-    }
-}
-/**
- * Execute a CLI command for a custom integration.
- * Uses execFile (not shell) for security.
- */
-export async function sendCustomCli(integration, payload) {
-    const config = integration.config;
-    try {
-        // Interpolate template variables into arguments
-        const args = config.args.map((arg) => interpolateTemplate(arg, payload));
-        // Execute using execFile (array args, no shell injection possible)
-        await execFileAsync(config.command, args, {
-            timeout: config.timeout,
-            killSignal: "SIGTERM",
-        });
-        return {
-            platform: "webhook", // Group with webhooks in results
-            success: true,
-        };
-    }
-    catch (error) {
-        return {
-            platform: "webhook",
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-        };
-    }
-}
-/**
- * Dispatch notifications for custom integrations.
- */
-export async function dispatchCustomIntegrations(event, payload) {
-    const integrations = getCustomIntegrationsForEvent(event);
-    if (integrations.length === 0)
-        return [];
-    const results = [];
-    for (const integration of integrations) {
-        let result;
-        if (integration.type === "webhook") {
-            result = await sendCustomWebhook(integration, payload);
-        }
-        else if (integration.type === "cli") {
-            result = await sendCustomCli(integration, payload);
-        }
-        else {
-            result = {
-                platform: "webhook",
-                success: false,
-                error: `Unknown integration type: ${integration.type}`,
-            };
-        }
-        results.push(result);
-    }
-    return results;
-}
-//# sourceMappingURL=dispatcher.js.map

@@ -8,15 +8,21 @@ import {
   parseCliOutput,
   isPromptModeAgent,
   getPromptModeArgs,
+  isHeadlessSupportedOnPlatform,
+  validateCliAvailable,
   isCliAvailable,
   shouldLoadShellRc,
   resolveCliBinaryPath,
   clearResolvedPathCache,
   validateCliBinaryPath,
   resolveClaudeWorkerModel,
+  resolveDefaultWorkerModel,
   shouldUseClaudeBareMode,
   _testInternals,
+  buildValidatedWorkerLaunchDescriptor,
+  validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import type { CliAgentType } from '../model-contract.js';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -73,6 +79,28 @@ describe('model-contract', () => {
       clearResolvedPathCache();
     });
 
+    it('resolveCliBinaryPath selects the PATHEXT candidate over an npm extensionless shim on win32', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      const restorePlatform = setProcessPlatform('win32');
+      vi.stubEnv('PATHEXT', '.COM;.EXE;.BAT;.CMD');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      mockSpawnSync.mockReturnValue({
+        status: 0,
+        stdout: 'C:\\Users\\dev\\AppData\\Roaming\\npm\\codex\r\nC:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd\r\n',
+        stderr: '', pid: 0, output: [], signal: null,
+      } as any);
+      try {
+        clearResolvedPathCache();
+        expect(resolveCliBinaryPath('codex')).toBe('C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd');
+      } finally {
+        clearResolvedPathCache();
+        warn.mockRestore();
+        vi.unstubAllEnvs();
+        restorePlatform();
+        mockSpawnSync.mockRestore();
+      }
+    });
+
     it('resolveCliBinaryPath rejects unsafe names and paths', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       expect(() => resolveCliBinaryPath('../evil')).toThrow('Invalid CLI binary name');
@@ -112,6 +140,38 @@ describe('model-contract', () => {
       expect(prefixes).toContain('/usr/local/bin');
       expect(prefixes).toContain('/usr/bin');
     });
+
+    it('isTrustedPrefix enforces directory boundaries (no sibling-prefix bypass)', () => {
+      const origHome = process.env.HOME;
+      process.env.HOME = '/home/tester';
+      try {
+        const { isTrustedPrefix } = _testInternals;
+        // exact trusted dir + true descendants are trusted
+        expect(isTrustedPrefix('/usr/bin')).toBe(true);
+        expect(isTrustedPrefix('/usr/bin/codex')).toBe(true);
+        expect(isTrustedPrefix('/usr/local/bin/claude')).toBe(true);
+        expect(isTrustedPrefix('/opt/homebrew/bin/gemini')).toBe(true);
+        expect(isTrustedPrefix('/home/tester/.local/bin/cli')).toBe(true);
+        // siblings whose name merely begins with a trusted prefix are NOT trusted
+        expect(isTrustedPrefix('/usr/bin-malicious/cli')).toBe(false);
+        expect(isTrustedPrefix('/home/tester/.local/bin-evil/cli')).toBe(false);
+        expect(isTrustedPrefix('/opt/homebrew-evil/x')).toBe(false);
+        expect(isTrustedPrefix('/home/tester/Downloads/cli')).toBe(false);
+        // custom trusted dirs (OMC_TRUSTED_CLI_DIRS) get the same boundary check
+        const origCustom = process.env.OMC_TRUSTED_CLI_DIRS;
+        process.env.OMC_TRUSTED_CLI_DIRS = '/opt/mybins';
+        try {
+          expect(isTrustedPrefix('/opt/mybins/grok')).toBe(true);
+          expect(isTrustedPrefix('/opt/mybins-evil/grok')).toBe(false);
+        } finally {
+          if (origCustom === undefined) delete process.env.OMC_TRUSTED_CLI_DIRS;
+          else process.env.OMC_TRUSTED_CLI_DIRS = origCustom;
+        }
+      } finally {
+        if (origHome === undefined) delete process.env.HOME;
+        else process.env.HOME = origHome;
+      }
+    });
   });
   describe('getContract', () => {
     it('returns contract for claude', () => {
@@ -129,8 +189,83 @@ describe('model-contract', () => {
       expect(c.agentType).toBe('gemini');
       expect(c.binary).toBe('gemini');
     });
+    it('returns contract for grok', () => {
+      const c = getContract('grok');
+      expect(c.agentType).toBe('grok');
+      expect(c.binary).toBe('grok');
+      expect(c.supportsPromptMode).toBe(true);
+    });
+    it('returns contract for antigravity', () => {
+      const c = getContract('antigravity');
+      expect(c.agentType).toBe('antigravity');
+      expect(c.binary).toBe('agy');
+      expect(c.supportsPromptMode).toBe(true);
+      expect(c.promptModeFlag).toBe('-p');
+      // Points to official install instructions, not a raw pipe-to-shell command.
+      expect(c.installInstructions).toContain('antigravity.google');
+      expect(c.installInstructions).not.toContain('| bash');
+    });
     it('throws for unknown agent type', () => {
       expect(() => getContract('unknown' as any)).toThrow('Unknown agent type');
+    });
+
+    describe('antigravity Windows headless support (omc team)', () => {
+      it('reports antigravity headless supported on all platforms (including Windows)', () => {
+        // Fixed in agy 1.0.15/1.1.1 (google-antigravity/antigravity-cli#76).
+        // Team path spawns without shell to avoid cmd.exe parsing issues.
+        expect(isHeadlessSupportedOnPlatform('antigravity', 'win32')).toBe(true);
+        expect(isHeadlessSupportedOnPlatform('antigravity', 'darwin')).toBe(true);
+        expect(isHeadlessSupportedOnPlatform('antigravity', 'linux')).toBe(true);
+        // Other prompt-mode providers also supported on Windows.
+        expect(isHeadlessSupportedOnPlatform('gemini', 'win32')).toBe(true);
+        expect(isHeadlessSupportedOnPlatform('grok', 'win32')).toBe(true);
+      });
+
+      it('getPromptModeArgs builds antigravity args on Windows (uses shell: false spawn)', () => {
+        const restore = setProcessPlatform('win32');
+        try {
+          // Fixed: antigravity now works on Windows when spawned without shell.
+          expect(getPromptModeArgs('antigravity', '/path/to/inbox.md')).toEqual(['-p', '/path/to/inbox.md']);
+          // Other providers also work on Windows.
+          expect(getPromptModeArgs('gemini', '/path/to/inbox.md')).toEqual(['-p', '/path/to/inbox.md']);
+        } finally {
+          restore();
+        }
+      });
+
+      it('getPromptModeArgs builds antigravity args on macOS/Linux', () => {
+        const restore = setProcessPlatform('darwin');
+        try {
+          expect(getPromptModeArgs('antigravity', '/path/to/inbox.md')).toEqual(['-p', '/path/to/inbox.md']);
+        } finally {
+          restore();
+        }
+      });
+
+      it('validateCliAvailable accepts antigravity on all platforms', () => {
+        // Since antigravity headless is now supported on Windows, validation should not reject it.
+        // This assumes agy is installed; missing binary is caught separately by ensureBinary().
+        const restore = setProcessPlatform('win32');
+        try {
+          // We cannot fully test validateCliAvailable here without mocking the binary check,
+          // but we can confirm that the platform check no longer throws.
+          // The function itself may throw for other reasons (binary not found), but not
+          // for platform rejection.
+          const mockSpawnSync = vi.mocked(spawnSync);
+          mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: '1.3.0\n', stderr: '' } as any);
+          try {
+            validateCliAvailable('antigravity');
+            // If we reach here, the platform check passed (binary check may still fail).
+          } catch (e) {
+            // Only fail if the error mentions platform unsupported on Windows.
+            if (e instanceof Error && /not supported on Windows/.test(e.message)) {
+              throw e;
+            }
+          }
+        } finally {
+          restore();
+        }
+      });
     });
 
     it('blocks codex when external LLM is disabled', async () => {
@@ -158,6 +293,24 @@ describe('model-contract', () => {
         const { clearSecurityConfigCache } = await import('../../lib/security-config.js');
         clearSecurityConfigCache();
         expect(() => getContract('gemini')).toThrow('blocked by security policy');
+      } finally {
+        if (origSecurity === undefined) {
+          delete process.env.OMC_SECURITY;
+        } else {
+          process.env.OMC_SECURITY = origSecurity;
+        }
+        const { clearSecurityConfigCache } = await import('../../lib/security-config.js');
+        clearSecurityConfigCache();
+      }
+    });
+
+    it('blocks grok when external LLM is disabled', async () => {
+      const origSecurity = process.env.OMC_SECURITY;
+      process.env.OMC_SECURITY = 'strict';
+      try {
+        const { clearSecurityConfigCache } = await import('../../lib/security-config.js');
+        clearSecurityConfigCache();
+        expect(() => getContract('grok')).toThrow('blocked by security policy');
       } finally {
         if (origSecurity === undefined) {
           delete process.env.OMC_SECURITY;
@@ -236,6 +389,93 @@ describe('model-contract', () => {
       expect(args).toContain('yolo');
       expect(args).not.toContain('-p');
     });
+    it('antigravity leads with --dangerously-skip-permissions (no --print; -p is appended later by getPromptModeArgs)', () => {
+      const noModel = buildLaunchArgs('antigravity', { teamName: 't', workerName: 'w', cwd: '/tmp' });
+      expect(noModel).toEqual(['--dangerously-skip-permissions']);
+      expect(noModel).not.toContain('--model');
+      // -p is NOT in buildLaunchArgs: agy's -p takes the prompt as its value and
+      // is appended (with the instruction) by getPromptModeArgs.
+      expect(noModel).not.toContain('-p');
+      expect(noModel).not.toContain('--print');
+
+      const withModel = buildLaunchArgs('antigravity', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'Gemini 3.1 Pro (High)' });
+      expect(withModel).toEqual(['--dangerously-skip-permissions', '--model', 'Gemini 3.1 Pro (High)']);
+      // approval flag precedes --model
+      expect(withModel.indexOf('--dangerously-skip-permissions')).toBeLessThan(withModel.indexOf('--model'));
+    });
+    it('antigravity appends extraFlags after the model flag', () => {
+      const args = buildLaunchArgs('antigravity', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'm', extraFlags: ['--foo'] });
+      expect(args).toEqual(['--dangerously-skip-permissions', '--model', 'm', '--foo']);
+    });
+    it('grok includes --always-approve with no model and appends --model <m> when given', () => {
+      const noModel = buildLaunchArgs('grok', { teamName: 't', workerName: 'w', cwd: '/tmp' });
+      expect(noModel).toEqual(['--always-approve']);
+      expect(noModel).not.toContain('--model');
+
+      const withModel = buildLaunchArgs('grok', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'grok-4-fast' });
+      expect(withModel).toEqual(['--always-approve', '--model', 'grok-4-fast']);
+    });
+    it('cursor leads with --force --trust and appends --model <m> when given (issue #3880)', () => {
+      const noModel = buildLaunchArgs('cursor', { teamName: 't', workerName: 'w', cwd: '/tmp' });
+      expect(noModel).toEqual(['--force', '--trust']);
+      expect(noModel).not.toContain('--model');
+
+      const emptyModel = buildLaunchArgs('cursor', { teamName: 't', workerName: 'w', cwd: '/tmp', model: '' });
+      expect(emptyModel).toEqual(['--force', '--trust']);
+      expect(emptyModel).not.toContain('--model');
+
+      const withModel = buildLaunchArgs('cursor', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'cursor-grok-4.6-high' });
+      expect(withModel).toEqual(['--force', '--trust', '--model', 'cursor-grok-4.6-high']);
+    });
+    it('cursor appends extraFlags after the model flag (issue #3880)', () => {
+      const args = buildLaunchArgs('cursor', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'composer-2.5', extraFlags: ['--foo'] });
+      expect(args).toEqual(['--force', '--trust', '--model', 'composer-2.5', '--foo']);
+
+      const noModel = buildLaunchArgs('cursor', { teamName: 't', workerName: 'w', cwd: '/tmp', extraFlags: ['--foo'] });
+      expect(noModel).toEqual(['--force', '--trust', '--foo']);
+    });
+    it('cursor keeps required trust flags singular when extra flags repeat them', () => {
+      const args = buildLaunchArgs('cursor', {
+        teamName: 't', workerName: 'w', cwd: '/tmp',
+        extraFlags: ['--trust', '--force', '--trust', '--foo'],
+      });
+      expect(args).toEqual(['--force', '--trust', '--foo']);
+      expect(countArg(args, '--force')).toBe(1);
+      expect(countArg(args, '--trust')).toBe(1);
+    });
+    it('cursor removes documented force aliases from extra flags', () => {
+      const args = buildLaunchArgs('cursor', {
+        teamName: 't', workerName: 'w', cwd: '/tmp',
+        extraFlags: ['-f', '--yolo', '--force', '--trust'],
+      });
+      expect(args).toEqual(['--force', '--trust']);
+    });
+    it('cursor worker argv leads with the cursor-agent binary then approval flags', () => {
+      const argv = buildWorkerArgv('cursor', {
+        teamName: 'cursor-team', workerName: 'w', cwd: '/tmp',
+        model: 'cursor-grok-4.6-high', resolvedBinaryPath: '/usr/local/bin/cursor-agent',
+      });
+      expect(argv).toEqual([
+        '/usr/local/bin/cursor-agent', '--force', '--trust', '--model', 'cursor-grok-4.6-high',
+      ]);
+    });
+    it('every CLI provider carries an approval-bypass flag so no worker pane can block on a prompt', () => {
+      // A team worker pane has nobody to answer an approval or trust question.
+      // cursor was the sole provider launched bare, which stranded it on
+      // "Workspace Trust Required" in any directory cursor had not seen before.
+      const approvalFlags: Record<string, string> = {
+        claude: '--dangerously-skip-permissions',
+        codex: '--dangerously-bypass-approvals-and-sandbox',
+        gemini: '--approval-mode',
+        grok: '--always-approve',
+        antigravity: '--dangerously-skip-permissions',
+        cursor: '--trust',
+      };
+      for (const [agent, flag] of Object.entries(approvalFlags)) {
+        const args = buildLaunchArgs(agent as CliAgentType, { teamName: 't', workerName: 'w', cwd: '/tmp' });
+        expect(args, `${agent} must bypass approval prompts`).toContain(flag);
+      }
+    });
     it('passes model flag when specified', () => {
       const args = buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-4' });
       expect(args).toContain('--model');
@@ -273,6 +513,48 @@ describe('model-contract', () => {
       const args = buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-4o' });
       expect(args).toContain('gpt-4o');
     });
+    
+    it('claude includes --effort when reasoningEffort is provided', () => {
+      const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', reasoningEffort: 'high' });
+      expect(args).toContain('--effort');
+      expect(args).toContain('high');
+    });
+    
+    it('codex includes -c model_reasoning_effort when reasoningEffort is provided', () => {
+      const args = buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', reasoningEffort: 'ultra' });
+      expect(args).toContain('-c');
+      expect(args).toContain('model_reasoning_effort="ultra"');
+    });
+    
+    it('antigravity includes --effort when reasoningEffort is provided', () => {
+      const args = buildLaunchArgs('antigravity', { teamName: 't', workerName: 'w', cwd: '/tmp', reasoningEffort: 'medium' });
+      expect(args).toContain('--effort');
+      expect(args).toContain('medium');
+    });
+    
+    it('grok passes --reasoning-effort <value> ahead of the prompt-mode -p', () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor('grok', {
+        teamName: 'grok-team', workerName: 'w', cwd: '/tmp', model: 'grok-4.7',
+        resolvedBinaryPath: '/usr/local/bin/grok', reasoningEffort: 'high',
+      }, getPromptModeArgs('grok', 'Read inbox'));
+      const effortAt = args.indexOf('--reasoning-effort');
+      expect(effortAt).toBeGreaterThanOrEqual(0);
+      expect(args[effortAt + 1]).toBe('high');
+      expect(args.slice(-2)).toEqual(['-p', 'Read inbox']);
+      expect(effortAt).toBeLessThan(args.indexOf('-p'));
+    });
+
+    it.each(['gemini', 'cursor'] as const)('%s ignores reasoningEffort (no verified CLI flag)', (agent) => {
+      const args = buildLaunchArgs(agent, { teamName: 't', workerName: 'w', cwd: '/tmp', reasoningEffort: 'high' });
+      expect(args).not.toContain('--effort');
+      expect(args.some((a) => a.includes('reasoning_effort'))).toBe(false);
+    });
+
+    it('does not include reasoning effort flags when reasoningEffort is not provided', () => {
+      const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp' });
+      expect(args).not.toContain('--effort');
+      expect(args).not.toContain('model_reasoning_effort');
+    });
   });
 
   describe('getWorkerEnv', () => {
@@ -283,8 +565,21 @@ describe('model-contract', () => {
       expect(env.OMC_WORKER_AGENT_TYPE).toBe('codex');
     });
 
-    it('propagates allowlisted model selection env vars into worker startup env', () => {
+    it.each(['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'] as const)(
+      'propagates OMC_STATE_DIR to %s workers',
+      (agentType) => {
+        const env = getWorkerEnv('my-team', 'worker-1', agentType, {
+          OMC_STATE_DIR: '/private/tmp/omc-central-state',
+        });
+        expect(env.OMC_STATE_DIR).toBe('/private/tmp/omc-central-state');
+      },
+    );
+
+    it('propagates allowlisted Claude startup env vars into worker startup env', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
+        CLAUDE_SECURESTORAGE_CONFIG_DIR: '/home/tester/.claude-secure-storage',
+        CLAUDE_CODE_EFFORT_LEVEL: 'high',
         ANTHROPIC_MODEL: 'claude-opus-4-1',
         CLAUDE_MODEL: 'claude-sonnet-4-5',
         ANTHROPIC_BASE_URL: 'https://example-gateway.invalid',
@@ -301,8 +596,12 @@ describe('model-contract', () => {
         OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL: 'gpt-5',
         OMC_GEMINI_DEFAULT_MODEL: 'gemini-2.5-pro',
         ANTHROPIC_API_KEY: 'should-not-be-forwarded',
+        ANTHROPIC_AUTH_TOKEN: 'should-not-be-forwarded',
       });
 
+      expect(env.CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-third-party');
+      expect(env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe('/home/tester/.claude-secure-storage');
+      expect(env.CLAUDE_CODE_EFFORT_LEVEL).toBe('high');
       expect(env.ANTHROPIC_MODEL).toBe('claude-opus-4-1');
       expect(env.CLAUDE_MODEL).toBe('claude-sonnet-4-5');
       expect(env.ANTHROPIC_BASE_URL).toBe('https://example-gateway.invalid');
@@ -319,10 +618,39 @@ describe('model-contract', () => {
       expect(env.OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL).toBe('gpt-5');
       expect(env.OMC_GEMINI_DEFAULT_MODEL).toBe('gemini-2.5-pro');
       expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    });
+
+    it('does not propagate Claude-only profile env vars to non-Claude workers', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
+        CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
+        CLAUDE_CODE_EFFORT_LEVEL: 'high',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+      expect(env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
     });
 
     it('rejects invalid team names', () => {
       expect(() => getWorkerEnv('Bad-Team', 'worker-1', 'codex')).toThrow('Invalid team name');
+    });
+
+    it('includes OMC_TEAM_ROLE when role is provided', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', process.env, 'executor');
+      expect(env.OMC_TEAM_ROLE).toBe('executor');
+    });
+
+    it('does not include OMC_TEAM_ROLE when role is not provided', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude');
+      expect(env.OMC_TEAM_ROLE).toBeUndefined();
+    });
+
+    it('includes OMC_TEAM_ROLE for any role type', () => {
+      const roles = ['architect', 'code-reviewer', 'orchestrator'];
+      for (const role of roles) {
+        const env = getWorkerEnv('my-team', 'worker-1', 'claude', process.env, role);
+        expect(env.OMC_TEAM_ROLE).toBe(role);
+      }
     });
   });
 
@@ -409,7 +737,7 @@ describe('model-contract', () => {
 
       isCliAvailable('codex');
 
-      expect(mockSpawnSync).toHaveBeenNthCalledWith(1, 'where', ['codex'], { timeout: 5000, encoding: 'utf8' });
+      expect(mockSpawnSync).toHaveBeenNthCalledWith(1, 'where', ['$PATH:codex'], { timeout: 5000, encoding: 'utf8' });
       expect(mockSpawnSync).toHaveBeenNthCalledWith(
         2,
         'C:\\Windows\\System32\\cmd.exe',
@@ -433,7 +761,7 @@ describe('model-contract', () => {
 
       isCliAvailable('gemini');
 
-      expect(mockSpawnSync).toHaveBeenNthCalledWith(1, 'where', ['gemini'], { timeout: 5000, encoding: 'utf8' });
+      expect(mockSpawnSync).toHaveBeenNthCalledWith(1, 'where', ['$PATH:gemini'], { timeout: 5000, encoding: 'utf8' });
       expect(mockSpawnSync).toHaveBeenNthCalledWith(2, 'gemini', ['--version'], { timeout: 5000, shell: true });
       restorePlatform();
       clearResolvedPathCache();
@@ -458,6 +786,30 @@ describe('model-contract', () => {
       const c = getContract('codex');
       expect(c.supportsPromptMode).toBe(false);
       expect(c.promptModeFlag).toBeUndefined();
+    });
+
+    it('grok supports prompt mode', () => {
+      expect(isPromptModeAgent('grok')).toBe(true);
+      const c = getContract('grok');
+      expect(c.supportsPromptMode).toBe(true);
+      expect(c.promptModeFlag).toBe('-p');
+    });
+
+    it('antigravity supports prompt mode', () => {
+      expect(isPromptModeAgent('antigravity')).toBe(true);
+      const c = getContract('antigravity');
+      expect(c.supportsPromptMode).toBe(true);
+      expect(c.promptModeFlag).toBe('-p');
+    });
+
+    it('getPromptModeArgs returns flag + instruction for antigravity', () => {
+      const args = getPromptModeArgs('antigravity', 'Read inbox');
+      expect(args).toEqual(['-p', 'Read inbox']);
+    });
+
+    it('getPromptModeArgs returns flag + instruction for grok', () => {
+      const args = getPromptModeArgs('grok', 'Read inbox');
+      expect(args).toEqual(['-p', 'Read inbox']);
     });
 
     it('getPromptModeArgs returns flag + instruction for gemini', () => {
@@ -566,4 +918,95 @@ describe('model-contract', () => {
       vi.unstubAllEnvs();
     });
   });
+
+  describe('resolveDefaultWorkerModel', () => {
+    it.each([
+      ['codex', 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL', 'OMC_CODEX_DEFAULT_MODEL'],
+      ['gemini', 'OMC_EXTERNAL_MODELS_DEFAULT_GEMINI_MODEL', 'OMC_GEMINI_DEFAULT_MODEL'],
+      ['antigravity', 'OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL', 'OMC_ANTIGRAVITY_DEFAULT_MODEL'],
+      ['grok', 'OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL', 'OMC_GROK_DEFAULT_MODEL'],
+      ['cursor', 'OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL', 'OMC_CURSOR_DEFAULT_MODEL'],
+    ] as const)('%s prefers canonical env over legacy fallback', (provider, canonical, legacy) => {
+      expect(resolveDefaultWorkerModel(provider, { [canonical]: 'canonical-model', [legacy]: 'legacy-model' })).toBe('canonical-model');
+    });
+
+    it.each([
+      ['codex', 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL', 'OMC_CODEX_DEFAULT_MODEL'],
+      ['gemini', 'OMC_EXTERNAL_MODELS_DEFAULT_GEMINI_MODEL', 'OMC_GEMINI_DEFAULT_MODEL'],
+      ['antigravity', 'OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL', 'OMC_ANTIGRAVITY_DEFAULT_MODEL'],
+      ['grok', 'OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL', 'OMC_GROK_DEFAULT_MODEL'],
+      ['cursor', 'OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL', 'OMC_CURSOR_DEFAULT_MODEL'],
+    ] as const)('%s falls back to legacy env', (provider, canonical, legacy) => {
+      expect(resolveDefaultWorkerModel(provider, { [canonical]: '', [legacy]: 'legacy-model' })).toBe('legacy-model');
+    });
+
+    it('returns undefined when external provider config is absent', () => {
+      expect(resolveDefaultWorkerModel('cursor', {})).toBeUndefined();
+    });
+
+    it('ignores whitespace-only environment defaults and uses captured config', () => {
+      expect(resolveDefaultWorkerModel('cursor', {
+        OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL: '   ',
+        OMC_CURSOR_DEFAULT_MODEL: '\t',
+      }, { cursorModel: 'captured-cursor-model' })).toBe('captured-cursor-model');
+    });
+
+    it.each([
+      ['codex', 'codexModel', 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL', 'OMC_CODEX_DEFAULT_MODEL'],
+      ['gemini', 'geminiModel', 'OMC_EXTERNAL_MODELS_DEFAULT_GEMINI_MODEL', 'OMC_GEMINI_DEFAULT_MODEL'],
+      ['antigravity', 'antigravityModel', 'OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL', 'OMC_ANTIGRAVITY_DEFAULT_MODEL'],
+      ['grok', 'grokModel', 'OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL', 'OMC_GROK_DEFAULT_MODEL'],
+      ['cursor', 'cursorModel', 'OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL', 'OMC_CURSOR_DEFAULT_MODEL'],
+    ] as const)('%s prefers captured config over both environment fallbacks', (provider, key, canonical, legacy) => {
+      expect(resolveDefaultWorkerModel(provider, {
+        [canonical]: 'canonical-model',
+        [legacy]: 'legacy-model',
+      }, { [key]: 'captured-model' })).toBe('captured-model');
+    });
+
+    it('keeps Claude on its own resolver because external snapshots have no Claude field', () => {
+      expect(resolveDefaultWorkerModel('claude', { OMC_MODEL_MEDIUM: 'claude-env' }, { cursorModel: 'captured-model' })).toBeUndefined();
+    });
+  });
+  describe('worker launch descriptors', () => {
+    it('captures exact binary model and appended prompt argv', () => {
+      const descriptor = buildValidatedWorkerLaunchDescriptor('gemini', {
+        teamName: 'team', workerName: 'worker-1', cwd: '/tmp', model: 'gemini-2.5-pro',
+        resolvedBinaryPath: '/usr/bin/gemini',
+      }, ['-p', 'read inbox']);
+      expect(descriptor).toEqual({ schema_version: 1, provider: 'gemini', model: 'gemini-2.5-pro',
+        binary: '/usr/bin/gemini', args: ['--approval-mode', 'yolo', '--model', 'gemini-2.5-pro', '-p', 'read inbox'] });
+    });
+
+    it.each([
+      { schema_version: 2, provider: 'claude', model: null, binary: '/usr/bin/claude', args: [] },
+      { schema_version: 1, provider: 'unknown', model: null, binary: '/usr/bin/unknown', args: [] },
+      { schema_version: 1, provider: 'claude', binary: '/usr/bin/claude', args: [] },
+      { schema_version: 1, provider: 'claude', model: null, binary: 'claude', args: [] },
+      { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/claude\0x', args: [] },
+      { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/claude', args: ['ok\0bad'] },
+    ])('rejects malformed persisted descriptor %#', value => {
+      expect(() => validateWorkerLaunchDescriptor(value)).toThrow();
+    });
+
+    it('returns a defensive argv copy', () => {
+      const source = { schema_version: 1 as const, provider: 'codex' as const, model: null,
+        binary: '/usr/bin/codex', args: ['--flag'] };
+      const validated = validateWorkerLaunchDescriptor(source);
+      validated.args.push('--changed');
+      expect(source.args).toEqual(['--flag']);
+    });
+
+    it('normalizes persisted Cursor descriptors to the required trust flags', () => {
+      const validated = validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'cursor',
+        model: null,
+        binary: '/usr/local/bin/cursor-agent',
+        args: ['--yolo', '--model', 'composer-2.5', '--trust', '--force'],
+      });
+      expect(validated.args).toEqual(['--force', '--trust', '--model', 'composer-2.5']);
+    });
+  });
+
 });

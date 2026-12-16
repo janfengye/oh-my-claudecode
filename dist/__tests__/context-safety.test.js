@@ -52,7 +52,7 @@ describe('context-safety hook (issues #1006, #1597)', () => {
             cwd: process.cwd(),
         });
         expect(result.exitCode).toBe(0);
-        expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+        expect(result.stdout).toBe('');
     });
     it('does NOT block ExitPlanMode even when transcript shows high context', () => {
         const dir = makeTempDir();
@@ -65,7 +65,7 @@ describe('context-safety hook (issues #1006, #1597)', () => {
             cwd: dir,
         }, { OMC_CONTEXT_SAFETY_THRESHOLD: '55' });
         expect(result.exitCode).toBe(0);
-        expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+        expect(result.stdout).toBe('');
     });
     it('allows unknown tools through without blocking', () => {
         const result = runContextSafety({
@@ -75,13 +75,13 @@ describe('context-safety hook (issues #1006, #1597)', () => {
             cwd: process.cwd(),
         });
         expect(result.exitCode).toBe(0);
-        expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+        expect(result.stdout).toBe('');
     });
 });
 describe('context-safety hook matcher', () => {
     it('does not register a dedicated ExitPlanMode context-safety matcher', () => {
         const hooksJson = JSON.parse(readFileSync(HOOKS_PATH, 'utf-8'));
-        const contextSafetyHook = hooksJson.hooks.PreToolUse.find(entry => entry.hooks.some(hook => hook.command.includes('scripts/context-safety.mjs')));
+        const contextSafetyHook = hooksJson.hooks.PreToolUse.find(entry => entry.hooks.some(hook => [hook.command, ...(hook.args ?? [])].join(' ').includes('scripts/context-safety.mjs')));
         expect(contextSafetyHook).toBeUndefined();
     });
 });

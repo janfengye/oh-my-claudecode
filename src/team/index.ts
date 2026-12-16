@@ -1,136 +1,16 @@
 // src/team/index.ts
 
 /**
- * MCP Team Bridge Module - Barrel Export
- *
- * Provides all public APIs for the team bridge functionality.
+ * Team Module - Barrel Export (the `oh-my-claude-sisyphus/team` package entry)
  */
-
-export type {
-  BridgeConfig,
-  TaskFile,
-  TaskFileUpdate,
-  InboxMessage,
-  OutboxMessage,
-  ShutdownSignal,
-  DrainSignal,
-  McpWorkerMember,
-  HeartbeatData,
-  InboxCursor,
-  ConfigProbeResult,
-  TaskModeMap,
-  TaskFailureSidecar,
-  WorkerBackend,
-  WorkerCapability,
-} from './types.js';
-
-export {
-  readTask,
-  updateTask,
-  findNextTask,
-  areBlockersResolved,
-  writeTaskFailure,
-  readTaskFailure,
-  listTaskIds,
-} from './task-file-ops.js';
 
 export {
   validateTmux,
   sanitizeName,
   sessionName,
-  createSession,
-  killSession,
   isSessionAlive,
   listActiveSessions,
-  spawnBridgeInSession,
 } from './tmux-session.js';
-
-export {
-  appendOutbox,
-  rotateOutboxIfNeeded,
-  rotateInboxIfNeeded,
-  readNewInboxMessages,
-  readAllInboxMessages,
-  clearInbox,
-  writeShutdownSignal,
-  checkShutdownSignal,
-  deleteShutdownSignal,
-  writeDrainSignal,
-  checkDrainSignal,
-  deleteDrainSignal,
-  cleanupWorkerFiles,
-} from './inbox-outbox.js';
-
-export {
-  registerMcpWorker,
-  unregisterMcpWorker,
-  isMcpWorker,
-  listMcpWorkers,
-  getRegistrationStrategy,
-  readProbeResult,
-  writeProbeResult,
-} from './team-registration.js';
-
-export {
-  writeHeartbeat,
-  readHeartbeat,
-  listHeartbeats,
-  isWorkerAlive,
-  deleteHeartbeat,
-  cleanupTeamHeartbeats,
-} from './heartbeat.js';
-
-export {
-  readNewOutboxMessages,
-  readAllTeamOutboxMessages,
-  resetOutboxCursor,
-} from './outbox-reader.js';
-
-export type { OutboxCursor } from './outbox-reader.js';
-
-export { getTeamStatus } from './team-status.js';
-export type { WorkerStatus, TeamStatus } from './team-status.js';
-
-export { runBridge, sanitizePromptContent } from './mcp-team-bridge.js';
-
-// validateConfigPath is intentionally not re-exported here: bridge-entry.ts is
-// a CJS bundle (esbuild) and importing it as ESM causes ERR_AMBIGUOUS_MODULE_SYNTAX.
-// Import validateConfigPath directly from './bridge-entry.js' in the rare cases it is needed.
-
-export { logAuditEvent, readAuditLog, rotateAuditLog } from './audit-log.js';
-export type { AuditEventType, AuditEvent } from './audit-log.js';
-
-export {
-  getWorkerHealthReports,
-  checkWorkerHealth,
-} from './worker-health.js';
-
-export type { WorkerHealthReport } from './worker-health.js';
-
-export {
-  shouldRestart,
-  recordRestart,
-  readRestartState,
-  clearRestartState,
-  synthesizeBridgeConfig,
-} from './worker-restart.js';
-
-export type { RestartPolicy, RestartState } from './worker-restart.js';
-
-export { getTeamMembers } from './unified-team.js';
-export type { UnifiedTeamMember } from './unified-team.js';
-
-export { routeMessage, broadcastToTeam } from './message-router.js';
-export type { RouteResult, BroadcastResult } from './message-router.js';
-
-export {
-  getDefaultCapabilities,
-  scoreWorkerFitness,
-  rankWorkersForTask,
-} from './capabilities.js';
-
-export { routeTasks } from './task-router.js';
-export type { TaskRoutingDecision } from './task-router.js';
 
 export {
   createWorkerWorktree,
@@ -141,17 +21,6 @@ export {
 
 export type { WorktreeInfo } from './git-worktree.js';
 
-export { getActivityLog, formatActivityTimeline } from './activity-log.js';
-export type { ActivityEntry } from './activity-log.js';
-
-export {
-  recordTaskUsage,
-  measureCharCounts,
-  generateUsageReport,
-} from './usage-tracker.js';
-
-export type { TaskUsageRecord, WorkerUsageSummary, TeamUsageReport } from './usage-tracker.js';
-
 export {
   checkMergeConflicts,
   mergeWorkerBranch,
@@ -159,17 +28,6 @@ export {
 } from './merge-coordinator.js';
 
 export type { MergeResult } from './merge-coordinator.js';
-
-export { generateTeamReport, saveTeamReport } from './summary-report.js';
-
-export {
-  isPathAllowed,
-  isCommandAllowed,
-  formatPermissionInstructions,
-  getDefaultPermissions,
-} from './permissions.js';
-
-export type { WorkerPermissions } from './permissions.js';
 
 export { TeamPaths, absPath, teamStateRoot } from './state-paths.js';
 
@@ -218,14 +76,29 @@ export {
   writeWorkerOverlay,
 } from './worker-bootstrap.js';
 
-// tmux-comm
+export type {
+  WorkerLaunchAttempt,
+  WorkerLaunchBootstrapSpec,
+  WorkerLaunchAcceptance,
+  WorkerLaunchBootstrapResult,
+  WorkerLaunchContext,
+  ProviderSpawnInvocation,
+} from './worker-launch-ack.js';
 export {
-  sendTmuxTrigger,
-  queueInboxInstruction,
-  queueDirectMessage,
-  queueBroadcastMessage,
-  readMailbox,
-} from './tmux-comm.js';
+  prepareWorkerLaunchAttempt,
+  loadWorkerLaunchAttempt,
+  loadCurrentWorkerLaunchAttempt,
+  buildWorkerLaunchBootstrapSpec,
+  revokeWorkerLaunchAttempt,
+  awaitWorkerLaunchAcknowledgement,
+  isWorkerLaunchAttemptAccepted,
+  runWorkerLaunchBootstrap,
+  isWorkerLaunchProviderStarted,
+  isWorkerLaunchAttemptCurrent,
+  withWorkerLaunchAttemptFence,
+  buildProviderSpawnInvocation,
+  buildProviderSpawnEnvironment,
+} from './worker-launch-ack.js';
 
 // Deprecated backward-compat exports for older layout APIs.
 export { LayoutStabilizer } from './layout-stabilizer.js';
@@ -235,15 +108,38 @@ export type { LayoutStabilizerOptions } from './layout-stabilizer.js';
 export type { TeamPhase, PhaseableTask } from './phase-controller.js';
 export { inferPhase, getPhaseTransitionLog, isTerminalPhase } from './phase-controller.js';
 
-// runtime: WorkerStatus conflicts with team-status.ts; export as RuntimeWorkerStatus
+// runtime
 export type {
   TeamConfig,
   TeamRuntime,
   WorkerStatus as RuntimeWorkerStatus,
   TeamSnapshot,
-  WatchdogCompletionEvent,
 } from './runtime.js';
-export { startTeam, monitorTeam, assignTask, shutdownTeam, resumeTeam, watchdogCliWorkers } from './runtime.js';
+export { startTeam, monitorTeam, shutdownTeam, resumeTeam } from './runtime.js';
+export {
+  setRuntimeOwnerRecoveryClient,
+  recoverDeadWorkerV2,
+  readRecoverDeadWorkerV2Outcome,
+  readRecoverDeadWorkerV2Result,
+} from './runtime-v2.js';
+export type {
+  RecoverDeadWorkerV2Options,
+  RuntimeOwnerRecoveryClient,
+} from './runtime-v2.js';
+export type {
+  RecoverDeadWorkerV2Error,
+  RecoverDeadWorkerV2Result,
+  RecoverDeadWorkerV2Success,
+  RecoverDeadWorkerV2Failure,
+} from './types.js';
+export type {
+  RecoveryDurableOutcome,
+  RecoveryOutcomePending,
+  RecoveryOutcomeFinal,
+} from './recovery-request-store.js';
+
+export { teamPublishTaskRecoveryCheckpoint } from './team-ops.js';
+export type { PublishTaskRecoveryCheckpointInput, PublishTaskRecoveryCheckpointResult } from './task-recovery-checkpoint.js';
 
 export { injectToLeaderPane } from './tmux-session.js';
 
@@ -295,6 +191,7 @@ export type {
 export type {
   TeamTask,
   TeamTaskV2,
+  TeamTaskEscalation,
   TeamTaskClaim,
   TeamLeader,
   TeamTransportPolicy,

@@ -5,6 +5,7 @@ import * as path from 'path';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
+  runSessionEndDeferredAction: vi.fn(async () => ({ status: 'completed' })),
 }));
 
 vi.mock('../../../notifications/index.js', () => ({
@@ -20,21 +21,24 @@ vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
   })),
 }));
 
-import { processSessionEnd } from '../index.js';
+import { processSessionEndCleanupWorker } from '../index.js';
+import { prepareCoreManifest, sealCoreManifest, sealWikiManifest } from '../cleanup-manifest.js';
 import { cleanupBridgeSessions } from '../../../tools/python-repl/bridge-manager.js';
 
-describe('processSessionEnd python bridge cleanup', () => {
+describe('processSessionEndCleanupWorker python bridge cleanup', () => {
   let tmpDir: string;
   let transcriptPath: string;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-bridge-'));
+    vi.stubEnv('OMC_STATE_DIR', path.join(tmpDir, 'state-root'));
     transcriptPath = path.join(tmpDir, 'transcript.jsonl');
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('passes extracted python_repl sessions to cleanupBridgeSessions', async () => {
@@ -51,13 +55,15 @@ describe('processSessionEnd python bridge cleanup', () => {
     ];
     fs.writeFileSync(transcriptPath, transcriptLines.join('\n'), 'utf-8');
 
-    await processSessionEnd({
-      session_id: 'session-123',
-      transcript_path: transcriptPath,
-      cwd: tmpDir,
-      permission_mode: 'default',
-      hook_event_name: 'SessionEnd',
-      reason: 'clear',
+    prepareCoreManifest(tmpDir, 'session-123', { transcriptPath });
+    sealCoreManifest(tmpDir, 'session-123');
+    sealWikiManifest(tmpDir, 'session-123');
+
+    await processSessionEndCleanupWorker({
+      directory: tmpDir,
+      sessionId: 'session-123',
+      transcriptPath,
+      cleanupBudgetMs: 2000,
     });
 
     expect(cleanupBridgeSessions).toHaveBeenCalledTimes(1);

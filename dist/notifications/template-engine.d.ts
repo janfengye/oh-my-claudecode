@@ -2,9 +2,9 @@
  * Template Interpolation Engine
  *
  * Lightweight {{variable}} interpolation with {{#if var}}...{{/if}} conditionals.
- * No external dependencies. Produces output matching current formatter.ts functions.
+ * No external dependencies.
  */
-import type { NotificationPayload, NotificationEvent } from "./types.js";
+import type { NotificationPayload } from "./types.js";
 /**
  * Build the full variable map from a notification payload.
  * Includes raw payload fields (string-converted) and computed variables.
@@ -26,9 +26,3 @@ export declare function validateTemplate(template: string): {
     valid: boolean;
     unknownVars: string[];
 };
-/**
- * Get the default template for an event type.
- * When interpolated, produces output identical to formatter.ts functions.
- */
-export declare function getDefaultTemplate(event: NotificationEvent): string;
-//# sourceMappingURL=template-engine.d.ts.map

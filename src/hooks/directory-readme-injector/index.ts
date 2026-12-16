@@ -9,13 +9,14 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   loadInjectedPaths,
   saveInjectedPaths,
   clearInjectedPaths,
 } from './storage.js';
 import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { packContext } from '../context-limit-notice.js';
 
 // Re-export submodules
 export * from './types.js';
@@ -81,6 +82,16 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
+   * True when `dir` is the working directory or lies under it. A plain
+   * string-prefix test would also accept a sibling such as `app-legacy`
+   * for a working directory of `app`.
+   */
+  function isWithinWorkingDirectory(dir: string): boolean {
+    const rel = relative(workingDirectory, dir);
+    return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }
+
+  /**
    * Find context files (README.md, AGENTS.md) by walking up the directory tree.
    * Returns paths in order from root to leaf.
    */
@@ -103,7 +114,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
       // Stop at filesystem root
       if (parent === current) break;
       // Stop if we've gone outside the working directory
-      if (!parent.startsWith(workingDirectory)) break;
+      if (!isWithinWorkingDirectory(parent)) break;
 
       current = parent;
     }
@@ -121,23 +132,23 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
-   * Process a file path and return context file content to inject.
+   * Process a file path and return context file content to inject within maxChars.
    * Finds both README.md and AGENTS.md files walking up the directory tree.
+   * A file that does not fit is not marked as injected, so a later tool call can still inject it.
    */
   function processFilePathForContextFiles(
     filePath: string,
-    sessionID: string
+    sessionID: string,
+    maxChars: number,
+    measure: (text: string) => number,
   ): string {
     const resolved = resolveFilePath(filePath);
     if (!resolved) return '';
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
-    const contextPaths = findContextFilesUp(dir);
-
-    let output = '';
-
-    for (const contextPath of contextPaths) {
+    const entries = [];
+    for (const contextPath of findContextFilesUp(dir)) {
       // Track by full file path to allow both README.md and AGENTS.md
       // from the same directory to be independently injected
       if (cache.has(contextPath)) continue;
@@ -151,18 +162,20 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
           : '';
 
         const label = getContextLabel(contextPath);
-        output += `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
-        cache.add(contextPath);
+        const block = `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
+        entries.push({ path: contextPath, block });
       } catch {
         // Skip files that can't be read
       }
     }
 
-    if (output) {
+    const { text, accepted } = packContext(entries, maxChars, measure);
+    if (accepted.length) {
+      for (const entry of accepted) cache.add(entry.path);
       saveInjectedPaths(sessionID, cache);
     }
 
-    return output;
+    return text;
   }
 
   return {
@@ -172,13 +185,15 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     processToolExecution: (
       toolName: string,
       filePath: string,
-      sessionID: string
+      sessionID: string,
+      maxChars: number = Infinity,
+      measure: (text: string) => number = text => text.length,
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForContextFiles(filePath, sessionID);
+      return processFilePathForContextFiles(filePath, sessionID, maxChars, measure);
     },
 
     /**

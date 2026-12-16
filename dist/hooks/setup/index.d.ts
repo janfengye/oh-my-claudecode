@@ -40,21 +40,18 @@ export declare function validateConfigFiles(directory: string): string[];
  */
 export declare function setEnvironmentVariables(): string[];
 /**
- * On Windows, replace sh+find-node.sh hook invocations with direct node calls.
+ * On Windows, rewrite hook invocations to `command: node` plus `args`.
  *
- * The sh->find-node.sh->node chain introduced in v4.3.4 (issue #892) is only
- * needed on Unix where nvm/fnm may not expose `node` on PATH in non-interactive
- * shells.  On Windows (MSYS2 / Git Bash) the same chain triggers Claude Code UI
- * bug #17088, which mislabels every successful hook as an error.
+ * The sh->find-node.sh->node chain (v4.3.4, issue #892) is only needed on
+ * Unix, where nvm/fnm may not expose `node` on PATH. On Windows that chain
+ * triggers Claude Code UI bug #17088. The later shell string
+ * `node "${CLAUDE_PLUGIN_ROOT}"/scripts/run.cjs ...` avoids #17088 and still
+ * breaks under PowerShell: the shell splits the quoted root from `/scripts`,
+ * and Node loads the plugin directory. Exec form spawns `node` with each
+ * path as one argument and no shell (#4042, Grok on Windows).
  *
- * This function reads the plugin's hooks.json and rewrites every command of the
- * form:
- *   sh "${CLAUDE_PLUGIN_ROOT}/scripts/find-node.sh" "${CLAUDE_PLUGIN_ROOT}/scripts/X.mjs" [args]
- * to:
- *   node "$CLAUDE_PLUGIN_ROOT"/scripts/run.cjs "$CLAUDE_PLUGIN_ROOT"/scripts/X.mjs [args]
- *
- * The file is only written when at least one command was actually changed, so
- * the function is safe to call on every init (idempotent after first patch).
+ * Input may be find-node.sh, the split shell string, or exec form. Exec form
+ * is left unchanged. The file is written only when a command changed.
  */
 export declare function patchHooksJsonForWindows(pluginRoot: string): void;
 /**
@@ -90,4 +87,3 @@ export declare function processSetupMaintenance(input: SetupInput): Promise<Hook
  * Process setup hook based on trigger type
  */
 export declare function processSetup(input: SetupInput): Promise<HookOutput>;
-//# sourceMappingURL=index.d.ts.map

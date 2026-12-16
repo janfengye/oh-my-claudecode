@@ -1,5 +1,5 @@
 export type ModelTier = 'LOW' | 'MEDIUM' | 'HIGH';
-export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS';
+export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS' | 'FABLE';
 /**
  * Canonical Claude family defaults.
  * Keep these date-less so version bumps are a one-line edit per family.
@@ -13,6 +13,7 @@ export declare const CLAUDE_FAMILY_HIGH_VARIANTS: Record<ClaudeModelFamily, stri
 export declare const BUILTIN_EXTERNAL_MODEL_DEFAULTS: {
     readonly codexModel: "gpt-5.3-codex";
     readonly geminiModel: "gemini-3.1-pro-preview";
+    readonly antigravityModel: "Gemini 3.1 Pro (High)";
 };
 export declare function resolveInheritedModelFromEnv(): string | undefined;
 export declare function hasTierModelEnvOverrides(): boolean;
@@ -35,7 +36,7 @@ export declare function resolveClaudeFamily(modelId: string): ClaudeModelFamily 
  */
 export declare function getClaudeHighVariantFromModel(modelId: string): string | null;
 /** Get built-in default model for an external provider */
-export declare function getBuiltinExternalDefaultModel(provider: 'codex' | 'gemini'): string;
+export declare function getBuiltinExternalDefaultModel(provider: 'codex' | 'gemini' | 'antigravity'): string;
 /**
  * Detect whether Claude Code is running on AWS Bedrock.
  *
@@ -61,7 +62,7 @@ export declare function isBedrock(): boolean;
  *
  * These IDs must be passed through to the CLI as-is because normalizing them
  * to aliases like "sonnet" causes Claude Code to expand them to Anthropic API
- * model names (e.g. claude-sonnet-4-6) which are invalid on Bedrock/Vertex.
+ * model names (e.g. claude-sonnet-5) which are invalid on Bedrock/Vertex.
  */
 export declare function isProviderSpecificModelId(modelId: string): boolean;
 /**
@@ -71,7 +72,7 @@ export declare function isProviderSpecificModelId(modelId: string): boolean;
  * The `[1m]` suffix is a Claude Code internal annotation for the 1M context
  * window variant. It is valid for the parent session's API path but is
  * rejected by the sub-agent spawning runtime, which strips it to a bare
- * Anthropic model ID (e.g., `claude-sonnet-4-6`) that is invalid on Bedrock.
+ * Anthropic model ID (e.g., `claude-sonnet-5`) that is invalid on Bedrock.
  */
 export declare function hasExtendedContextSuffix(modelId: string): boolean;
 /**
@@ -83,6 +84,19 @@ export declare function hasExtendedContextSuffix(modelId: string): boolean;
  * like `[1m]` that the sub-agent runtime cannot handle.
  */
 export declare function isSubagentSafeModelId(modelId: string): boolean;
+/**
+ * Check whether a model ID belongs to a configured alternative provider whose
+ * full model name carries a context suffix (for example `acme-large[1m]`).
+ *
+ * For such providers the suffix is part of the model name, not a context-window
+ * flag as with Anthropic, so the sub-agent gate must not reject the ID. Opt-in:
+ * only IDs that start with a prefix listed in OMC_PROVIDER_MODEL_PREFIXES
+ * (comma-separated, case-insensitive) qualify, and only while the process talks
+ * to a non-Claude provider other than Bedrock and Vertex AI. Without the
+ * variable this always returns false. Mirrored inline in
+ * scripts/pre-tool-enforcer.mjs.
+ */
+export declare function isAltProviderModelId(modelId: string): boolean;
 /**
  * Detect whether Claude Code is running on Google Vertex AI.
  *
@@ -112,4 +126,3 @@ export declare function isNonClaudeProvider(): boolean;
  * OMC routing, not proof that every delegated agent should drop its model.
  */
 export declare function shouldAutoForceInherit(): boolean;
-//# sourceMappingURL=models.d.ts.map

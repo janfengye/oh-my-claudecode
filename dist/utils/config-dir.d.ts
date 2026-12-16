@@ -8,7 +8,6 @@
  *
  * Multi-surface mirrors (keep in sync):
  *   scripts/lib/config-dir.mjs   — ESM hook/HUD runtime
- *   scripts/lib/config-dir.cjs   — CJS bridge runtime
  *   scripts/lib/config-dir.sh    — POSIX shell runtime
  */
 /**
@@ -19,4 +18,11 @@
  * preserved.
  */
 export declare function getClaudeConfigDir(): string;
-//# sourceMappingURL=config-dir.d.ts.map
+/**
+ * Resolve the OMC global configuration/cache directory under the active Claude
+ * config dir. This keeps hook/updater/HUD caches aligned with CLAUDE_CONFIG_DIR
+ * instead of mixing in ~/.omc.
+ */
+export declare function getOmcConfigDir(): string;
+/** Resolve the canonical update-check cache file path. */
+export declare function getUpdateCheckCachePath(): string;

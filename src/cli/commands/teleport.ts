@@ -6,13 +6,14 @@
  */
 
 import chalk from 'chalk';
-import { execSync, execFileSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync } from 'fs';
 import { homedir } from 'os';
 import { join, basename, isAbsolute, relative } from 'path';
 import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
 import type { ProviderName, GitProvider } from '../../providers/types.js';
+import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
 
 export interface TeleportOptions {
   worktree?: boolean;
@@ -106,7 +107,15 @@ function bootstrapTeleportDependencies(
   parentRepoRoot: string,
   worktreePath: string,
   options: { json?: boolean; symlinkNodeModules: boolean }
-): { mode: 'symlink' | 'install'; packageManager: SupportedPackageManager } {
+): { mode: 'none' } | { mode: 'symlink' | 'install'; packageManager: SupportedPackageManager } {
+  const worktreePackageJson = readPackageJsonText(worktreePath);
+
+  // No package.json at the worktree root (for example a Python, Go or Rust repository):
+  // there is nothing to install or link. One that exists but cannot be read still installs.
+  if (worktreePackageJson === null && !existsSync(join(worktreePath, PACKAGE_JSON_NAME))) {
+    return { mode: 'none' };
+  }
+
   const packageManager = detectPackageManager(parentRepoRoot, worktreePath);
 
   if (!options.symlinkNodeModules) {
@@ -115,7 +124,6 @@ function bootstrapTeleportDependencies(
   }
 
   const parentPackageJson = readPackageJsonText(parentRepoRoot);
-  const worktreePackageJson = readPackageJsonText(worktreePath);
 
   if (!parentPackageJson || !worktreePackageJson) {
     warnTeleportDependencyFallback(
@@ -160,7 +168,8 @@ function parseRef(ref: string): {
   provider?: ProviderName;
 } {
   // GitHub PR URL: github.com/owner/repo/pull/N
-  const ghPrUrlMatch = ref.match(/^https?:\/\/[^/]*github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[?#].*)?$/);
+  // Provider URLs may carry a trailing slash, a sub-page (/files, /diffs), or a .diff/.patch suffix.
+  const ghPrUrlMatch = ref.match(/^https?:\/\/[^/]*github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\.(?:diff|patch))?(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (ghPrUrlMatch) {
     return {
       type: 'pr',
@@ -172,7 +181,7 @@ function parseRef(ref: string): {
   }
 
   // GitHub Issue URL: github.com/owner/repo/issues/N
-  const ghIssueUrlMatch = ref.match(/^https?:\/\/[^/]*github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)(?:[?#].*)?$/);
+  const ghIssueUrlMatch = ref.match(/^https?:\/\/[^/]*github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (ghIssueUrlMatch) {
     return {
       type: 'issue',
@@ -184,7 +193,7 @@ function parseRef(ref: string): {
   }
 
   // GitLab MR URL: gitlab.*/namespace/-/merge_requests/N (supports nested groups and self-hosted)
-  const glMrUrlMatch = ref.match(/^https?:\/\/[^/]*gitlab[^/]*\/(.+)\/-\/merge_requests\/(\d+)(?:[?#].*)?$/);
+  const glMrUrlMatch = ref.match(/^https?:\/\/[^/]*gitlab[^/]*\/(.+)\/-\/merge_requests\/(\d+)(?:\.(?:diff|patch))?(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (glMrUrlMatch) {
     const namespaceParts = glMrUrlMatch[1].split('/');
     const repo = namespaceParts.pop()!;
@@ -199,7 +208,7 @@ function parseRef(ref: string): {
   }
 
   // GitLab Issue URL: gitlab.*/namespace/-/issues/N (supports nested groups and self-hosted)
-  const glIssueUrlMatch = ref.match(/^https?:\/\/[^/]*gitlab[^/]*\/(.+)\/-\/issues\/(\d+)(?:[?#].*)?$/);
+  const glIssueUrlMatch = ref.match(/^https?:\/\/[^/]*gitlab[^/]*\/(.+)\/-\/issues\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (glIssueUrlMatch) {
     const namespaceParts = glIssueUrlMatch[1].split('/');
     const repo = namespaceParts.pop()!;
@@ -214,7 +223,7 @@ function parseRef(ref: string): {
   }
 
   // Bitbucket PR URL: bitbucket.org/workspace/repo/pull-requests/N
-  const bbPrUrlMatch = ref.match(/^https?:\/\/[^/]*bitbucket\.org\/([^/]+)\/([^/]+)\/pull-requests\/(\d+)(?:[?#].*)?$/);
+  const bbPrUrlMatch = ref.match(/^https?:\/\/[^/]*bitbucket\.org\/([^/]+)\/([^/]+)\/pull-requests\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (bbPrUrlMatch) {
     return {
       type: 'pr',
@@ -226,7 +235,7 @@ function parseRef(ref: string): {
   }
 
   // Bitbucket Issue URL: bitbucket.org/workspace/repo/issues/N
-  const bbIssueUrlMatch = ref.match(/^https?:\/\/[^/]*bitbucket\.org\/([^/]+)\/([^/]+)\/issues\/(\d+)(?:[?#].*)?$/);
+  const bbIssueUrlMatch = ref.match(/^https?:\/\/[^/]*bitbucket\.org\/([^/]+)\/([^/]+)\/issues\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (bbIssueUrlMatch) {
     return {
       type: 'issue',
@@ -238,7 +247,7 @@ function parseRef(ref: string): {
   }
 
   // Azure DevOps PR URL: dev.azure.com/org/project/_git/repo/pullrequest/N
-  const azPrUrlMatch = ref.match(/^https?:\/\/[^/]*dev\.azure\.com\/([^/]+)\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)(?:[?#].*)?$/);
+  const azPrUrlMatch = ref.match(/^https?:\/\/[^/]*dev\.azure\.com\/([^/]+)\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)(?:\/[^?#]*)?(?:[?#].*)?$/);
   if (azPrUrlMatch) {
     return {
       type: 'pr',
@@ -328,8 +337,16 @@ function sanitize(str: string, maxLen: number = 30): string {
  */
 function getCurrentRepo(): { owner: string; repo: string; root: string; provider: ProviderName } | null {
   try {
-    const root = execSync('git rev-parse --show-toplevel', { encoding: 'utf-8', timeout: 5000 }).trim();
-    const remoteUrl = execSync('git remote get-url origin', { encoding: 'utf-8', timeout: 5000 }).trim();
+    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      encoding: 'utf-8',
+      timeout: 5000,
+      windowsHide: true,
+    }).trim();
+    const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      encoding: 'utf-8',
+      timeout: 5000,
+      windowsHide: true,
+    }).trim();
     const parsed = parseRemoteUrl(remoteUrl);
     if (parsed) {
       return { owner: parsed.owner, repo: parsed.repo, root, provider: parsed.provider };
@@ -358,6 +375,30 @@ async function fetchProviderInfo(
   return issue ? { title: issue.title } : null;
 }
 
+interface GitHubReview {
+  target: string;
+  isOrigin: boolean;
+  number: number;
+}
+
+function githubReviewRemote(target: string, remotes: string): string {
+  let prefix = 'https://github.com/';
+  for (const line of remotes.split(/\r?\n/)) {
+    const match = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)(?:\s|$)/);
+    if (!match) continue;
+    const [, name, url] = match;
+    const parsed = parseRemoteUrl(url);
+    if (parsed?.provider !== 'github') continue;
+    if (`${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase()) return name;
+
+    // Reuse origin's SSH transport for an unconfigured fork, never its HTTPS credentials.
+    if (name === 'origin') {
+      prefix = url.match(/^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)/i)?.[0] ?? prefix;
+    }
+  }
+  return `${prefix}${target}.git`;
+}
+
 /**
  * Create a git worktree
  */
@@ -365,7 +406,8 @@ function createWorktree(
   repoRoot: string,
   worktreePath: string,
   branchName: string,
-  baseBranch: string
+  baseBranch: string,
+  review?: GitHubReview
 ): { success: boolean; error?: string } {
   try {
     // Ensure worktree parent directory exists
@@ -379,10 +421,40 @@ function createWorktree(
       return { success: false, error: `Worktree already exists at ${worktreePath}` };
     }
 
+    if (review) {
+      const gitOptions = { cwd: repoRoot, stdio: 'pipe', encoding: 'utf-8', windowsHide: true } as const;
+      const remoteOptions = { ...gitOptions, timeout: 30000 };
+      const remote = review.isOrigin ? 'origin'
+        : githubReviewRemote(review.target, execFileSync('git', ['remote', '-v'], gitOptions));
+      const ref = `refs/pull/${review.number}/head`;
+      // Git can also match a branch ending in the requested ref name.
+      const refs = execFileSync('git', ['ls-remote', '--refs', '--', remote, ref], remoteOptions);
+      const head = refs.split(/\r?\n/).map(line => line.split('\t')).find(([, name]) => name === ref)?.[0];
+      if (!head || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head)) {
+        throw new Error(`Could not resolve ${ref} to a full commit ID`);
+      }
+
+      execFileSync('git', [
+        'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, head,
+      ], remoteOptions);
+      if (execFileSync('git', ['rev-parse', '--verify', `${head}^{commit}`], gitOptions).trim() !== head) {
+        throw new Error(`${ref} does not point to a commit`);
+      }
+
+      // -b refuses an existing branch, even when it could be fast-forwarded.
+      execFileSync('git', ['worktree', 'add', '-b', branchName, '--', worktreePath, head], gitOptions);
+      const actual = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'], gitOptions).trim();
+      if (actual !== head) {
+        throw new Error(`Expected worktree HEAD ${head}, got ${actual}`);
+      }
+      return { success: true };
+    }
+
     // Fetch latest from origin
     execFileSync('git', ['fetch', 'origin', baseBranch], {
       cwd: repoRoot,
       stdio: 'pipe',
+      windowsHide: true,
     });
 
     // Create branch from base if it doesn't exist
@@ -390,6 +462,7 @@ function createWorktree(
       execFileSync('git', ['branch', branchName, `origin/${baseBranch}`], {
         cwd: repoRoot,
         stdio: 'pipe',
+        windowsHide: true,
       });
     } catch {
       // Branch might already exist, that's OK
@@ -399,12 +472,14 @@ function createWorktree(
     execFileSync('git', ['worktree', 'add', worktreePath, branchName], {
       cwd: repoRoot,
       stdio: 'pipe',
+      windowsHide: true,
     });
 
     return { success: true };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { success: false, error: message };
+    const error = review ? `Could not check out GitHub PR #${review.number} from ${review.target}: ${message}` : message;
+    return { success: false, error };
   }
 }
 
@@ -440,6 +515,7 @@ export async function teleportCommand(
   let branchName: string;
   let worktreeDirName: string;
   let title: string | undefined;
+  let review: GitHubReview | undefined;
 
   if (parsed.type === 'feature') {
     // Feature branch
@@ -472,9 +548,12 @@ export async function teleportCommand(
       return { success: false, error };
     }
 
-    // Try to detect if it's a PR or issue
-    const prInfo = await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
-    const issueInfo = !prInfo
+    // GitLab issues and MRs have independent numbers. Only explicit GitLab refs select a type.
+    const explicitType = parsed.provider === 'gitlab' ? parsed.type : undefined;
+    const prInfo = explicitType === 'issue'
+      ? null
+      : await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
+    const issueInfo = !prInfo && explicitType !== 'pr'
       ? await fetchProviderInfo('issue', parsed.number, provider, resolvedOwner, resolvedRepo)
       : null;
 
@@ -502,15 +581,18 @@ export async function teleportCommand(
         console.log(chalk.blue(`Creating PR review worktree: #${parsed.number} - ${title}`));
       }
 
-      // Fetch the PR branch using provider-specific refspec or head branch
-      if (provider.prRefspec) {
+      if (effectiveProviderName === 'github') {
+        const target = `${resolvedOwner}/${resolvedRepo}`;
+        const isOrigin = currentRepo.provider === 'github' && target.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+        review = { target, isOrigin, number: parsed.number };
+      } else if (provider.prRefspec) {
         try {
           const refspec = provider.prRefspec
             .replace('{number}', String(parsed.number))
             .replace('{branch}', branchName);
           execFileSync(
             'git', ['fetch', 'origin', refspec],
-            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000 }
+            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, windowsHide: true },
           );
         } catch {
           // Branch might already exist
@@ -521,7 +603,7 @@ export async function teleportCommand(
         try {
           execFileSync(
             'git', ['fetch', 'origin', `${info.branch}:${branchName}`],
-            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000 }
+            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, windowsHide: true },
           );
         } catch {
           // Branch might already exist locally
@@ -547,7 +629,7 @@ export async function teleportCommand(
   }
 
   // Create the worktree
-  const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch);
+  const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch, review);
 
   if (!result.success) {
     if (!options.json) {
@@ -648,9 +730,10 @@ export async function teleportListCommand(options: { json?: boolean }): Promise<
 
     let branch = 'unknown';
     try {
-      branch = execSync('git branch --show-current', {
+      branch = execFileSync('git', ['branch', '--show-current'], {
         cwd: worktreePath,
         encoding: 'utf-8',
+        windowsHide: true,
       }).trim();
     } catch {
       // Ignore
@@ -695,20 +778,16 @@ export async function teleportRemoveCommand(
     worktreePath = join(worktreeRoot, pathOrName);
   }
 
-  if (!existsSync(worktreePath)) {
-    const error = `Worktree not found: ${worktreePath}`;
-    if (options.json) {
-      console.log(JSON.stringify({ success: false, error }));
-    } else {
-      console.error(chalk.red(error));
-    }
-    return 1;
-  }
-
-  // Safety check: must be under worktree root
-  const rel = relative(worktreeRoot, worktreePath);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
-    const error = `Refusing to remove worktree outside of ${worktreeRoot}`;
+  try {
+    validateWorktreeRemovalTarget({
+      candidatePath: worktreePath,
+      expectedRoots: [worktreeRoot],
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const error = detail.startsWith('worktree_path_missing:')
+      ? `Worktree not found: ${worktreePath}`
+      : `Refusing to remove unsafe worktree path: ${detail}`;
     if (options.json) {
       console.log(JSON.stringify({ success: false, error }));
     } else {
@@ -720,9 +799,10 @@ export async function teleportRemoveCommand(
   try {
     // Check for uncommitted changes
     if (!options.force) {
-      const status = execSync('git status --porcelain', {
+      const status = execFileSync('git', ['status', '--porcelain'], {
         cwd: worktreePath,
         encoding: 'utf-8',
+        windowsHide: true,
       });
 
       if (status.trim()) {
@@ -737,28 +817,38 @@ export async function teleportRemoveCommand(
     }
 
     // Find the main repo to run git worktree remove
-    const gitDir = execSync('git rev-parse --git-dir', {
+    const gitDir = execFileSync('git', ['rev-parse', '--git-dir'], {
       cwd: worktreePath,
       encoding: 'utf-8',
+      windowsHide: true,
     }).trim();
 
-    // The git-dir will be something like /path/to/main/.git/worktrees/name
-    // We need to get back to the main repo
-    const mainRepoMatch = gitDir.match(/(.+)[/\\]\.git[/\\]worktrees[/\\]/);
+    // A removable worktree reports a git-dir inside the main repo's .git/worktrees directory.
+    // Main repos report .git or <repo>/.git; any other shape is unexpected and must fail closed
+    // instead of deleting the target directory directly.
+    const mainRepoMatch = gitDir.match(/(.+)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
     const mainRepo = mainRepoMatch ? mainRepoMatch[1] : null;
 
-    if (mainRepo) {
-      const args = options.force
-        ? ['worktree', 'remove', '--force', worktreePath]
-        : ['worktree', 'remove', worktreePath];
-      execFileSync('git', args, {
-        cwd: mainRepo,
-        stdio: 'pipe',
-      });
-    } else {
-      // Fallback: just remove the directory
-      rmSync(worktreePath, { recursive: true, force: true });
+    if (!mainRepo) {
+      throw new Error(
+        `Refusing to remove ${worktreePath}: git directory ${JSON.stringify(gitDir)} is not a registered worktree git-dir`,
+      );
     }
+
+    validateWorktreeRemovalTarget({
+      candidatePath: worktreePath,
+      expectedRoots: [worktreeRoot],
+      mainRepoRoots: [mainRepo],
+    });
+
+    const args = options.force
+      ? ['worktree', 'remove', '--force', worktreePath]
+      : ['worktree', 'remove', worktreePath];
+    execFileSync('git', args, {
+      cwd: mainRepo,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
 
     if (options.json) {
       console.log(JSON.stringify({ success: true, removed: worktreePath }));

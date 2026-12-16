@@ -2,7 +2,7 @@
  * Template Interpolation Engine
  *
  * Lightweight {{variable}} interpolation with {{#if var}}...{{/if}} conditionals.
- * No external dependencies. Produces output matching current formatter.ts functions.
+ * No external dependencies.
  */
 import { parseTmuxTail } from "./formatter.js";
 import { basename } from "path";
@@ -13,7 +13,7 @@ const KNOWN_VARIABLES = new Set([
     "projectPath", "projectName", "modesUsed", "contextSummary",
     "durationMs", "agentsSpawned", "agentsCompleted",
     "reason", "activeMode", "iteration", "maxIterations",
-    "question", "incompleteTasks", "agentName", "agentType",
+    "question", "questionOptions", "incompleteTasks", "agentName", "agentType",
     "tmuxTail", "tmuxPaneId",
     "replyChannel", "replyTarget", "replyThread",
     // Computed variables
@@ -104,6 +104,16 @@ export function computeTemplateVariables(payload) {
     vars.maxIterations =
         payload.maxIterations != null ? String(payload.maxIterations) : "";
     vars.question = payload.question || "";
+    vars.questionOptions = payload.askUserQuestionPrompts?.map((prompt) => {
+        const optionLines = prompt.options.map((option, index) => {
+            const description = option.description ? ` — ${option.description}` : "";
+            return `${index + 1}. ${option.label}${description}`;
+        });
+        if (prompt.allowOther !== false) {
+            optionLines.push(`${prompt.options.length + 1}. ${prompt.otherLabel || "Other"} — reply with free text`);
+        }
+        return optionLines.join("\n");
+    }).filter(Boolean).join("\n\n") || "";
     // incompleteTasks: undefined/null → "" (so {{#if}} is falsy when unset)
     // 0 → "0" (distinguishable from unset; templates can display "0 incomplete tasks")
     vars.incompleteTasks =
@@ -146,7 +156,7 @@ export function computeTemplateVariables(payload) {
  */
 function processConditionals(template, vars) {
     return template.replace(/\{\{#if\s+(\w+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (_match, varName, content) => {
-        const value = vars[varName] || "";
+        const value = Object.hasOwn(vars, varName) ? vars[varName] : "";
         return value ? content : "";
     });
 }
@@ -155,7 +165,7 @@ function processConditionals(template, vars) {
  * Unknown/missing variables become empty string.
  */
 function replaceVariables(template, vars) {
-    return template.replace(/\{\{(\w+)\}\}/g, (_match, varName) => vars[varName] ?? "");
+    return template.replace(/\{\{(\w+)\}\}/g, (_match, varName) => Object.hasOwn(vars, varName) ? vars[varName] : "");
 }
 /**
  * Post-process interpolated text:
@@ -201,52 +211,3 @@ export function validateTemplate(template) {
     }
     return { valid: unknownVars.length === 0, unknownVars };
 }
-/**
- * Default templates that produce output identical to formatter.ts functions.
- *
- * These use self-contained conditionals: each {{#if}} block includes its own
- * leading \n so that false conditionals leave zero residual whitespace.
- * No post-processing collapsing is needed.
- */
-const DEFAULT_TEMPLATES = {
-    "session-start": "# Session Started\n\n" +
-        "**Session:** `{{sessionId}}`\n" +
-        "**Project:** `{{projectDisplay}}`\n" +
-        "**Time:** {{time}}" +
-        "{{#if tmuxSession}}\n**tmux:** `{{tmuxSession}}`{{/if}}",
-    "session-stop": "# Session Continuing\n" +
-        "{{#if activeMode}}\n**Mode:** {{activeMode}}{{/if}}" +
-        "{{#if iterationDisplay}}\n**Iteration:** {{iterationDisplay}}{{/if}}" +
-        "{{#if incompleteTasks}}\n**Incomplete tasks:** {{incompleteTasks}}{{/if}}" +
-        "\n\n{{footer}}",
-    "session-end": "# Session Ended\n\n" +
-        "**Session:** `{{sessionId}}`\n" +
-        "**Duration:** {{duration}}\n" +
-        "**Reason:** {{reasonDisplay}}" +
-        "{{#if agentDisplay}}\n**Agents:** {{agentDisplay}}{{/if}}" +
-        "{{#if modesDisplay}}\n**Modes:** {{modesDisplay}}{{/if}}" +
-        "{{#if contextSummary}}\n\n**Summary:** {{contextSummary}}{{/if}}" +
-        "{{tmuxTailBlock}}" +
-        "\n\n{{footer}}",
-    "session-idle": "# Session Idle\n\n" +
-        "Claude has finished and is waiting for input.\n" +
-        "{{#if reason}}\n**Reason:** {{reason}}{{/if}}" +
-        "{{#if modesDisplay}}\n**Modes:** {{modesDisplay}}{{/if}}" +
-        "{{tmuxTailBlock}}" +
-        "\n\n{{footer}}",
-    "ask-user-question": "# Input Needed\n" +
-        "{{#if question}}\n**Question:** {{question}}\n{{/if}}" +
-        "\nClaude is waiting for your response.\n\n{{footer}}",
-    "agent-call": "# Agent Spawned\n" +
-        "{{#if agentName}}\n**Agent:** `{{agentName}}`{{/if}}" +
-        "{{#if agentType}}\n**Type:** `{{agentType}}`{{/if}}" +
-        "\n\n{{footer}}",
-};
-/**
- * Get the default template for an event type.
- * When interpolated, produces output identical to formatter.ts functions.
- */
-export function getDefaultTemplate(event) {
-    return DEFAULT_TEMPLATES[event] || `Event: {{event}}`;
-}
-//# sourceMappingURL=template-engine.js.map

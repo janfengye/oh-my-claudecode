@@ -6,14 +6,13 @@
  *
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
-import { existsSync, appendFileSync, readFileSync, mkdirSync, readdirSync, unlinkSync, statSync } from 'fs';
+import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 // ============================================================================
 // Constants
 // ============================================================================
 const REPLAY_PREFIX = 'agent-replay-';
-const MAX_REPLAY_FILES = 10;
 const MAX_REPLAY_SIZE_BYTES = 5 * 1024 * 1024; // 5MB per session
 // Session start time cache (per session)
 const sessionStartTimes = new Map();
@@ -79,7 +78,7 @@ export function appendReplayEvent(directory, sessionId, event) {
 /**
  * Record agent start event
  */
-export function recordAgentStart(directory, sessionId, agentId, agentType, task, parentMode, model) {
+export function recordAgentStart(directory, sessionId, agentId, agentType, task, parentMode, model, description, name) {
     appendReplayEvent(directory, sessionId, {
         agent: agentId.substring(0, 7),
         agent_type: agentType.replace('oh-my-claudecode:', ''),
@@ -87,18 +86,24 @@ export function recordAgentStart(directory, sessionId, agentId, agentType, task,
         task: task?.substring(0, 100),
         parent_mode: parentMode,
         model,
+        description: description?.substring(0, 200),
+        name,
     });
 }
 /**
  * Record agent stop event
  */
-export function recordAgentStop(directory, sessionId, agentId, agentType, success, durationMs) {
+export function recordAgentStop(directory, sessionId, agentId, agentType, success, durationMs, metadata) {
     appendReplayEvent(directory, sessionId, {
         agent: agentId.substring(0, 7),
         agent_type: agentType.replace('oh-my-claudecode:', ''),
         event: 'agent_stop',
         success,
         duration_ms: durationMs,
+        synthetic: metadata?.synthetic,
+        telemetry_status: metadata?.telemetry_status,
+        reason: metadata?.reason,
+        dirty_worktree: metadata?.dirty_worktree,
     });
 }
 /**
@@ -235,6 +240,18 @@ export function getReplaySummary(directory, sessionId) {
                 }
                 break;
             case 'agent_stop':
+                // B2 (#3663): a dirty worktree implies an abnormal stop by
+                // construction (dirty evidence is only attached to abnormal
+                // terminations), so a synthetic/unmatched stop carrying dirty
+                // evidence must still count toward dirty_worktrees even though it is
+                // excluded from completed/failed counters.
+                if (event.dirty_worktree) {
+                    summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
+                }
+                if (event.synthetic || event.telemetry_status === 'unmatched_stop') {
+                    summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
+                    break;
+                }
                 if (event.success)
                     summary.agents_completed++;
                 else
@@ -348,43 +365,9 @@ export function getReplaySummary(directory, sessionId) {
     summary.bottlenecks.sort((a, b) => b.avg_ms - a.avg_ms);
     return summary;
 }
-// ============================================================================
-// Cleanup Functions
-// ============================================================================
-/**
- * Clean up old replay files, keeping only the most recent ones
- */
-export function cleanupReplayFiles(directory) {
-    const stateDir = join(getOmcRoot(directory), 'state');
-    if (!existsSync(stateDir))
-        return 0;
-    try {
-        const files = readdirSync(stateDir)
-            .filter(f => f.startsWith(REPLAY_PREFIX) && f.endsWith('.jsonl'))
-            .map(f => ({
-            name: f,
-            path: join(stateDir, f),
-            mtime: statSync(join(stateDir, f)).mtimeMs,
-        }))
-            .sort((a, b) => b.mtime - a.mtime);
-        let removed = 0;
-        for (let i = MAX_REPLAY_FILES; i < files.length; i++) {
-            try {
-                unlinkSync(files[i].path);
-                removed++;
-            }
-            catch { /* ignore */ }
-        }
-        return removed;
-    }
-    catch {
-        return 0;
-    }
-}
 /**
  * Reset session start time cache (for testing)
  */
 export function resetSessionStartTimes() {
     sessionStartTimes.clear();
 }
-//# sourceMappingURL=session-replay.js.map

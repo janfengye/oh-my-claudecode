@@ -2,18 +2,19 @@ import { execFileSync, spawnSync } from 'child_process';
 import { existsSync } from 'fs';
 import { mkdir, readFile, symlink, writeFile } from 'fs/promises';
 import { dirname, join, resolve } from 'path';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { readModeState, writeModeState, } from '../lib/mode-state-io.js';
 import { isModeActiveInAnySession } from '../hooks/mode-registry/index.js';
 import { parseEvaluatorResult, } from './contracts.js';
 const AUTORESEARCH_RESULTS_HEADER = 'iteration\tcommit\tpass\tscore\tstatus\tdescription\n';
 const AUTORESEARCH_WORKTREE_EXCLUDES = ['results.tsv', 'run.log', 'node_modules', '.omc/'];
 // Exclusive modes that cannot run concurrently with autoresearch
-const EXCLUSIVE_MODES = ['ralph', 'ultrawork', 'autopilot', 'autoresearch'];
+const EXCLUSIVE_MODES = ['ralph', 'autopilot', 'autoresearch'];
 function nowIso() {
     return new Date().toISOString();
 }
 export function getAutoresearchMissionArtifactLayout(projectRoot, missionSlug, runId) {
-    const missionRoot = join(projectRoot, '.omc', 'autoresearch', missionSlug);
+    const missionRoot = join(getOmcRoot(projectRoot), 'autoresearch', missionSlug);
     const runDir = join(missionRoot, 'runs', runId);
     return {
         missionRoot,
@@ -36,7 +37,7 @@ function buildRunId(missionSlug, runTag) {
     return `${missionSlug}-${runTag.toLowerCase()}`;
 }
 function activeRunStateFile(projectRoot) {
-    return join(projectRoot, '.omc', 'state', 'autoresearch-state.json');
+    return join(getOmcRoot(projectRoot), 'state', 'autoresearch-state.json');
 }
 function trimContent(value, max = 4000) {
     const trimmed = value.trim();
@@ -48,6 +49,7 @@ function readGit(repoPath, args) {
             cwd: repoPath,
             encoding: 'utf-8',
             stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
         }).trim();
     }
     catch (error) {
@@ -64,6 +66,7 @@ function tryResolveGitCommit(worktreePath, ref) {
     const result = spawnSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
         cwd: worktreePath,
         encoding: 'utf-8',
+        windowsHide: true,
     });
     if (result.status !== 0)
         return null;
@@ -128,6 +131,7 @@ function requireGitSuccess(worktreePath, args) {
     const result = spawnSync('git', args, {
         cwd: worktreePath,
         encoding: 'utf-8',
+        windowsHide: true,
     });
     if (result.status === 0)
         return;
@@ -137,6 +141,7 @@ function gitStatusLines(worktreePath) {
     const result = spawnSync('git', ['status', '--porcelain', '--untracked-files=all'], {
         cwd: worktreePath,
         encoding: 'utf-8',
+        windowsHide: true,
     });
     if (result.status !== 0) {
         throw new Error((result.stderr || '').trim() || `git status failed for ${worktreePath}`);
@@ -210,7 +215,7 @@ async function assertAutoresearchLockAvailable(projectRoot) {
     }
 }
 /**
- * Assert no exclusive mode is already active (ralph, ultrawork, autopilot).
+ * Assert no exclusive mode is already active (ralph, autopilot).
  * Mirrors OMX assertModeStartAllowed semantics using OMC mode-state-io.
  */
 export async function assertModeStartAllowed(mode, projectRoot) {
@@ -608,7 +613,7 @@ export async function materializeAutoresearchMissionToWorktree(contract, worktre
     };
 }
 export async function loadAutoresearchRunManifest(projectRoot, runId) {
-    const manifestFile = join(projectRoot, '.omc', 'logs', 'autoresearch', runId, 'manifest.json');
+    const manifestFile = join(getOmcRoot(projectRoot), 'logs', 'autoresearch', runId, 'manifest.json');
     if (!existsSync(manifestFile)) {
         throw new Error(`autoresearch_resume_manifest_missing:${runId}`);
     }
@@ -683,7 +688,7 @@ export async function prepareAutoresearchRuntime(contract, projectRoot, worktree
     const runId = buildRunId(contract.missionSlug, runTag);
     const baselineCommit = readGitShortHead(worktreePath);
     const branchName = readGit(worktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-    const runDir = join(projectRoot, '.omc', 'logs', 'autoresearch', runId);
+    const runDir = join(getOmcRoot(projectRoot), 'logs', 'autoresearch', runId);
     const stateFile = activeRunStateFile(projectRoot);
     const instructionsFile = join(runDir, 'bootstrap-instructions.md');
     const manifestFile = join(runDir, 'manifest.json');

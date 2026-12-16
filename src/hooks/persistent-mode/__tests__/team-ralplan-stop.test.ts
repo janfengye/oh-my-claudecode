@@ -162,7 +162,7 @@ function writeSubagentTrackingState(
   const stateDir = join(tempDir, '.omc', 'state');
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(
-    join(stateDir, 'subagent-tracking.json'),
+    join(stateDir, 'subagent-tracking-state.json'),
     JSON.stringify(
       {
         agents,
@@ -438,10 +438,15 @@ describe('team pipeline standalone stop enforcement', () => {
       mkdirSync(stateDir, { recursive: true });
       writeFileSync(
         join(stateDir, 'cancel-signal-state.json'),
-        JSON.stringify({
-          requested_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 30000).toISOString(),
-        })
+        JSON.stringify(
+          (() => {
+            const requestedAt = Date.now();
+            return {
+              requested_at: new Date(requestedAt).toISOString(),
+              expires_at: new Date(requestedAt + 30_000).toISOString(),
+            };
+          })()
+        )
       );
 
       const result = await checkPersistentModes(sessionId, tempDir);
@@ -673,8 +678,11 @@ describe('ralplan standalone stop enforcement', () => {
     ['terminated'],
     ['canceled'],
     ['handoff'],
+    ['pending_approval'],
+    ['pending approval'],
+    ['awaiting_approval'],
   ])('allows stop when ralplan current_phase is %s', async (phase) => {
-    const sessionId = `session-ralplan-terminal-${phase}`;
+    const sessionId = `session-ralplan-terminal-${phase.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
     const tempDir = makeTempProject();
 
     try {
@@ -702,6 +710,25 @@ describe('ralplan standalone stop enforcement', () => {
       const result = await checkPersistentModes(sessionId, tempDir);
       expect(result.shouldBlock).toBe(false);
       expect(result.mode).toBe('ralplan');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+
+  it('reinforces active ralplan as read-only planning after compact continuation', async () => {
+    const sessionId = 'session-ralplan-compact-readonly';
+    const tempDir = makeTempProject();
+
+    try {
+      writeRalplanState(tempDir, sessionId, { current_phase: 'ralplan' });
+
+      const result = await checkPersistentModes(sessionId, tempDir);
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralplan');
+      expect(result.message).toContain('read-only/planning mode');
+      expect(result.message).toContain('require explicit user approval before execution');
+      expect(result.message).not.toContain('implement the plan');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -799,7 +826,7 @@ describe('ralplan standalone stop enforcement', () => {
       ]);
 
       const staleUpdatedAt = new Date(now.getTime() - 10_000).toISOString();
-      const trackingPath = join(tempDir, '.omc', 'state', 'subagent-tracking.json');
+      const trackingPath = join(tempDir, '.omc', 'state', 'subagent-tracking-state.json');
       const tracking = JSON.parse(readFileSync(trackingPath, 'utf-8')) as { last_updated?: string };
       tracking.last_updated = staleUpdatedAt;
       writeFileSync(trackingPath, JSON.stringify(tracking, null, 2));
@@ -857,10 +884,15 @@ describe('ralplan standalone stop enforcement', () => {
       mkdirSync(stateDir, { recursive: true });
       writeFileSync(
         join(stateDir, 'cancel-signal-state.json'),
-        JSON.stringify({
-          requested_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 30000).toISOString(),
-        })
+        JSON.stringify(
+          (() => {
+            const requestedAt = Date.now();
+            return {
+              requested_at: new Date(requestedAt).toISOString(),
+              expires_at: new Date(requestedAt + 30_000).toISOString(),
+            };
+          })()
+        )
       );
 
       const result = await checkPersistentModes(sessionId, tempDir);

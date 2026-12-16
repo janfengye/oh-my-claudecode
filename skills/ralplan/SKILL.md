@@ -49,20 +49,28 @@ The consensus workflow:
    - If only one viable option remains, explicit invalidation rationale for alternatives
    - Deliberate mode only: pre-mortem (3 scenarios) + expanded test plan (unit/integration/e2e/observability)
 2. **User feedback** *(--interactive only)*: If `--interactive` is set, use `AskUserQuestion` to present the draft plan **plus the Principles / Drivers / Options summary** before review (Proceed to review / Request changes / Skip review). Otherwise, automatically proceed to review.
-3. **Architect** reviews for architectural soundness and must provide the strongest steelman antithesis, at least one real tradeoff tension, and (when possible) synthesis — **await completion before step 4**. In deliberate mode, Architect should explicitly flag principle violations.
-4. **Critic** evaluates against quality criteria — run only after step 3 completes. Critic must enforce principle-option consistency, fair alternatives, risk mitigation clarity, testable acceptance criteria, and concrete verification steps. In deliberate mode, Critic must reject missing/weak pre-mortem or expanded test plan.
-5. **Re-review loop** (max 5 iterations): Any non-`APPROVE` Critic verdict (`ITERATE` or `REJECT`) MUST run the same full closed loop:
-   a. Collect Architect + Critic feedback
+3. **Architect** reviews for architectural soundness and must provide the strongest steelman antithesis, at least one real tradeoff tension, and (when possible) synthesis — **await completion before step 4**. In deliberate mode, Architect should explicitly flag principle violations. Architect MUST evaluate the same fixed plan snapshot produced by Planner in step 1 without mutating it; Architect output MUST NOT be passed to Critic.
+4. **Critic** evaluates against quality criteria — run only after step 3 completes. Critic must enforce principle-option consistency, fair alternatives, risk mitigation clarity, testable acceptance criteria, and concrete verification steps. In deliberate mode, Critic must reject missing/weak pre-mortem or expanded test plan. Critic MUST evaluate the same fixed plan snapshot independently, as a separate, individually awaited Task call; Critic MUST NOT consume or receive the Architect review.
+
+   > **Independent parallel-or-sequential reviews of one fixed plan snapshot (context-dependent).** Architect and Critic each review the same fixed plan snapshot produced by Planner in step 1, and neither review mutates it. Architect output MUST NOT be passed to Critic. **When both Architect and Critic use Claude agents (default), they MAY run in parallel as background subagents.** **When either Architect or Critic uses an external provider (e.g., `--architect codex`, `--critic codex`), they MUST run sequentially as separate, individually awaited Task calls — never in parallel — to prevent sibling cascade failures from rate-limit errors.** Critic MUST NOT consume or receive the Architect review. Architect and Critic results MUST be combined only by Planner during revision or improvement synthesis, and only after both reviews have completed.
+5. **Re-review loop** (max 5 iterations): Any non-`APPROVE` Critic verdict (`ITERATE` or `REJECT`) or blocking quality-gate `VERDICT: BLOCK` MUST run the same full closed loop:
+   a. Collect Architect + Critic feedback (Planner-only synthesis: Architect and Critic results MUST be combined only by Planner, and only after both reviews have completed).
    b. Revise the plan with Planner
    c. Return to Architect review
    d. Return to Critic evaluation
-   e. Repeat this loop until Critic returns `APPROVE` or 5 iterations are reached
+   e. Repeat this loop until Critic returns `APPROVE`, every available blocking gate returns `PASS`, or 5 iterations are reached
    f. If 5 iterations are reached without `APPROVE`, present the best version to the user
-6. On Critic approval, mark the plan `pending approval` unless explicit execution approval has already been captured. *(--interactive only)* If `--interactive` is set, use `AskUserQuestion` to present the plan with approval options (Approve execution via team (Recommended) / Approve execution via ralph / Approve execution after clearing context / Request changes / Reject). Final plan must include ADR (Decision, Drivers, Alternatives considered, Why chosen, Consequences, Follow-ups). Otherwise, output the final plan and stop before any mutation or delegation.
+6. On Critic approval and `PASS` from every available blocking gate, mark the plan `pending approval` unless explicit execution approval has already been captured. `gate_unavailable` is reported but does not block the stage. *(--interactive only)* If `--interactive` is set, use `AskUserQuestion` to present the plan with approval options (Approve execution via team (Recommended) / Approve execution via ralph / Compact then return for execution approval / Request changes / Reject). Final plan must include ADR (Decision, Drivers, Alternatives considered, Why chosen, Consequences, Follow-ups). Otherwise, output the final plan and stop before any mutation or delegation.
 7. *(--interactive only)* User chooses: Approve (team or ralph), Request changes, or Reject
 8. *(--interactive only)* On approval: invoke `Skill("oh-my-claudecode:team")` for parallel team execution (recommended) or `Skill("oh-my-claudecode:ralph")` for sequential execution -- never implement directly
 
-> **Important:** Steps 3 and 4 MUST run sequentially. Do NOT issue both agent Task calls in the same parallel batch. Always await the Architect result before issuing the Critic Task.
+> **Important:** Steps 3 and 4 are context-dependent. When both reviewers are Claude agents (default), you MAY launch them in parallel. When either uses an external provider (codex, etc.), you MUST keep them sequential — always await the Architect result before issuing the Critic Task. Both reviews consume the same fixed plan snapshot; no Architect output passes to Critic; results combine only during Planner synthesis after both reviews complete.
+
+## Quality Gates
+
+Before the first review iteration, check the existing merged OMC `qualityGates["ralplan"]` entries (project stage entries replace the user list; see `docs/quality-gates-configuration.md`). If there are no entries, do not call `omc quality-gates list`, spawn gate tasks, record gate results, or add a Quality Gates section/table to any iteration or plan receipt/output. If there is at least one entry, call `omc quality-gates list --stage ralplan --json` once before the review loop, show every validation error, and retain the normalized gates, resolved paths, and model overrides for reuse across all iterations; do not call the list command again inside the loop. Use only the exact `ralplan` stage; do not reinterpret legacy keys. For each available gate, spawn one independent Claude Code `Task` that loads the CLI-resolved `SKILL.md`, reviews the same fixed plan snapshot, and returns `VERDICT: PASS` or `VERDICT: BLOCK` plus findings. Do not pass Architect or Critic output to a gate. Run these gate Tasks alongside the Architect→Critic review without changing the standard reviewers' ordering/provider rules.
+
+When gates are configured, keep a stable `quality-gate:<skill>` lane and reuse/resume that gate's Task across revised plan iterations, just as the standard reviewer lanes are reused. Record `{ gate, mode, verdict }` for each iteration in the plan receipt/output; use `gate_unavailable` (never PASS) with a visible warning when the CLI cannot resolve a skill. Advisory results never block, and an unavailable skill is recorded but does not fail the stage. Any available blocking `BLOCK` feeds step 5's existing revision loop, which remains capped at five iterations.
 
 Follow the Plan skill's full documentation for consensus mode details.
 
@@ -70,7 +78,7 @@ Follow the Plan skill's full documentation for consensus mode details.
 
 ### Why the Gate Exists
 
-Execution modes (ralph, autopilot, team, ultrawork, ultrapilot) spin up heavy multi-agent orchestration. When launched on a vague request like "ralph improve the app", agents have no clear target — they waste cycles on scope discovery that should happen during planning, often delivering partial or misaligned work that requires rework.
+Execution modes (ralph, autopilot, team, ultrapilot) spin up heavy multi-agent orchestration. When launched on a vague request like "ralph improve the app", agents have no clear target — they waste cycles on scope discovery that should happen during planning, often delivering partial or misaligned work that requires rework.
 
 The ralplan-first gate intercepts underspecified execution requests and redirects them through the ralplan consensus planning workflow. This ensures:
 - **Explicit scope**: A PRD defines exactly what will be built
@@ -85,14 +93,12 @@ The ralplan-first gate intercepts underspecified execution requests and redirect
 - `autopilot implement issue #42`
 - `team add validation to function processKeywordDetector`
 - `ralph do:\n1. Add input validation\n2. Write tests\n3. Update README`
-- `ultrawork add the user model in src/models/user.ts`
 
 **Gated — redirected to ralplan** (needs scoping first):
 - `ralph fix this`
 - `autopilot build the app`
 - `team improve performance`
 - `ralph add authentication`
-- `ultrawork make it better`
 
 **Bypass the gate** (when you know what you want):
 - `force: ralph refactor the auth module`

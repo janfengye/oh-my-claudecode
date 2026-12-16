@@ -5,249 +5,91 @@
  * Injects relevant learned skills into context based on prompt triggers.
  *
  * STANDALONE SCRIPT - uses compiled bridge bundle from dist/hooks/skill-bridge.cjs
- * Falls back to inline implementation if bundle not available (first run before build)
+ * Without the bundle (dist/ missing or broken) it answers continue without injection and reports on stderr.
  *
  * Enhancement in v3.5: Now uses RECURSIVE discovery (skills in subdirectories included)
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
-import { join, basename } from 'path';
-import { homedir } from 'os';
-import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
+import { loadContextText } from './lib/context-text-loader.mjs';
 
-// Try to load the compiled bridge bundle
-const require = createRequire(import.meta.url);
+const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
+const isDisabled = process.env.DISABLE_OMC === '1' ||
+  process.env.DISABLE_OMC === 'true' ||
+  skipHooks.includes('skill-injector');
+
 let bridge = null;
-try {
-  bridge = require('../dist/hooks/skill-bridge.cjs');
-} catch {
-  // Bridge not available - use fallback (first run before build, or dist/ missing)
+let MAX_SKILLS_PER_SESSION;
+let MAX_LEARNED_SKILL_DESCRIPTOR_CHARS;
+let MAX_LEARNED_SKILLS_CONTEXT_CHARS;
+
+
+// ============================================================================
+// Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
+// Precedence in hook context: payload wins over env var.
+// ============================================================================
+
+/**
+ * Resolve the session id for hook context.
+ * Payload session_id takes priority; falls back to OMC_SESSION_ID env var.
+ *
+ * @param {object|null} hookPayload - Parsed stdin payload (may be null)
+ * @returns {string|undefined}
+ */
+function resolveHookSessionId(hookPayload) {
+  const payloadId =
+    hookPayload &&
+    typeof hookPayload === 'object' &&
+    typeof hookPayload.session_id === 'string' &&
+    hookPayload.session_id.trim()
+      ? hookPayload.session_id.trim()
+      : undefined;
+
+  const envId =
+    process.env.OMC_SESSION_ID && process.env.OMC_SESSION_ID.trim()
+      ? process.env.OMC_SESSION_ID.trim()
+      : undefined;
+
+  return payloadId ?? envId;
 }
 
-// Constants (used by fallback)
-const cfgDir = getClaudeConfigDir();
-const USER_SKILLS_DIR = join(cfgDir, 'skills', 'omc-learned');
-const GLOBAL_SKILLS_DIR = join(homedir(), '.omc', 'skills');
-const PROJECT_SKILLS_SUBDIR = join('.omc', 'skills');
-const SKILL_EXTENSION = '.md';
-const MAX_SKILLS_PER_SESSION = 5;
-const MAX_LEARNED_SKILL_DESCRIPTOR_CHARS = 1000;
-const MAX_LEARNED_SKILLS_CONTEXT_CHARS = 3000;
+// ============================================================================
+// Session ID validation (mirrors src/lib/worktree-paths.ts)
+// ============================================================================
 
-// =============================================================================
-// Fallback Implementation (used when bridge bundle not available)
-// =============================================================================
+const SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
-// File-based session dedup for fallback path (issue #2577 bug 1).
-// UserPromptSubmit spawns a NEW Node.js process on every prompt turn, so an
-// in-memory Map always starts empty — skills were re-injected on every turn.
-// Persisting to a JSON state file at {cwd}/.omc/state/skill-sessions-fallback.json
-// preserves the injected-set across process spawns, matching bridge behaviour.
-const FALLBACK_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour (same as bridge)
-
-function readFallbackState(directory) {
-  const stateFile = join(directory, '.omc', 'state', 'skill-sessions-fallback.json');
-  try {
-    if (existsSync(stateFile)) {
-      return JSON.parse(readFileSync(stateFile, 'utf-8'));
-    }
-  } catch { /* ignore read/parse errors */ }
-  return { sessions: {} };
-}
-
-function writeFallbackState(directory, state) {
-  const stateDir = join(directory, '.omc', 'state');
-  try {
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'skill-sessions-fallback.json'), JSON.stringify(state, null, 2));
-  } catch { /* non-critical — dedup fails open */ }
-}
-
-// Parse YAML frontmatter from skill file (fallback)
-function parseSkillFrontmatterFallback(content) {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  if (!match) return null;
-
-  const yamlContent = match[1];
-  const body = match[2].trim();
-
-  // Simple YAML parsing for triggers
-  const triggers = [];
-  const triggerMatch = yamlContent.match(/triggers:\s*\n((?:\s+-\s*.+\n?)*)/);
-  if (triggerMatch) {
-    const lines = triggerMatch[1].split('\n');
-    for (const line of lines) {
-      const itemMatch = line.match(/^\s+-\s*["']?([^"'\n]+)["']?\s*$/);
-      if (itemMatch) triggers.push(itemMatch[1].trim().toLowerCase());
-    }
-  }
-
-  // Extract name and description
-  const nameMatch = yamlContent.match(/name:\s*["']?([^"'\n]+)["']?/);
-  const name = nameMatch ? nameMatch[1].trim() : 'Unnamed Skill';
-  const descriptionMatch = yamlContent.match(/description:\s*["']?([^"'\n]+)["']?/);
-  const description = descriptionMatch ? descriptionMatch[1].trim() : summarizeSkillContent(body);
-
-  return { name, description, triggers, content: body };
-}
-
-// Find all skill files (fallback - NON-RECURSIVE for backward compat)
-function findSkillFilesFallback(directory) {
-  const candidates = [];
-  const seenPaths = new Set();
-
-  // Project-level skills (higher priority)
-  const projectDir = join(directory, PROJECT_SKILLS_SUBDIR);
-  if (existsSync(projectDir)) {
-    try {
-      const files = readdirSync(projectDir, { withFileTypes: true });
-      for (const file of files) {
-        if (file.isFile() && file.name.endsWith(SKILL_EXTENSION)) {
-          const fullPath = join(projectDir, file.name);
-          try {
-            const realPath = realpathSync(fullPath);
-            if (!seenPaths.has(realPath)) {
-              seenPaths.add(realPath);
-              candidates.push({ path: fullPath, scope: 'project' });
-            }
-          } catch {
-            // Ignore symlink resolution errors
-          }
-        }
-      }
-    } catch {
-      // Ignore directory read errors
-    }
-  }
-
-  // User-level skills (search both global and legacy directories)
-  const userDirs = [GLOBAL_SKILLS_DIR, USER_SKILLS_DIR];
-  for (const userDir of userDirs) {
-    if (existsSync(userDir)) {
-      try {
-        const files = readdirSync(userDir, { withFileTypes: true });
-        for (const file of files) {
-          if (file.isFile() && file.name.endsWith(SKILL_EXTENSION)) {
-            const fullPath = join(userDir, file.name);
-            try {
-              const realPath = realpathSync(fullPath);
-              if (!seenPaths.has(realPath)) {
-                seenPaths.add(realPath);
-                candidates.push({ path: fullPath, scope: 'user' });
-              }
-            } catch {
-              // Ignore symlink resolution errors
-            }
-          }
-        }
-      } catch {
-        // Ignore directory read errors
-      }
-    }
-  }
-
-  return candidates;
-}
-
-// Find matching skills (fallback)
-function findMatchingSkillsFallback(prompt, directory, sessionId) {
-  const promptLower = prompt.toLowerCase();
-  const candidates = findSkillFilesFallback(directory);
-  const matches = [];
-
-  // File-based session dedup (persists across process spawns)
-  const state = readFallbackState(directory);
-  const now = Date.now();
-
-  // Prune expired sessions to keep the state file small
-  for (const [id, sess] of Object.entries(state.sessions)) {
-    if (now - sess.timestamp > FALLBACK_SESSION_TTL_MS) {
-      delete state.sessions[id];
-    }
-  }
-
-  const sessionData = state.sessions[sessionId];
-  const alreadyInjected = new Set(
-    sessionData && now - sessionData.timestamp <= FALLBACK_SESSION_TTL_MS
-      ? (sessionData.injectedPaths ?? [])
-      : []
-  );
-
-  for (const candidate of candidates) {
-    // Skip if already injected this session
-    if (alreadyInjected.has(candidate.path)) continue;
-
-    try {
-      const content = readFileSync(candidate.path, 'utf-8');
-      const skill = parseSkillFrontmatterFallback(content);
-      if (!skill) continue;
-
-      // Check if any trigger matches
-      let score = 0;
-      for (const trigger of skill.triggers) {
-        if (promptLower.includes(trigger)) {
-          score += 10;
-        }
-      }
-
-      if (score > 0) {
-        matches.push({
-          path: candidate.path,
-          name: skill.name,
-          content: skill.content,
-          description: skill.description,
-          summary: summarizeSkillContent(skill.content),
-          score,
-          scope: candidate.scope,
-          triggers: skill.triggers
-        });
-      }
-    } catch {
-      // Ignore file read errors
-    }
-  }
-
-  // Sort by score (descending) and limit
-  matches.sort((a, b) => b.score - a.score);
-  const selected = matches.slice(0, MAX_SKILLS_PER_SESSION);
-
-  // Persist injected paths back to file so future process spawns skip them
-  if (selected.length > 0) {
-    const existing = state.sessions[sessionId]?.injectedPaths ?? [];
-    state.sessions[sessionId] = {
-      injectedPaths: [...new Set([...existing, ...selected.map(s => s.path)])],
-      timestamp: now,
-    };
-    writeFallbackState(directory, state);
-  }
-
-  return selected;
+/**
+ * Validate session id to prevent path traversal.
+ * Returns the id if valid, undefined otherwise.
+ *
+ * @param {string|undefined} sessionId
+ * @returns {string|undefined}
+ */
+function validateSessionId(sessionId) {
+  if (!sessionId) return undefined;
+  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) return undefined;
+  if (!SESSION_ID_REGEX.test(sessionId)) return undefined;
+  return sessionId;
 }
 
 // =============================================================================
-// Main Logic (uses bridge if available, fallback otherwise)
+// Main Logic (uses the bridge bundle)
 // =============================================================================
 
-// Find matching skills - delegates to bridge or fallback
+// Find matching skills via the bridge (RECURSIVE discovery, persistent session cache)
 function findMatchingSkills(prompt, directory, sessionId) {
-  if (bridge) {
-    // Use bridge (RECURSIVE discovery, persistent session cache)
-    const matches = bridge.matchSkillsForInjection(prompt, directory, sessionId, {
-      maxResults: MAX_SKILLS_PER_SESSION
-    });
+  const matches = bridge.matchSkillsForInjection(prompt, directory, sessionId, {
+    maxResults: MAX_SKILLS_PER_SESSION
+  });
 
-    // Mark as injected via bridge
-    if (matches.length > 0) {
-      bridge.markSkillsInjected(sessionId, matches.map(s => s.path), directory);
-    }
-
-    return matches;
+  // Mark as injected via bridge
+  if (matches.length > 0) {
+    bridge.markSkillsInjected(sessionId, matches.map(s => s.path), directory);
   }
 
-  // Fallback (NON-RECURSIVE, file-based dedup via skill-sessions-fallback.json)
-  return findMatchingSkillsFallback(prompt, directory, sessionId);
+  return matches;
 }
 
 function compactText(text, maxChars) {
@@ -266,7 +108,30 @@ function summarizeSkillContent(content) {
   return compactText(firstUsefulLine || content.replace(/\s+/g, ' ').trim(), 240);
 }
 
-function formatSkillDescriptor(skill) {
+// With the text cleaning switch on (`sanitize` is the cleaning module). The name, the scope and the summary are prose and are
+// cleaned. The path is an identifier: it is written exactly, never cleaned and never cut, with each character that cleaning
+// removes as a \uXXXX escape (see escapeIdentifier), and a path whose written form is over 2000 characters is replaced by a
+// notice. The descriptor limit counts the text as written, after the escapes: the heading and the load line with the whole
+// path stay; the metadata tag stays whole or is left out, so it is never cut off before its closing tag; the summary takes
+// the room that is left. If the heading and the load line alone are over the limit, the limit yields and the budget of the
+// whole message decides whether the descriptor fits.
+function formatCleanedSkillDescriptor(skill, metadata, summary, sanitize) {
+  const path = sanitize.escapeIdentifier(skill.path, 2000);
+  const heading = `### ${sanitize.cleanHostText(skill.name, 200)} (${sanitize.cleanHostText(skill.scope, 50)})`;
+  const load = `Load instructions: if this skill is needed, read ${path}${path.startsWith('"') ? ' (a JSON string: decode its escapes to get the exact path)' : ''} and follow the full instructions there.`;
+  const tag = `<skill-metadata>${sanitize.escapeRemovedCharacters(JSON.stringify(metadata))}</skill-metadata>`;
+  const parts = [heading];
+  let room = MAX_LEARNED_SKILL_DESCRIPTOR_CHARS - heading.length - load.length - 1;
+  if (tag.length + 1 <= room) {
+    parts.push(tag);
+    room -= tag.length + 1;
+  }
+  if (summary && room - 1 >= 40) parts.push(compactText(`Summary: ${sanitize.cleanTextBlock(summary)}`, room - 1));
+  parts.push(load);
+  return parts.join('\n');
+}
+
+function formatSkillDescriptor(skill, sanitize = null) {
   const metadata = {
     path: skill.path,
     triggers: skill.triggers,
@@ -274,6 +139,7 @@ function formatSkillDescriptor(skill) {
     scope: skill.scope
   };
   const summary = skill.description || skill.summary || summarizeSkillContent(skill.content);
+  if (sanitize) return formatCleanedSkillDescriptor(skill, metadata, summary, sanitize);
   return compactText([
     `### ${skill.name} (${skill.scope})`,
     `<skill-metadata>${JSON.stringify(metadata)}</skill-metadata>`,
@@ -283,7 +149,7 @@ function formatSkillDescriptor(skill) {
 }
 
 // Format skills for injection
-function formatSkillsMessage(skills) {
+function formatSkillsMessage(skills, sanitize = null) {
   const header = [
     '<mnemosyne>',
     '',
@@ -298,7 +164,7 @@ function formatSkillsMessage(skills) {
   let used = 0;
 
   for (const skill of skills) {
-    const descriptor = formatSkillDescriptor(skill);
+    const descriptor = formatSkillDescriptor(skill, sanitize);
     const separator = descriptors.length > 0 ? '\n\n---\n\n' : '';
     if (used + separator.length + descriptor.length > budget) {
       const omission = `${separator}[Additional learned skills omitted due to ${MAX_LEARNED_SKILLS_CONTEXT_CHARS}-character context budget; use skill metadata paths if needed.]`;
@@ -315,9 +181,15 @@ function formatSkillsMessage(skills) {
   return `${header}${descriptors.join('')}${footer}`;
 }
 
+// Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the skill descriptors read from skill files are cleaned
+// before they are injected. The module is loaded only when the switch is on; with the switch off the text is unchanged.
 // Main
 async function main() {
   try {
+    if (!bridge) {
+      console.log(JSON.stringify({ continue: true }));
+      return;
+    }
     const input = await readStdin();
     if (!input.trim()) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
@@ -328,8 +200,11 @@ async function main() {
     try { data = JSON.parse(input); } catch { /* ignore parse errors */ }
 
     const prompt = data.prompt || '';
-    const sessionId = data.session_id || data.sessionId || 'unknown';
     const directory = data.cwd || process.cwd();
+
+    // Resolve session id: payload wins over env var (hook context)
+    const rawSessionId = resolveHookSessionId(data);
+    const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
 
     // Skip if no prompt
     if (!prompt) {
@@ -350,11 +225,12 @@ async function main() {
     }
 
     if (matchingSkills.length > 0) {
+      const sanitize = await loadContextText();
       console.log(JSON.stringify({
         continue: true,
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills)
+          additionalContext: formatSkillsMessage(matchingSkills, sanitize)
         }
       }));
     } else {
@@ -366,4 +242,19 @@ async function main() {
   }
 }
 
-main();
+if (isDisabled) {
+  console.log(JSON.stringify({ continue: true }));
+} else {
+  const require = createRequire(import.meta.url);
+  try {
+    bridge = require('../dist/hooks/skill-bridge.cjs');
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
+    console.error(`[omc skill-injector] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  MAX_SKILLS_PER_SESSION = 5;
+  MAX_LEARNED_SKILL_DESCRIPTOR_CHARS = 1000;
+  MAX_LEARNED_SKILLS_CONTEXT_CHARS = 3000;
+  main();
+}

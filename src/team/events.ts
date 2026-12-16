@@ -17,6 +17,8 @@ import type { TeamEventType } from './contracts.js';
 import type { TeamEvent } from './types.js';
 import type { WorkerPaneLiveness } from './tmux-session.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
+import { parseJsonLines } from '../lib/jsonl.js';
+import { countOutstandingForWorker } from './mailbox-outstanding.js';
 
 /**
  * Append a team event to the JSONL event log.
@@ -50,12 +52,7 @@ export async function readTeamEvents(
   const p = absPath(cwd, TeamPaths.events(teamName));
   if (!existsSync(p)) return [];
   try {
-    const raw = await readFile(p, 'utf8');
-    return raw
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as TeamEvent);
+    return parseJsonLines<TeamEvent>(await readFile(p, 'utf8'));
   } catch {
     return [];
   }
@@ -140,10 +137,14 @@ export async function emitMonitorDerivedEvents(
     }
 
     if (prevState === 'working' && worker.status.state === 'idle') {
+      const mailboxDir = dirname(absPath(cwd, TeamPaths.mailbox(teamName, worker.name)));
+      const outstanding = await countOutstandingForWorker(mailboxDir, worker.name);
       await appendTeamEvent(teamName, {
         type: 'worker_idle',
         worker: worker.name,
         reason: `state_transition:${prevState}->${worker.status.state}`,
+        undelivered_inbound_count: outstanding.undeliveredInbound,
+        undelivered_outbound_count: outstanding.undeliveredOutbound,
       }, cwd).catch(logDerivedEventFailure);
     }
   }

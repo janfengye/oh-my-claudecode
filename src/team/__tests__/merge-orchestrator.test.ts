@@ -5,9 +5,10 @@
 // the mocked exec*Sync surface.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 // ---------------------------------------------------------------------------
 // Hoisted mock state (must be declared before vi.mock factories run).
@@ -17,6 +18,7 @@ interface GitCall {
   cmd: string;
   args: readonly string[];
   cwd?: string;
+  options?: { cwd?: string; encoding?: string; stdio?: string; windowsHide?: boolean };
 }
 
 const mocks = vi.hoisted(() => {
@@ -42,8 +44,8 @@ const mocks = vi.hoisted(() => {
     calls,
     handlers,
     reset,
-    execFileSync: vi.fn((cmd: string, args: readonly string[], opts?: { cwd?: string; encoding?: string }) => {
-      calls.push({ cmd, args, cwd: opts?.cwd });
+    execFileSync: vi.fn((cmd: string, args: readonly string[], opts?: { cwd?: string; encoding?: string; stdio?: string; windowsHide?: boolean }) => {
+      calls.push({ cmd, args, cwd: opts?.cwd, options: opts });
       for (const h of handlers) {
         if (h.match(args, opts?.cwd)) {
           const r = h.handler(args, opts?.cwd);
@@ -76,21 +78,30 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock('node:child_process', () => ({
-  execFileSync: mocks.execFileSync,
-  exec: mocks.exec,
-  execSync: mocks.execSync,
-  execFile: mocks.execFile,
-}));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    execFileSync: mocks.execFileSync,
+    exec: mocks.exec,
+    execSync: mocks.execSync,
+    execFile: mocks.execFile,
+  };
+});
 
 // Re-mount the same mock for the unprefixed module name (some callers import
-// 'child_process' rather than 'node:child_process').
-vi.mock('child_process', () => ({
-  execFileSync: mocks.execFileSync,
-  exec: mocks.exec,
-  execSync: mocks.execSync,
-  execFile: mocks.execFile,
-}));
+// 'child_process' rather than 'node:child_process'). Preserve `spawn` so
+// transitive imports such as runtime-owner-client can load.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    execFileSync: mocks.execFileSync,
+    exec: mocks.exec,
+    execSync: mocks.execSync,
+    execFile: mocks.execFile,
+  };
+});
 
 // ---------------------------------------------------------------------------
 // Imports of the SUT (after mocks are installed).
@@ -110,7 +121,14 @@ import { atomicWriteJson } from '../fs-utils.js';
 
 function makeRepoRoot(): string {
   const dir = mkdtempSync(join(tmpdir(), 'merge-orchestrator-test-'));
+  process.env.HOME = dir;
+  process.env.USERPROFILE = dir;
+  delete process.env.OMC_STATE_DIR;
   return dir;
+}
+
+function omcPath(repoRoot: string, ...segments: string[]): string {
+  return join(getOmcRoot(repoRoot), ...segments);
 }
 
 function defaultConfig(repoRoot: string): OrchestratorConfig {
@@ -128,7 +146,12 @@ function on(match: (args: readonly string[], cwd?: string) => boolean, handler: 
   mocks.handlers.push({ match, handler });
 }
 
+const leaderHeadSha = 'leader-head-sha';
+
 function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
+  let leaderTip = leaderHeadSha;
+  const leaderHistory = new Set([leaderTip]);
+  const leaderRef = `refs/heads/${leaderBranch}`;
   // git worktree add — succeeds.
   on(
     (args) => args[0] === 'worktree' && args[1] === 'add',
@@ -139,10 +162,10 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'worktree' && args[1] === 'list',
     () => '',
   );
-  // git rev-parse refs/heads/{leaderBranch} — return a stable head sha.
+  // Return the leader tip before and after the mocked merge.
   on(
-    (args, _cwd) => args[0] === 'rev-parse' && args[1] === `refs/heads/${leaderBranch}`,
-    () => 'leader-head-sha\n',
+    (args) => args[0] === 'rev-parse' && (args[1] === leaderRef || args[1] === 'HEAD'),
+    () => `${leaderTip}\n`,
   );
   // git fetch — succeed silently.
   on(
@@ -164,6 +187,30 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'checkout',
     () => '',
   );
+  on(
+    (args) => args[0] === 'symbolic-ref' && args[args.length - 1] === 'HEAD',
+    (_args, cwd) => cwd?.includes('worktrees')
+      ? `refs/heads/omc-team/demo-team/${basename(cwd)}\n` : leaderRef,
+  );
+  on(
+    (args) => args[0] === 'merge' && args[1] === '--no-ff',
+    (args) => {
+      leaderHistory.add(args[args.length - 1]);
+      leaderTip = `merged-${leaderHistory.size}-sha`;
+      leaderHistory.add(leaderTip);
+      return '';
+    },
+  );
+  // Worker commits share the starting commit. Only a merge adds them to leader history.
+  on(
+    (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
+    (args) => {
+      const [, , , ancestor, descendant] = args;
+      if (ancestor === descendant || ancestor === leaderHeadSha) return '';
+      if ((descendant === leaderRef || descendant === leaderTip) && leaderHistory.has(ancestor)) return '';
+      return { throwStatus: 1 };
+    },
+  );
   // git merge-base
   on(
     (args) => args[0] === 'merge-base',
@@ -171,13 +218,58 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
   );
 }
 
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
+let previousOmcStateDir: string | undefined;
+
 beforeEach(() => {
   mocks.reset();
+  on(
+    (args) => args[0] === 'rev-parse' && args[1] === '--absolute-git-dir',
+    (_args, cwd) => join(cwd ?? '', '.git'),
+  );
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  previousOmcStateDir = process.env.OMC_STATE_DIR;
   process.env.OMC_RUNTIME_V2 = '1';
+});
+
+describe('Git process construction', () => {
+  it('uses git argv with hidden-window options for merger worktree setup', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls).not.toHaveLength(0);
+      for (const call of mocks.calls) {
+        expect(call.cmd).toBe('git');
+        expect(Array.isArray(call.args)).toBe(true);
+        expect(call.options).toEqual(expect.objectContaining({ windowsHide: true }));
+      }
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cmd: 'git',
+        args: ['worktree', 'add', '--force', expect.any(String), cfg.leaderBranch],
+        cwd: repoRoot,
+        options: expect.objectContaining({ stdio: 'pipe', windowsHide: true }),
+      }));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 afterEach(() => {
   delete process.env.OMC_RUNTIME_V2;
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
+  if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = previousOmcStateDir;
 });
 
 // ---------------------------------------------------------------------------
@@ -306,8 +398,7 @@ describe('commit watcher + auto-merge', () => {
       const cfg = defaultConfig(repoRoot);
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
-      // Seed: worker branch HEAD reads as sha-A initially, then sha-B on the
-      // next call.
+      // The worker starts at the leader tip and then makes its own commit.
       const workerName = 'alice';
       const branchName = `omc-team/demo-team/${sanitizeName(workerName)}`;
       let revParseCount = 0;
@@ -315,7 +406,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           revParseCount += 1;
-          return revParseCount === 1 ? 'sha-A\n' : 'sha-B\n';
+          return revParseCount === 1 ? `${leaderHeadSha}\n` : 'sha-B\n';
         },
       );
       // merge-tree returns clean (exit 0).
@@ -333,7 +424,10 @@ describe('commit watcher + auto-merge', () => {
       const mergeAttempts = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
       );
-      expect(mergeAttempts.length).toBeGreaterThanOrEqual(1);
+      expect(mergeAttempts.map((call) => call.args.at(-1))).toEqual(['sha-B']);
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge-tree', '--write-tree', leaderHeadSha, 'sha-B'],
+      }));
 
       await handle.drainAndStop();
     } finally {
@@ -354,7 +448,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           revParseCount += 1;
-          return revParseCount === 1 ? 'seed-sha\n' : 'next-sha\n';
+          return revParseCount === 1 ? `${leaderHeadSha}\n` : 'next-sha\n';
         },
       );
       on(
@@ -367,9 +461,8 @@ describe('commit watcher + auto-merge', () => {
 
       await new Promise((r) => setTimeout(r, 200));
 
-      const persistedPath = join(
+      const persistedPath = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),
@@ -396,20 +489,18 @@ describe('commit watcher + auto-merge', () => {
       const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
       const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
       let aCount = 0;
-      let bCount = 0;
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-sha-0\n' : 'a-sha-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-sha-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
         () => {
-          bCount += 1;
           // Bob never advances — stays at the same sha.
-          return 'b-sha-0\n';
+          return `${leaderHeadSha}\n`;
         },
       );
       on(
@@ -443,7 +534,7 @@ describe('commit watcher + auto-merge', () => {
   it('runs preflight reset before each merge', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = defaultConfig(repoRoot);
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       const branchName = `omc-team/demo-team/${sanitizeName('alice')}`;
@@ -452,7 +543,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           count += 1;
-          return count === 1 ? 'sha-A\n' : 'sha-B\n';
+          return count === 1 ? `${leaderHeadSha}\n` : 'sha-B\n';
         },
       );
       on(
@@ -463,7 +554,7 @@ describe('commit watcher + auto-merge', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
 
-      await new Promise((r) => setTimeout(r, 200));
+      await handle.pollOnce();
 
       const resetCalls = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args[0] === 'reset' && c.args[1] === '--hard',
@@ -492,14 +583,14 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
         () => {
           bCount += 1;
-          return bCount === 1 ? 'b-0\n' : 'b-1\n';
+          return bCount === 1 ? `${leaderHeadSha}\n` : 'b-1\n';
         },
       );
       on(
@@ -544,7 +635,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           count += 1;
-          return count === 1 ? 'old\n' : 'new\n';
+          return count === 1 ? `${leaderHeadSha}\n` : 'new\n';
         },
       );
       // merge-tree returns conflict (exit 1 with stdout listing CONFLICT).
@@ -561,9 +652,8 @@ describe('commit watcher + auto-merge', () => {
 
       await new Promise((r) => setTimeout(r, 200));
 
-      const eventLog = join(
+      const eventLog = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),
@@ -634,13 +724,12 @@ describe('M1 existing-rebase short-circuit', () => {
   it('skips rebase fan-out when .git/rebase-merge exists in the other worker worktree', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = defaultConfig(repoRoot);
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       // Create a fake worktree dir with .git/rebase-merge for "bob".
-      const bobWtPath = join(
+      const bobWtPath = omcPath(
         repoRoot,
-        '.omc',
         'team',
         sanitizeName(cfg.teamName),
         'worktrees',
@@ -655,12 +744,12 @@ describe('M1 existing-rebase short-circuit', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on(
         (args) => args[0] === 'merge-tree',
@@ -671,7 +760,7 @@ describe('M1 existing-rebase short-circuit', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
+      await handle.pollOnce();
 
       // No `git rebase` should have been invoked in bob's worktree.
       const rebaseCalls = mocks.calls.filter(
@@ -680,9 +769,8 @@ describe('M1 existing-rebase short-circuit', () => {
       expect(rebaseCalls.length).toBe(0);
 
       // The skip event should be in the orchestrator event log.
-      const eventLog = join(
+      const eventLog = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),
@@ -710,6 +798,84 @@ describe('M1 existing-rebase short-circuit', () => {
   });
 });
 
+describe('rebase conflict report', () => {
+  it('lists every unmerged path, including modify/delete conflicts', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const bobWtPath = omcPath(
+        repoRoot,
+        'team',
+        sanitizeName(cfg.teamName),
+        'worktrees',
+        sanitizeName('bob'),
+      );
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aCount += 1;
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      on(
+        (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
+        () => ({ throwStatus: 1 }),
+      );
+      on(
+        (args, cwd) => args[0] === 'status' && cwd === bobWtPath,
+        () => [
+          'UU src/both-edited.ts',
+          'UD src/deleted-upstream.ts',
+          'DU src/deleted-by-worker.ts',
+          'AU src/added-here.ts',
+          'UA src/added-upstream.ts',
+          'M  src/clean-staged.ts',
+          '',
+        ].join('\n'),
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      await new Promise((r) => setTimeout(r, 250));
+      await handle.drainAndStop();
+
+      const eventLog = omcPath(
+        repoRoot,
+        'state',
+        'team',
+        sanitizeName(cfg.teamName),
+        'orchestrator-events.jsonl',
+      );
+      const conflict = readFileSync(eventLog, 'utf-8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { type: string; worker?: string; data?: { conflictingFiles?: string[] } })
+        .find((e) => e.type === 'rebase_conflict' && e.worker === 'bob');
+      expect(conflict?.data?.conflictingFiles).toEqual([
+        'src/both-edited.ts',
+        'src/deleted-upstream.ts',
+        'src/deleted-by-worker.ts',
+        'src/added-here.ts',
+        'src/added-upstream.ts',
+      ]);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // M4: dirty-tree audit on rebase resolution
 // ---------------------------------------------------------------------------
@@ -724,9 +890,8 @@ describe('M4 dirty-tree audit', () => {
       // Pre-stage: bob's worktree exists and we'll simulate a rebase that
       // conflicts (rebase command throws), then we remove .git/rebase-merge to
       // simulate the worker resolving it. The status mock returns dirty files.
-      const bobWtPath = join(
+      const bobWtPath = omcPath(
         repoRoot,
-        '.omc',
         'team',
         sanitizeName(cfg.teamName),
         'worktrees',
@@ -741,12 +906,12 @@ describe('M4 dirty-tree audit', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on(
         (args) => args[0] === 'merge-tree',
@@ -795,9 +960,8 @@ describe('M4 dirty-tree audit', () => {
       await new Promise((r) => setTimeout(r, 250));
 
       // Inbox should contain the audit message.
-      const inboxPath = join(
+      const inboxPath = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         cfg.teamName,
@@ -828,39 +992,35 @@ describe('M6 recoverFromRestart', () => {
       const cfg = defaultConfig(repoRoot);
 
       // Seed persisted state.
-      const persistedPath = join(
+      const persistedPath = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),
         'auto-merge-state.json',
       );
-      mkdirSync(join(repoRoot, '.omc', 'state', 'team', sanitizeName(cfg.teamName)), {
+      mkdirSync(omcPath(repoRoot, 'state', 'team', sanitizeName(cfg.teamName)), {
         recursive: true,
       });
       atomicWriteJson(persistedPath, { lastShas: { alice: 'sha-1', bob: 'sha-2' } });
 
       // Seed worktrees.json metadata.
-      const worktreesMetaPath = join(
+      const worktreesMetaPath = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),
         'worktrees.json',
       );
-      const aliceWtPath = join(
+      const aliceWtPath = omcPath(
         repoRoot,
-        '.omc',
         'team',
         sanitizeName(cfg.teamName),
         'worktrees',
         'alice',
       );
-      const bobWtPath = join(
+      const bobWtPath = omcPath(
         repoRoot,
-        '.omc',
         'team',
         sanitizeName(cfg.teamName),
         'worktrees',
@@ -893,9 +1053,8 @@ describe('M6 recoverFromRestart', () => {
       expect(result.orphanedRebases).toEqual(['bob']);
 
       // Bob should have received the recovery message.
-      const bobInbox = join(
+      const bobInbox = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         cfg.teamName,
@@ -944,7 +1103,7 @@ describe('drainAndStop', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           count += 1;
-          return count === 1 ? 'old\n' : 'new\n';
+          return count === 1 ? `${leaderHeadSha}\n` : 'new\n';
         },
       );
       on(
@@ -968,9 +1127,8 @@ describe('drainAndStop', () => {
       expect(result.unmerged[0].workerName).toBe('alice');
 
       // Teardown audit row should have been written.
-      const auditPath = join(
+      const auditPath = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),
@@ -1023,7 +1181,7 @@ describe('worker registration', () => {
 
       on(
         (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
-        () => 'sha\n',
+        () => `${leaderHeadSha}\n`,
       );
 
       const handle = await startMergeOrchestrator(cfg);
@@ -1045,7 +1203,7 @@ describe('worker registration', () => {
 
       on(
         (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
-        () => 'sha\n',
+        () => `${leaderHeadSha}\n`,
       );
 
       const handle = await startMergeOrchestrator(cfg);
@@ -1073,19 +1231,18 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
       const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
-      // Alice's branch advances during drain (lastObservedSha != lastMergedSha
-      // when we call drainAndStop).
+      // Alice's new commit is first observed during drain.
       let aliceCount = 0;
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aliceCount += 1;
-          return aliceCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aliceCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on(
         (args) => args[0] === 'merge-tree',
@@ -1102,15 +1259,15 @@ describe('drainAndStop suppresses fan-out rebase', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      // Force lastObservedSha to differ from lastMergedSha by triggering one
-      // rev-parse cycle on alice.
-      await handle.drainAndStop();
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${cfg.leaderBranch}`, 'a-1'],
+      }));
 
       // Read the orchestrator event log: there must be no rebase_triggered or
       // rebase_succeeded events emitted (fan-out is suppressed after stop).
-      const eventLog = join(
+      const eventLog = omcPath(
         repoRoot,
-        '.omc',
         'state',
         'team',
         sanitizeName(cfg.teamName),

@@ -11,8 +11,6 @@ export declare const MODE_NAMES: {
     readonly AUTORESEARCH: "autoresearch";
     readonly TEAM: "team";
     readonly RALPH: "ralph";
-    readonly ULTRAWORK: "ultrawork";
-    readonly ULTRAQA: "ultraqa";
     readonly RALPLAN: "ralplan";
     readonly DEEP_INTERVIEW: "deep-interview";
     readonly SELF_IMPROVE: "self-improve";
@@ -53,4 +51,3 @@ export declare const SESSION_METRICS_MODE_FILES: readonly {
     file: string;
     mode: string;
 }[];
-//# sourceMappingURL=mode-names.d.ts.map

@@ -14,11 +14,12 @@
  */
 /**
  * Debug logging for task/todo operations.
- * Set OMC_DEBUG=1 or OMC_DEBUG=todo-continuation for verbose output.
+ *
+ * Set OMC_DEBUG=1, OMC_DEBUG=true, or a comma-separated list containing
+ * todo-continuation for verbose output.
  */
 function debugLog(message, ...args) {
-    const debug = process.env.OMC_DEBUG;
-    if (debug === '1' || debug === 'todo-continuation' || debug === 'true') {
+    if (isDebugEnabled('todo-continuation')) {
         console.error('[todo-continuation]', message, ...args);
     }
 }
@@ -26,6 +27,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, s
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { isDebugEnabled } from '../../utils/debug-flag.js';
 /**
  * Validates that a session ID is safe to use in file paths.
  * Session IDs should be alphanumeric with optional hyphens and underscores.
@@ -208,14 +210,15 @@ export function isUserAbort(context) {
  * Detect explicit /cancel command paths that should bypass stop-hook reinforcement.
  *
  * This is stricter than generic user-abort detection and is intended to prevent
- * re-enforcement races when the user explicitly invokes /cancel or /cancel --force.
+ * re-enforcement races when the user explicitly invokes /cancel with a known
+ * cancellation flag.
  */
 export function isExplicitCancelCommand(context) {
     if (!context)
         return false;
     const prompt = (context.prompt ?? '').trim();
     if (prompt) {
-        const slashCancelPattern = /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force)?\s*$/i;
+        const slashCancelPattern = /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?\s*$/i;
         const keywordCancelPattern = /^(?:cancelomc|stopomc)\s*$/i;
         if (slashCancelPattern.test(prompt) || keywordCancelPattern.test(prompt)) {
             return true;
@@ -401,16 +404,29 @@ function isIncomplete(todo) {
 /**
  * Get the Task directory for a session
  *
- * NOTE: This path (~/.claude/tasks/{sessionId}/) is inferred from Claude Code's
- * implementation. Anthropic has not officially documented this structure.
- * The Task files are created by Claude Code's TaskCreate tool.
+ * NOTE: This path (~/.claude/tasks/{taskListId}/) mirrors Claude Code's task
+ * store. The store identity is NOT always the session id: when the documented
+ * CLAUDE_CODE_TASK_LIST_ID env override is set, Claude Code reads and writes
+ * the store keyed by that id. Hook payloads carry only session_id and no
+ * observable team/teammate identity field, so OmC honors exactly the
+ * observable contract: the env override when set and valid, otherwise the
+ * session id (the single-session default).
+ *
+ * Issue #3732: reading with the session id while Claude Code writes under a
+ * CLAUDE_CODE_TASK_LIST_ID identity makes successful writes invisible to OmC
+ * readers — the "tasks disappeared" symptom.
  */
 export function getTaskDirectory(sessionId) {
-    // Security: validate sessionId before constructing path
-    if (!isValidSessionId(sessionId)) {
+    // Claude Code's documented task-list identity override takes precedence.
+    const override = process.env.CLAUDE_CODE_TASK_LIST_ID;
+    const identity = typeof override === 'string' && override.trim() && isValidSessionId(override)
+        ? override.trim()
+        : sessionId;
+    // Security: validate identity before constructing path
+    if (!isValidSessionId(identity)) {
         return ''; // Return empty string for invalid sessions
     }
-    return join(getClaudeConfigDir(), 'tasks', sessionId);
+    return join(getClaudeConfigDir(), 'tasks', identity);
 }
 /**
  * Validates that a parsed JSON object is a valid Task.
@@ -472,6 +488,11 @@ export function readTaskFiles(sessionId) {
  * status change.
  */
 export function isTaskIncomplete(task) {
+    const isSessionFlowRecord = /^\[S\d+\]/.test(task.subject)
+        && typeof task.description === 'string'
+        && task.description.split(/\r?\n/).some((line) => line.trim() === 'session-flow: managed stage');
+    if (isSessionFlowRecord)
+        return false;
     // Treat 'completed' and any unknown/deleted status as complete
     return task.status === 'pending' || task.status === 'in_progress';
 }
@@ -600,4 +621,3 @@ export function getNextPendingTodo(result) {
     // Otherwise return first pending
     return result.todos.find(t => t.status === 'pending') ?? null;
 }
-//# sourceMappingURL=index.js.map

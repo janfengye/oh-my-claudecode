@@ -1,14 +1,9 @@
-/**
- * `omc doctor team-routing` — probe configured /team role-routing providers.
- *
- * Iterates every unique provider referenced by `team.roleRouting` (falling back
- * to `claude` when config is empty) and checks CLI presence on PATH.
- * Emits warnings (not errors) for missing binaries — AC-11.
- */
+/** Check configured team providers and report launch failures as diagnostic warnings. */
 
-import { execSync } from 'child_process';
 import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
+import { probeTeamCli } from '../../team/cli-detection.js';
+import { getCliBinaryName } from '../../team/model-contract.js';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
@@ -20,36 +15,8 @@ interface ProviderProbe {
   error?: string;
 }
 
-const PROVIDER_BINARY: Record<TeamRoleProvider, string> = {
-  claude: 'claude',
-  codex: 'codex',
-  gemini: 'gemini',
-};
-
 function probeProvider(provider: TeamRoleProvider): ProviderProbe {
-  const binary = PROVIDER_BINARY[provider];
-  const probe: ProviderProbe = { provider, binary, found: false };
-
-  try {
-    const resolved = execSync(`command -v ${binary}`, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] })
-      .trim();
-    if (resolved) {
-      probe.found = true;
-      probe.path = resolved;
-      try {
-        const version = execSync(`${binary} --version`, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 })
-          .trim()
-          .split('\n')[0];
-        if (version) probe.version = version;
-      } catch {
-        // Version probe is best-effort; binary found is enough.
-      }
-    }
-  } catch (err) {
-    probe.error = err instanceof Error ? err.message : String(err);
-  }
-
-  return probe;
+  return { provider, binary: getCliBinaryName(provider), ...probeTeamCli(provider) };
 }
 
 function collectConfiguredProviders(): Set<TeamRoleProvider> {
@@ -61,7 +28,7 @@ function collectConfiguredProviders(): Set<TeamRoleProvider> {
   const roleRouting = cfg.team?.roleRouting ?? {};
   for (const spec of Object.values(roleRouting)) {
     const provider = spec?.provider as TeamRoleProvider | undefined;
-    if (provider === 'claude' || provider === 'codex' || provider === 'gemini') {
+    if (provider === 'claude' || provider === 'codex' || provider === 'gemini' || provider === 'grok' || provider === 'cursor' || provider === 'antigravity') {
       providers.add(provider);
     }
   }
@@ -95,10 +62,13 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
     console.log(colors.bold('Team role routing — provider CLI probe'));
     for (const p of probes) {
       if (p.found) {
-        const version = p.version ? ` (${p.version})` : '';
-        console.log(`  ${colors.green('✓')} ${p.provider}: ${p.path}${version}`);
+        const resolvedPath = p.path ? `: ${p.path}` : '';
+        const version = p.version ? ` (${p.version})` : p.error ? ' (version unavailable)' : '';
+        console.log(`  ${colors.green('✓')} ${p.provider}${resolvedPath}${version}`);
       } else {
-        console.log(`  ${colors.yellow('⚠')} ${p.provider}: not found on PATH — /team tasks routed to ${p.provider} will fall back to claude`);
+        console.log(
+          `  ${colors.yellow('⚠')} ${p.provider}: unavailable for /team workers — ${p.error ?? 'provider preflight failed'}`,
+        );
       }
     }
     if (missing.length === 0) {
@@ -106,7 +76,7 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
     } else {
       console.log(
         colors.yellow(
-          `\n${missing.length} provider${missing.length === 1 ? '' : 's'} missing (warn only — /team falls back to claude).`,
+          `\n${missing.length} unavailable provider${missing.length === 1 ? '' : 's'}. Team startup fails if a worker selects an unavailable provider. Check its CLI setup or update team.roleRouting.`,
         ),
       );
     }

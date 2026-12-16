@@ -4,7 +4,7 @@
  * OMC Context Guard Hook (Stop)
  *
  * Suggests session refresh when context usage exceeds a warning threshold.
- * This complements persistent-mode.cjs — it fires BEFORE modes like Ralph
+ * This complements persistent-mode.mjs — it fires BEFORE modes like Ralph
  * or Ultrawork process the stop, providing an early warning.
  *
  * Configurable via OMC_CONTEXT_GUARD_THRESHOLD env var (default: 75%).
@@ -19,22 +19,34 @@
  *   - { continue: true, suppressOutput: true } otherwise
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
-import { join, dirname, resolve, parse } from 'node:path';
-import { tmpdir } from 'node:os';
-import { execSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join, dirname, resolve, basename } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { resolveContextPercent } from './lib/context-usage.mjs';
 
-const THRESHOLD = parseInt(process.env.OMC_CONTEXT_GUARD_THRESHOLD || '75', 10);
+const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
+
+// A malformed override (e.g. "abc") used to parse to NaN, so `pct >= NaN` was
+// never true and the guard silently stopped blocking. Only accept a whole
+// percentage below the critical fail-open point; anything else uses the default.
+function readThresholdEnv(raw) {
+  if (typeof raw !== 'string' || !/^\d{1,3}$/.test(raw.trim())) return DEFAULT_THRESHOLD;
+  const parsed = Number(raw.trim());
+  return parsed >= 1 && parsed < CRITICAL_THRESHOLD ? parsed : DEFAULT_THRESHOLD;
+}
+
+const THRESHOLD = readThresholdEnv(process.env.OMC_CONTEXT_GUARD_THRESHOLD);
 const MAX_BLOCKS = 2;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const GIT_PROBE_TIMEOUT_MS = 1000;
 
 /**
  * Detect if stop was triggered by context-limit related reasons.
- * Mirrors the logic in persistent-mode.cjs to stay consistent.
+ * Mirrors the logic in persistent-mode.mjs to stay consistent.
  */
 function isContextLimitStop(data) {
   const reasons = [
@@ -74,22 +86,16 @@ function isUserAbort(data) {
 function hasLocalGitMarker(startDir) {
   if (!startDir) return false;
 
-  let current = resolve(startDir);
-  const { root } = parse(current);
-
-  while (true) {
-    if (existsSync(join(current, '.git'))) return true;
-    if (current === root) return false;
-    current = dirname(current);
-  }
+  return existsSync(join(resolve(startDir), '.git'));
 }
 
 function runGitRevParse(args, cwd) {
-  return execSync(`git rev-parse ${args.join(' ')}`, {
+  return execFileSync('git', ['rev-parse', ...args], {
     cwd,
     encoding: 'utf-8',
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: GIT_PROBE_TIMEOUT_MS,
+    windowsHide: true,
   }).trim();
 }
 
@@ -129,13 +135,12 @@ function resolveTranscriptPath(transcriptPath, cwd) {
     const worktreeTop = runGitRevParse(['--show-toplevel'], effectiveCwd);
 
     if (mainRepoRoot !== worktreeTop) {
-      const lastSep = transcriptPath.lastIndexOf('/');
-      const sessionFile = lastSep !== -1 ? transcriptPath.substring(lastSep + 1) : '';
+      const sessionFile = basename(transcriptPath);
       if (sessionFile) {
         const configDir = getClaudeConfigDir();
         const projectsDir = join(configDir, 'projects');
         if (existsSync(projectsDir)) {
-          const encodedMain = mainRepoRoot.replace(/[/\\]/g, '-');
+          const encodedMain = encodeProjectPath(mainRepoRoot);
           const resolvedPath = join(projectsDir, encodedMain, sessionFile);
           try {
             if (existsSync(resolvedPath)) return resolvedPath;
@@ -148,43 +153,6 @@ function resolveTranscriptPath(transcriptPath, cwd) {
   return transcriptPath;
 }
 
-/**
- * Estimate context usage percentage from the transcript file.
- */
-function estimateContextPercent(transcriptPath) {
-  if (!transcriptPath) return 0;
-
-  let fd = -1;
-  try {
-    const stat = statSync(transcriptPath);
-    if (stat.size === 0) return 0;
-
-    fd = openSync(transcriptPath, 'r');
-    const readSize = Math.min(4096, stat.size);
-    const buf = Buffer.alloc(readSize);
-    readSync(fd, buf, 0, readSize, stat.size - readSize);
-    closeSync(fd);
-    fd = -1;
-
-    const tail = buf.toString('utf-8');
-
-    // Bounded quantifiers to avoid ReDoS on malformed input
-    const windowMatch = tail.match(/"context_window"\s{0,5}:\s{0,5}(\d+)/g);
-    const inputMatch = tail.match(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g);
-
-    if (!windowMatch || !inputMatch) return 0;
-
-    const lastWindow = parseInt(windowMatch[windowMatch.length - 1].match(/(\d+)/)[1], 10);
-    const lastInput = parseInt(inputMatch[inputMatch.length - 1].match(/(\d+)/)[1], 10);
-
-    if (lastWindow === 0) return 0;
-    return Math.round((lastInput / lastWindow) * 100);
-  } catch {
-    return 0;
-  } finally {
-    if (fd !== -1) try { closeSync(fd); } catch { /* ignore */ }
-  }
-}
 
 /**
  * Retry guard: track how many times we've blocked this transcript.
@@ -255,7 +223,7 @@ async function main() {
     const sessionId = data.session_id || data.sessionId || '';
     const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
     const transcriptPath = resolveTranscriptPath(rawTranscriptPath, data.cwd);
-    const pct = estimateContextPercent(transcriptPath);
+    const pct = (await resolveContextPercent(data, transcriptPath, data.cwd)) ?? 0;
 
     if (pct >= CRITICAL_THRESHOLD) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
@@ -274,7 +242,6 @@ async function main() {
       incrementBlockCount(sessionId);
 
       console.log(JSON.stringify({
-        continue: false,
         decision: 'block',
         reason: buildStopRecoveryAdvice(pct, blockCount + 1)
       }));

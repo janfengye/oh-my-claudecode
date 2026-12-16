@@ -1,9 +1,12 @@
-import { execSync } from 'child_process';
-import { createReadStream, existsSync, readdirSync, statSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { createReadStream } from 'fs';
 import { dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
-import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory, getOmcRoot, } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory, } from '../../lib/worktree-paths.js';
+import { listJsonFiles, listSessionArtifacts, sessionIdentity } from '../session-artifacts.js';
+import { uniqueSortedTargets } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { encodeProjectPath } from '../../utils/encode-project-path.js';
 const DEFAULT_LIMIT = 10;
 const DEFAULT_CONTEXT_CHARS = 120;
 function compactWhitespace(text) {
@@ -35,15 +38,13 @@ function parseSinceSpec(since) {
     const parsed = Date.parse(trimmed);
     return Number.isNaN(parsed) ? undefined : parsed;
 }
-function encodeProjectPath(projectPath) {
-    return projectPath.replace(/[/\\.]/g, '-');
-}
 function getMainRepoRoot(projectRoot) {
     try {
-        const gitCommonDir = execSync('git rev-parse --git-common-dir', {
+        const gitCommonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
             cwd: projectRoot,
             encoding: 'utf-8',
             stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
         }).trim();
         const absoluteCommonDir = resolve(projectRoot, gitCommonDir);
         const mainRepoRoot = dirname(absoluteCommonDir);
@@ -61,103 +62,48 @@ function getClaudeWorktreeParent(projectRoot) {
         return null;
     return normalizedRoot.slice(0, idx) || null;
 }
-function listJsonlFiles(rootDir) {
-    if (!existsSync(rootDir)) {
-        return [];
-    }
-    const files = [];
-    const stack = [rootDir];
-    while (stack.length > 0) {
-        const current = stack.pop();
-        let entries;
-        try {
-            entries = readdirSync(current, { withFileTypes: true });
-        }
-        catch {
-            continue;
-        }
-        for (const entry of entries) {
-            const fullPath = join(current, entry.name);
-            if (entry.isDirectory()) {
-                stack.push(fullPath);
-                continue;
-            }
-            if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.json'))) {
-                files.push(fullPath);
-            }
-        }
-    }
-    return files;
-}
-function uniqueSortedTargets(targets) {
-    const seen = new Set();
-    return targets
-        .filter((target) => {
-        const key = `${target.sourceType}:${target.filePath}`;
-        if (seen.has(key))
-            return false;
-        seen.add(key);
-        return true;
-    })
-        .sort((a, b) => {
-        const aTime = existsSync(a.filePath) ? statSync(a.filePath).mtimeMs : 0;
-        const bTime = existsSync(b.filePath) ? statSync(b.filePath).mtimeMs : 0;
-        return bTime - aTime;
-    });
-}
-function buildCurrentProjectTargets(projectRoot) {
+function buildCurrentProjectTargets(projectRoot, transcriptProjectRoots = [projectRoot]) {
     const claudeDir = getClaudeConfigDir();
-    const projectRoots = new Set([projectRoot]);
-    const mainRepoRoot = getMainRepoRoot(projectRoot);
-    if (mainRepoRoot)
-        projectRoots.add(mainRepoRoot);
-    const claudeWorktreeParent = getClaudeWorktreeParent(projectRoot);
-    if (claudeWorktreeParent)
-        projectRoots.add(claudeWorktreeParent);
+    const projectRoots = new Set(transcriptProjectRoots);
+    for (const root of transcriptProjectRoots) {
+        const mainRepoRoot = getMainRepoRoot(root);
+        if (mainRepoRoot)
+            projectRoots.add(mainRepoRoot);
+        const claudeWorktreeParent = getClaudeWorktreeParent(root);
+        if (claudeWorktreeParent)
+            projectRoots.add(claudeWorktreeParent);
+    }
     const targets = [];
     for (const root of projectRoots) {
         const encodedDir = join(claudeDir, 'projects', encodeProjectPath(root));
-        for (const filePath of listJsonlFiles(encodedDir)) {
+        for (const filePath of listJsonFiles(encodedDir)) {
             targets.push({ filePath, sourceType: 'project-transcript' });
         }
     }
     const legacyTranscriptsDir = join(claudeDir, 'transcripts');
-    for (const filePath of listJsonlFiles(legacyTranscriptsDir)) {
+    for (const filePath of listJsonFiles(legacyTranscriptsDir)) {
         targets.push({ filePath, sourceType: 'legacy-transcript' });
     }
-    const omcRoot = getOmcRoot(projectRoot);
-    const sessionSummariesDir = join(omcRoot, 'sessions');
-    for (const filePath of listJsonlFiles(sessionSummariesDir)) {
-        targets.push({ filePath, sourceType: 'omc-session-summary' });
-    }
-    const replayDir = join(omcRoot, 'state');
-    if (existsSync(replayDir)) {
-        for (const filePath of listJsonlFiles(replayDir)) {
-            if (filePath.includes('agent-replay-') && filePath.endsWith('.jsonl')) {
-                targets.push({ filePath, sourceType: 'omc-session-replay' });
-            }
-        }
-    }
-    return uniqueSortedTargets(targets);
+    return targets.concat(listSessionArtifacts(projectRoot));
 }
 function buildAllProjectTargets() {
     const claudeDir = getClaudeConfigDir();
     const targets = [];
-    for (const filePath of listJsonlFiles(join(claudeDir, 'projects'))) {
+    for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
         targets.push({ filePath, sourceType: 'project-transcript' });
     }
-    for (const filePath of listJsonlFiles(join(claudeDir, 'transcripts'))) {
+    for (const filePath of listJsonFiles(join(claudeDir, 'transcripts'))) {
         targets.push({ filePath, sourceType: 'legacy-transcript' });
     }
-    return uniqueSortedTargets(targets);
+    return targets;
 }
 function isWithinProject(projectPath, projectRoots) {
     if (!projectPath) {
         return false;
     }
-    const normalizedProjectPath = normalize(resolve(projectPath));
+    const normalizedProjectPath = normalize(resolve(projectPath)).replace(/\\/g, '/');
     return projectRoots.some((root) => {
-        const normalizedRoot = normalize(resolve(root));
+        const normalizedRoot = normalize(resolve(root)).replace(/\\/g, '/');
         return normalizedProjectPath === normalizedRoot || normalizedProjectPath.startsWith(`${normalizedRoot}/`);
     });
 }
@@ -224,40 +170,25 @@ function extractTranscriptTexts(entry) {
     }
     return texts;
 }
-function buildTranscriptEntry(entry) {
-    const texts = extractTranscriptTexts(entry);
-    if (texts.length === 0) {
+function buildSearchableEntry(entry, target) {
+    const identity = sessionIdentity(target, entry);
+    if (!identity)
         return null;
-    }
-    const message = entry.message;
-    const sessionId = typeof entry.sessionId === 'string'
-        ? entry.sessionId
-        : typeof entry.session_id === 'string'
-            ? entry.session_id
-            : typeof message?.sessionId === 'string'
-                ? message.sessionId
-                : undefined;
-    if (!sessionId) {
-        return null;
-    }
-    return {
-        sessionId,
-        agentId: typeof entry.agentId === 'string' ? entry.agentId : undefined,
-        timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
-        projectPath: typeof entry.cwd === 'string' ? entry.cwd : undefined,
-        role: typeof message?.role === 'string' ? message.role : undefined,
-        entryType: typeof entry.type === 'string' ? entry.type : undefined,
-        texts,
-    };
-}
-function buildJsonArtifactEntry(entry, sourceType) {
-    const sessionId = typeof entry.session_id === 'string'
-        ? entry.session_id
-        : typeof entry.sessionId === 'string'
-            ? entry.sessionId
-            : undefined;
-    if (!sessionId) {
-        return null;
+    if (target.sourceType !== 'omc-session-summary') {
+        const texts = extractTranscriptTexts(entry);
+        if (texts.length > 0) {
+            const message = entry.message;
+            return {
+                ...identity,
+                agentId: typeof entry.agentId === 'string' ? entry.agentId : undefined,
+                timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
+                role: typeof message?.role === 'string' ? message.role : undefined,
+                entryType: typeof entry.type === 'string' ? entry.type : undefined,
+                texts,
+            };
+        }
+        if (target.sourceType !== 'omc-session-replay')
+            return null;
     }
     const texts = stringLeaves(entry);
     if (texts.length === 0) {
@@ -270,23 +201,12 @@ function buildJsonArtifactEntry(entry, sourceType) {
             : typeof entry.timestamp === 'string'
                 ? entry.timestamp
                 : undefined;
-    const entryType = sourceType === 'omc-session-summary' ? 'session-summary' : 'session-replay';
     return {
-        sessionId,
+        ...identity,
         timestamp,
-        projectPath: typeof entry.cwd === 'string' ? entry.cwd : undefined,
-        entryType,
+        entryType: target.sourceType === 'omc-session-summary' ? 'session-summary' : 'session-replay',
         texts,
     };
-}
-function buildSearchableEntry(entry, sourceType) {
-    if (sourceType === 'project-transcript' || sourceType === 'legacy-transcript' || sourceType === 'omc-session-replay') {
-        return buildTranscriptEntry(entry) ?? (sourceType === 'omc-session-replay' ? buildJsonArtifactEntry(entry, sourceType) : null);
-    }
-    if (sourceType === 'omc-session-summary') {
-        return buildJsonArtifactEntry(entry, sourceType);
-    }
-    return null;
 }
 function findMatchIndex(text, query, caseSensitive) {
     const haystack = normalizeForSearch(text, caseSensitive);
@@ -322,29 +242,97 @@ function buildScopeMode(project) {
         return 'all';
     return 'project';
 }
+function compareMatches(a, b) {
+    const parsedATime = a.timestamp ? Date.parse(a.timestamp) : 0;
+    const parsedBTime = b.timestamp ? Date.parse(b.timestamp) : 0;
+    // Malformed non-timestamps are outside the timestamp ordering contract. Keep
+    // them searchable with the same deterministic epoch-zero fallback as missing values.
+    const aTime = Number.isFinite(parsedATime) ? parsedATime : 0;
+    const bTime = Number.isFinite(parsedBTime) ? parsedBTime : 0;
+    if (aTime !== bTime)
+        return bTime - aTime;
+    return a.sourcePath.localeCompare(b.sourcePath);
+}
+function compareRankedMatches(a, b) {
+    const comparison = compareMatches(a.match, b.match);
+    return comparison || a.encounterOrder - b.encounterOrder;
+}
+function addToWorstFirstHeap(heap, candidate, capacity) {
+    if (capacity <= 0)
+        return;
+    if (heap.length >= capacity) {
+        if (compareRankedMatches(candidate, heap[0]) >= 0)
+            return;
+        heap[0] = candidate;
+        let index = 0;
+        while (true) {
+            const left = index * 2 + 1;
+            const right = left + 1;
+            let worst = index;
+            if (left < heap.length && compareRankedMatches(heap[left], heap[worst]) > 0)
+                worst = left;
+            if (right < heap.length && compareRankedMatches(heap[right], heap[worst]) > 0)
+                worst = right;
+            if (worst === index)
+                break;
+            [heap[index], heap[worst]] = [heap[worst], heap[index]];
+            index = worst;
+        }
+        return;
+    }
+    heap.push(candidate);
+    let index = heap.length - 1;
+    while (index > 0) {
+        const parent = Math.floor((index - 1) / 2);
+        if (compareRankedMatches(heap[parent], heap[index]) >= 0)
+            break;
+        [heap[parent], heap[index]] = [heap[index], heap[parent]];
+        index = parent;
+    }
+}
+function createMatchRetainer(limit) {
+    const maxMatches = Number.isNaN(limit) ? 0 : Math.max(0, Math.trunc(limit));
+    const heap = [];
+    let totalMatches = 0;
+    let encounterOrder = 0;
+    return {
+        add(match) {
+            totalMatches += 1;
+            const rankedMatch = { match, encounterOrder };
+            encounterOrder += 1;
+            addToWorstFirstHeap(heap, rankedMatch, maxMatches);
+        },
+        get retained() {
+            return [...heap]
+                .sort(compareRankedMatches)
+                .map((rankedMatch) => rankedMatch.match);
+        },
+        get totalMatches() {
+            return totalMatches;
+        },
+    };
+}
 async function collectMatchesFromFile(target, options) {
-    const matches = [];
-    const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
     if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
         try {
             const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
-            const entry = buildSearchableEntry(payload, target.sourceType);
+            const entry = buildSearchableEntry(payload, target);
             if (!entry)
-                return [];
+                return;
             if (options.sessionId && entry.sessionId !== options.sessionId)
-                return [];
+                return;
             if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots))
-                return [];
+                return;
             if (!matchesProjectFilter(entry.projectPath, options.projectFilter))
-                return [];
-            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : fileMtime;
+                return;
+            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
             if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch)
-                return [];
+                return;
             for (const text of entry.texts) {
                 const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
                 if (matchIndex < 0)
                     continue;
-                matches.push({
+                options.onMatch({
                     sessionId: entry.sessionId,
                     timestamp: entry.timestamp,
                     projectPath: entry.projectPath,
@@ -359,9 +347,9 @@ async function collectMatchesFromFile(target, options) {
             }
         }
         catch {
-            return [];
+            return;
         }
-        return matches;
+        return;
     }
     const stream = createReadStream(target.filePath, { encoding: 'utf-8' });
     const reader = createInterface({ input: stream, crlfDelay: Infinity });
@@ -378,7 +366,7 @@ async function collectMatchesFromFile(target, options) {
             catch {
                 continue;
             }
-            const entry = buildSearchableEntry(parsed, target.sourceType);
+            const entry = buildSearchableEntry(parsed, target);
             if (!entry)
                 continue;
             if (options.sessionId && entry.sessionId !== options.sessionId)
@@ -387,14 +375,14 @@ async function collectMatchesFromFile(target, options) {
                 continue;
             if (!matchesProjectFilter(entry.projectPath, options.projectFilter))
                 continue;
-            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : fileMtime;
+            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
             if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch)
                 continue;
             for (const text of entry.texts) {
                 const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
                 if (matchIndex < 0)
                     continue;
-                matches.push({
+                options.onMatch({
                     sessionId: entry.sessionId,
                     agentId: entry.agentId,
                     timestamp: entry.timestamp,
@@ -414,7 +402,6 @@ async function collectMatchesFromFile(target, options) {
         reader.close();
         stream.destroy();
     }
-    return matches;
 }
 export async function searchSessionHistory(rawOptions) {
     const query = compactWhitespace(rawOptions.query || '');
@@ -432,16 +419,22 @@ export async function searchSessionHistory(rawOptions) {
     const currentProjectRoot = resolveToWorktreeRoot(workingDirectory);
     const scopeMode = buildScopeMode(rawOptions.project);
     const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
-    const currentProjectRoots = [currentProjectRoot]
+    const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
+    const currentProjectRoots = [currentProjectRoot, literalWorkingDirectory]
         .concat(getMainRepoRoot(currentProjectRoot) ?? [])
         .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
         .filter((value, index, arr) => Boolean(value) && arr.indexOf(value) === index);
-    const targets = scopeMode === 'all'
+    const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
+    const candidates = scopeMode === 'all'
         ? buildAllProjectTargets()
-        : buildCurrentProjectTargets(currentProjectRoot);
-    const allMatches = [];
+        : [
+            ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
+            ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
+        ];
+    const targets = uniqueSortedTargets(candidates);
+    const matchRetainer = createMatchRetainer(limit);
     for (const target of targets) {
-        const fileMatches = await collectMatchesFromFile(target, {
+        await collectMatchesFromFile(target, {
             query,
             caseSensitive,
             contextChars,
@@ -449,16 +442,9 @@ export async function searchSessionHistory(rawOptions) {
             sessionId: rawOptions.sessionId,
             projectFilter,
             projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
+            onMatch: matchRetainer.add,
         });
-        allMatches.push(...fileMatches);
     }
-    allMatches.sort((a, b) => {
-        const aTime = a.timestamp ? Date.parse(a.timestamp) : 0;
-        const bTime = b.timestamp ? Date.parse(b.timestamp) : 0;
-        if (aTime !== bTime)
-            return bTime - aTime;
-        return a.sourcePath.localeCompare(b.sourcePath);
-    });
     return {
         query,
         scope: {
@@ -469,9 +455,8 @@ export async function searchSessionHistory(rawOptions) {
             caseSensitive,
         },
         searchedFiles: targets.length,
-        totalMatches: allMatches.length,
-        results: allMatches.slice(0, limit),
+        totalMatches: matchRetainer.totalMatches,
+        results: matchRetainer.retained,
     };
 }
-export { parseSinceSpec };
-//# sourceMappingURL=index.js.map
+export { encodeProjectPath, isWithinProject as __testingIsWithinProject, parseSinceSpec, createMatchRetainer as __testingCreateMatchRetainer, };

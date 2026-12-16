@@ -1,35 +1,35 @@
 /**
  * Persistent Mode Hook
  *
- * Unified handler for persistent work modes: ultrawork, ralph, and todo-continuation.
+ * Unified handler for persistent work modes (ralph, autopilot, autoresearch, ralplan, team, skill-active).
  * This hook intercepts Stop events and enforces work continuation based on:
- * 1. Active ultrawork mode with pending todos
- * 2. Active ralph loop (until cancelled via /oh-my-claudecode:cancel)
- * 3. Any pending todos (general enforcement)
+ * 1. Active ralph loop (until cancelled via /oh-my-claudecode:cancel)
+ * 2. Any pending todos (general enforcement)
  *
- * Priority order: Ralph > Ultrawork > Todo Continuation
+ * Priority order: Ralph > Todo Continuation
  */
+import { createHash } from 'crypto';
 import { existsSync, readFileSync, unlinkSync, statSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { join } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
-import { readUltraworkState, writeUltraworkState, incrementReinforcement, deactivateUltrawork, getUltraworkPersistenceMessage } from '../ultrawork/index.js';
-import { resolveToWorktreeRoot, resolveSessionStatePath, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
-import { readModeState, writeModeState } from '../../lib/mode-state-io.js';
-import { readRalphState, writeRalphState, incrementRalphIteration, clearRalphState, findPrdPath, getPrdCompletionStatus, getRalphContext, getStory, markStoryIncomplete, markStoryArchitectVerified, readVerificationState, startVerification, recordArchitectFeedback, getArchitectVerificationPrompt, getArchitectRejectionContinuationPrompt, detectArchitectApproval, detectArchitectRejection, clearVerificationState, } from '../ralph/index.js';
-import { checkIncompleteTodos, getNextPendingTodo, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
-import { TODO_CONTINUATION_PROMPT } from '../../installer/hooks.js';
-import { isAutopilotActive } from '../autopilot/index.js';
+import { resolveToWorktreeRoot, resolveSessionStatePath, resolveSessionStatePaths, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
+import { captureModeStateCleanup, captureStateFileGeneration, clearModeStateFile, clearStateFileLockedIf, canClearStateForSession, readModeState, readModeStateWithMeta, recoverEmergencyStateFile, writeModeState, withStateFileMutationLock, } from '../../lib/mode-state-io.js';
+import { readRalphState, writeRalphState, restoreRalphStateIfAbsent, incrementRalphIteration, clearRalphState, findPrdPath, getPrdCompletionStatus, getRalphContext, readPrd, getStory, markStoryIncomplete, consumeStoryArchitectApproval, consumeCompletionArchitectApproval, getPrdGoverningCriteriaRevision, readVerificationState, startVerification, recordArchitectFeedback, getArchitectVerificationPrompt, getArchitectRejectionContinuationPrompt, detectArchitectApproval, detectArchitectRejection, hasRejectionSignal, clearVerificationState, consumeVerificationRequest, restoreVerificationRequestIfAbsent, } from '../ralph/index.js';
+import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
+import { isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
+import { isAutopilotActive, } from '../autopilot/index.js';
 import { checkAutopilot } from '../autopilot/enforcement.js';
 import { readTeamPipelineState } from '../team-pipeline/state.js';
 import { getActiveAgentSnapshot } from '../subagent-tracker/index.js';
+import { applyLoopContinuationShadow } from './jev-shadow.js';
 import { truncatePromptForEcho } from '../../lib/truncate-prompt.js';
 import { isModeActive } from '../mode-registry/index.js';
-/** Maximum todo-continuation attempts before giving up (prevents infinite loops) */
-const MAX_TODO_CONTINUATION_ATTEMPTS = 5;
+import { namedWorkflowRuntimeSupported, validateNamedWorkflowState } from '../autopilot/named-workflow-resume-validator.js';
 const CANCEL_SIGNAL_TTL_MS = 30_000;
+const CANCEL_SIGNAL_CLOCK_SKEW_MS = 5_000;
 const STALE_STATE_THRESHOLD_MS = 2 * 60 * 60 * 1000;
 const PENDING_ASYNC_STATE_STALE_MS = 24 * 60 * 60 * 1000;
 const OVERSIZE_TOOL_RESULT_REDIRECT_STOP_MAX = 3;
@@ -45,48 +45,198 @@ const TERMINAL_WORKFLOW_PHASES = new Set([
     'done',
     'stopped',
 ]);
-/** Track todo-continuation attempts per session to prevent infinite loops */
-const todoContinuationAttempts = new Map();
-export function shouldWriteStateBack(statePath) {
-    return Boolean(statePath && existsSync(statePath));
+/** Deterministic test-only publication between request consumption and cleanup. */
+function forceTerminalCleanupReplacementForTest() {
+    if (process.env.NODE_ENV !== 'test' ||
+        !process.env.OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64) {
+        return;
+    }
+    try {
+        const replacements = JSON.parse(Buffer.from(process.env.OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64, 'base64').toString('utf8'));
+        for (const replacement of replacements) {
+            if (typeof replacement?.path !== 'string' || replacement.path.length === 0)
+                continue;
+            atomicWriteJsonSync(replacement.path, replacement.content);
+        }
+    }
+    finally {
+        delete process.env.OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64;
+    }
 }
-/**
- * Check whether this session is in an explicit cancel window.
- * Used to prevent stop-hook re-enforcement races during /cancel.
- */
-function isSessionCancelInProgress(directory, sessionId) {
-    let cancelSignalPath;
-    if (sessionId) {
-        try {
-            cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, directory);
-        }
-        catch {
-            // fall through to legacy path
-        }
-    }
-    // Fallback: check legacy (non-session-scoped) cancel signal
-    if (!cancelSignalPath) {
-        cancelSignalPath = join(getOmcRoot(directory), 'state', 'cancel-signal-state.json');
-    }
-    if (!existsSync(cancelSignalPath)) {
+function resolveVerificationStatePath(workingDir, sessionId) {
+    return sessionId
+        ? resolveSessionStatePath('ralph-verification', sessionId, workingDir)
+        : join(getOmcRoot(workingDir), 'ralph-verification.json');
+}
+function hasNamedWorkflowMarkers(state) {
+    return Boolean(state &&
+        typeof state === 'object' &&
+        ['workflow', 'workflowRunId', 'pipelineTracking'].some((marker) => Object.prototype.hasOwnProperty.call(state, marker)));
+}
+function isEnforceableNamedAutopilotState(state, directory, sessionId) {
+    if (!state ||
+        !sessionId ||
+        !hasNamedWorkflowMarkers(state) ||
+        state.active !== true ||
+        state.session_id !== sessionId ||
+        isTerminalWorkflowModeState(state) ||
+        typeof state.project_path !== 'string' ||
+        !namedWorkflowRuntimeSupported()) {
         return false;
     }
     try {
-        const raw = JSON.parse(readFileSync(cancelSignalPath, 'utf-8'));
-        const now = Date.now();
-        const expiresAt = raw.expires_at ? new Date(raw.expires_at).getTime() : NaN;
-        const requestedAt = raw.requested_at ? new Date(raw.requested_at).getTime() : NaN;
-        const fallbackExpiry = Number.isFinite(requestedAt) ? requestedAt + CANCEL_SIGNAL_TTL_MS : NaN;
-        const effectiveExpiry = Number.isFinite(expiresAt) ? expiresAt : fallbackExpiry;
-        if (!Number.isFinite(effectiveExpiry) || effectiveExpiry <= now) {
-            unlinkSync(cancelSignalPath);
-            return false;
-        }
-        return true;
+        return resolveToWorktreeRoot(state.project_path) === resolveToWorktreeRoot(directory)
+            && Boolean(validateNamedWorkflowState(state, sessionId));
     }
     catch {
         return false;
     }
+}
+export function shouldWriteStateBack(statePath) {
+    return Boolean(statePath && existsSync(statePath));
+}
+function resolveAutopilotTargetPath(directory, sessionId) {
+    return sessionId
+        ? resolveSessionStatePath('autopilot', sessionId, directory)
+        : resolveStatePath('autopilot', directory);
+}
+function readAutopilotTarget(directory, sessionId) {
+    const path = resolveAutopilotTargetPath(directory, sessionId);
+    if (!recoverEmergencyStateFile(path))
+        return null;
+    const state = readModeStateWithMeta('autopilot', directory, sessionId);
+    return state && typeof state === 'object' && !Array.isArray(state)
+        ? { path, state }
+        : null;
+}
+function isCurrentAutopilotTarget(state, directory, sessionId) {
+    if (state.active !== true ||
+        state.session_id !== sessionId ||
+        typeof state.project_path !== 'string' ||
+        isTerminalWorkflowModeState(state)) {
+        return false;
+    }
+    try {
+        return resolveToWorktreeRoot(state.project_path) === resolveToWorktreeRoot(directory);
+    }
+    catch {
+        return false;
+    }
+}
+function isAuthenticatedAutopilotCancelSignal(signal, target) {
+    if (signal.active !== true || signal.mode !== 'autopilot' || typeof signal.source !== 'string' || signal.source.length === 0) {
+        return false;
+    }
+    const now = Date.now();
+    const requestedAt = typeof signal.requested_at === 'string' ? new Date(signal.requested_at).getTime() : NaN;
+    const expiresAt = typeof signal.expires_at === 'string' ? new Date(signal.expires_at).getTime() : NaN;
+    if (!Number.isFinite(requestedAt) ||
+        requestedAt > now + CANCEL_SIGNAL_CLOCK_SKEW_MS ||
+        now - requestedAt > CANCEL_SIGNAL_TTL_MS ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= requestedAt ||
+        expiresAt - requestedAt > CANCEL_SIGNAL_TTL_MS ||
+        expiresAt <= now) {
+        return false;
+    }
+    const digest = createHash('sha256').update(JSON.stringify(target.state)).digest('hex');
+    if (typeof signal.target_state_sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(signal.target_state_sha256) ||
+        signal.target_state_sha256 !== digest) {
+        return false;
+    }
+    const workflowRunId = target.state.workflowRunId;
+    return typeof workflowRunId === 'string'
+        ? signal.target_workflow_run_id === workflowRunId
+        : signal.target_workflow_run_id === undefined;
+}
+function isSessionCancelInProgress(directory, sessionId) {
+    const autopilotPath = resolveAutopilotTargetPath(directory, sessionId);
+    let cancelSignalPath;
+    let cancelSignalSessionId;
+    if (sessionId) {
+        try {
+            cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, directory);
+            cancelSignalSessionId = sessionId;
+        }
+        catch {
+            // Fall through to the legacy path.
+        }
+    }
+    if (!cancelSignalPath) {
+        cancelSignalPath = join(getOmcRoot(directory), 'state', 'cancel-signal-state.json');
+    }
+    const validateSignal = (target) => {
+        const locked = withStateFileMutationLock(cancelSignalPath, () => {
+            const raw = readModeStateWithMeta('cancel-signal', directory, cancelSignalSessionId);
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+                return false;
+            // Legacy/shared signal paths are not session-scoped by location, so
+            // enforce their embedded owner before accepting or removing them.
+            if (sessionId && !canClearStateForSession(raw, sessionId))
+                return false;
+            const now = Date.now();
+            const requestedAt = typeof raw.requested_at === 'string' ? new Date(raw.requested_at).getTime() : NaN;
+            const expiresAt = typeof raw.expires_at === 'string' ? new Date(raw.expires_at).getTime() : NaN;
+            if (target) {
+                if (Number.isFinite(expiresAt) && expiresAt <= now && existsSync(cancelSignalPath))
+                    unlinkSync(cancelSignalPath);
+                return isAuthenticatedAutopilotCancelSignal(raw, target);
+            }
+            // A requested-at-only signal belongs to Ralph. It must never be
+            // interpreted as an unauthenticated autopilot cancellation.
+            if (raw.mode === 'autopilot' ||
+                raw.target_state_sha256 !== undefined ||
+                raw.target_workflow_run_id !== undefined) {
+                return false;
+            }
+            const effectiveExpiry = Number.isFinite(expiresAt)
+                ? expiresAt
+                : Number.isFinite(requestedAt) ? requestedAt + CANCEL_SIGNAL_TTL_MS : NaN;
+            if (!Number.isFinite(requestedAt) ||
+                requestedAt > now + CANCEL_SIGNAL_CLOCK_SKEW_MS ||
+                now - requestedAt > CANCEL_SIGNAL_TTL_MS ||
+                !Number.isFinite(effectiveExpiry) ||
+                effectiveExpiry <= requestedAt ||
+                effectiveExpiry - requestedAt > CANCEL_SIGNAL_TTL_MS ||
+                effectiveExpiry <= now) {
+                if (Number.isFinite(effectiveExpiry) && effectiveExpiry <= now && existsSync(cancelSignalPath))
+                    unlinkSync(cancelSignalPath);
+                return false;
+            }
+            return true;
+        }, target !== null);
+        return locked.acquired && locked.value === true;
+    };
+    // A target-bearing signal must hold both locks. On runtimes without flock,
+    // requested-at-only Ralph cancellation may proceed only after
+    // canonical discovery proves this session has no enforceable autopilot state.
+    const locked = withStateFileMutationLock(autopilotPath, () => {
+        const current = readAutopilotTarget(directory, sessionId);
+        if (!current || !isCurrentAutopilotTarget(current.state, directory, sessionId)) {
+            return { autopilotCancellation: false, nonAutopilotCancellation: validateSignal(null) };
+        }
+        // Named integrity failures deliberately fail closed so checkAutopilot()
+        // can propagate its diagnostic instead of a forged cancel hiding it.
+        if (hasNamedWorkflowMarkers(current.state) && !isEnforceableNamedAutopilotState(current.state, directory, sessionId)) {
+            return { autopilotCancellation: false, nonAutopilotCancellation: false };
+        }
+        return {
+            autopilotCancellation: validateSignal(current),
+            nonAutopilotCancellation: false,
+            enforceableAutopilot: current,
+        };
+    }, true);
+    if (locked.acquired && locked.value)
+        return locked.value;
+    if (namedWorkflowRuntimeSupported()) {
+        return { autopilotCancellation: false, nonAutopilotCancellation: false };
+    }
+    const current = readAutopilotTarget(directory, sessionId);
+    if (current && isCurrentAutopilotTarget(current.state, directory, sessionId)) {
+        return { autopilotCancellation: false, nonAutopilotCancellation: false, enforceableAutopilot: current };
+    }
+    return { autopilotCancellation: false, nonAutopilotCancellation: validateSignal(null) };
 }
 /**
  * Treat mode state as stale if it has not been refreshed recently.
@@ -122,13 +272,10 @@ function isFreshTimestamp(value, ttlMs = PENDING_ASYNC_STATE_STALE_MS) {
 }
 function hasPendingBackgroundTask(directory, sessionId) {
     try {
-        const stateRoot = join(getOmcRoot(directory), 'state');
-        const hudPath = sessionId
-            ? join(stateRoot, 'sessions', sessionId, 'hud-state.json')
-            : join(stateRoot, 'hud-state.json');
-        if (!existsSync(hudPath))
+        const hudState = readModeState('hud', directory, sessionId);
+        if (sessionId && typeof hudState?.sessionId === 'string' && hudState.sessionId !== sessionId) {
             return false;
-        const hudState = JSON.parse(readFileSync(hudPath, 'utf-8'));
+        }
         return Boolean(hudState?.backgroundTasks?.some((task) => {
             if (task.status !== 'running')
                 return false;
@@ -140,29 +287,17 @@ function hasPendingBackgroundTask(directory, sessionId) {
     }
 }
 function readPendingWakeupState(directory, sessionId) {
-    const stateRoot = join(getOmcRoot(directory), 'state');
-    const dirs = sessionId
-        ? [join(stateRoot, 'sessions', sessionId), stateRoot]
-        : [stateRoot];
-    const fileNames = [
-        'scheduled-wakeup-state.json',
-        'schedule-wakeup-state.json',
-        'wakeup-state.json',
-    ];
+    const modes = ['scheduled-wakeup', 'schedule-wakeup', 'wakeup'];
     const states = [];
-    for (const dir of dirs) {
-        for (const fileName of fileNames) {
-            const filePath = join(dir, fileName);
-            try {
-                if (!existsSync(filePath))
-                    continue;
-                const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
-                if (parsed && typeof parsed === 'object') {
-                    states.push(parsed);
-                }
-            }
-            catch {
-                continue;
+    for (const mode of modes) {
+        const sessionState = readModeStateWithMeta(mode, directory, sessionId);
+        if (sessionState && typeof sessionState === 'object') {
+            states.push(sessionState);
+        }
+        if (sessionId) {
+            const legacyState = readModeStateWithMeta(mode, directory);
+            if (legacyState && typeof legacyState === 'object' && canClearStateForSession(legacyState, sessionId)) {
+                states.push(legacyState);
             }
         }
     }
@@ -237,13 +372,22 @@ export function hasPendingOwnedAsyncWork(directory, sessionId) {
         || hasPendingScheduledWakeup(directory, sessionId);
 }
 /**
- * Read last tool error from state directory.
+ * Path the post-tool-use-failure hook writes for this session (#5148):
+ * session-scoped last-tool-error-state.json when a session id is known,
+ * otherwise the legacy root last-tool-error.json.
+ */
+function resolveToolErrorStatePath(directory, sessionId) {
+    return sessionId
+        ? resolveSessionStatePaths('last-tool-error', sessionId, directory).sessionScoped
+        : resolveSessionStatePaths('last-tool-error', undefined, directory, { fileName: 'last-tool-error.json' }).legacy;
+}
+/**
+ * Read the last tool error recorded for this session.
  * Returns null if file doesn't exist or error is stale (>60 seconds old).
  */
-export function readLastToolError(directory) {
-    const stateDir = join(getOmcRoot(directory), 'state');
-    const errorPath = join(stateDir, 'last-tool-error.json');
+export function readLastToolError(directory, sessionId) {
     try {
+        const errorPath = resolveToolErrorStatePath(directory, sessionId);
         if (!existsSync(errorPath)) {
             return null;
         }
@@ -265,21 +409,6 @@ export function readLastToolError(directory) {
     }
     catch {
         return null;
-    }
-}
-/**
- * Clear tool error state file atomically.
- */
-export function clearToolErrorState(directory) {
-    const stateDir = join(getOmcRoot(directory), 'state');
-    const errorPath = join(stateDir, 'last-tool-error.json');
-    try {
-        if (existsSync(errorPath)) {
-            unlinkSync(errorPath);
-        }
-    }
-    catch {
-        // Ignore errors - file may have been removed already
     }
 }
 /**
@@ -319,23 +448,6 @@ REQUIRED ACTIONS:
 Do NOT skip this step. Do NOT move on without fixing the error.
 
 `;
-}
-/**
- * Get or increment todo-continuation attempt counter
- */
-function trackTodoContinuationAttempt(sessionId) {
-    if (todoContinuationAttempts.size > 200)
-        todoContinuationAttempts.clear();
-    const current = todoContinuationAttempts.get(sessionId) || 0;
-    const next = current + 1;
-    todoContinuationAttempts.set(sessionId, next);
-    return next;
-}
-/**
- * Reset todo-continuation attempt counter (call when todos actually change)
- */
-export function resetTodoContinuationAttempts(sessionId) {
-    todoContinuationAttempts.delete(sessionId);
 }
 /**
  * Read the session-idle notification cooldown in seconds from global OMC config.
@@ -456,6 +568,16 @@ export function recordIdleNotificationSent(stateDir, sessionId, repoState) {
 }
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
 const TRANSCRIPT_TAIL_BYTES = 32 * 1024; // 32 KB
+/**
+ * Max bytes to scan when looking for a reviewer-authored approval marker.
+ *
+ * The 32 KB tail is enough for uncorrelated heuristics (rejection wording),
+ * but not for approval: the reviewer's tool_result is followed by more turns
+ * before the next Stop event, and a single large tool_result can exceed 32 KB
+ * on its own. Approvals are correlated by a unique request id, so widening the
+ * window cannot resurrect a stale approval from an earlier attempt.
+ */
+const TRANSCRIPT_APPROVAL_SCAN_BYTES = 32 * 1024 * 1024; // 32 MB
 const CRITICAL_CONTEXT_STOP_PERCENT = 95;
 const RALPLAN_TERMINAL_PHASES = new Set([
     'completed',
@@ -467,33 +589,41 @@ const RALPLAN_TERMINAL_PHASES = new Set([
     'terminated',
     'done',
     'handoff',
+    'pending approval',
+    'pending-approval',
+    'pending_approval',
+    'awaiting approval',
+    'awaiting-approval',
+    'awaiting_approval',
+    'approval-required',
+    'approval_required',
 ]);
 /**
  * Read the tail of a potentially large transcript file.
  * Architect approval/rejection markers appear near the end of the conversation,
  * so reading only the last N bytes avoids loading megabyte-sized transcripts.
  */
-function readTranscriptTail(transcriptPath) {
+function readTranscriptTail(transcriptPath, maxBytes = TRANSCRIPT_TAIL_BYTES) {
     const size = statSync(transcriptPath).size;
-    if (size <= TRANSCRIPT_TAIL_BYTES) {
+    if (size <= maxBytes) {
         return readFileSync(transcriptPath, 'utf-8');
     }
     const fd = openSync(transcriptPath, 'r');
     try {
-        const offset = size - TRANSCRIPT_TAIL_BYTES;
-        const buf = Buffer.allocUnsafe(TRANSCRIPT_TAIL_BYTES);
-        const bytesRead = readSync(fd, buf, 0, TRANSCRIPT_TAIL_BYTES, offset);
+        const offset = size - maxBytes;
+        const buf = Buffer.allocUnsafe(maxBytes);
+        const bytesRead = readSync(fd, buf, 0, maxBytes, offset);
         return buf.subarray(0, bytesRead).toString('utf-8');
     }
     finally {
         closeSync(fd);
     }
 }
-function readTranscriptTailLines(transcriptPath) {
-    const content = readTranscriptTail(transcriptPath);
+function splitTranscriptLines(transcriptPath, content, maxBytes) {
     const lines = content.split('\n');
     try {
-        if (statSync(transcriptPath).size > TRANSCRIPT_TAIL_BYTES && lines.length > 0) {
+        // Drop the leading partial line when the window starts mid-file.
+        if (statSync(transcriptPath).size > maxBytes && lines.length > 0) {
             lines.shift();
         }
     }
@@ -502,8 +632,17 @@ function readTranscriptTailLines(transcriptPath) {
     }
     return lines;
 }
+function readTranscriptTailLines(transcriptPath, maxBytes = TRANSCRIPT_TAIL_BYTES) {
+    return splitTranscriptLines(transcriptPath, readTranscriptTail(transcriptPath, maxBytes), maxBytes);
+}
 const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
+/**
+ * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
+ * tool_use, a codex command, or the tool_result that answers one; everything
+ * else in a multi-megabyte transcript is skipped without parsing.
+ */
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt'];
 function normalizeReviewerPath(subagentType) {
     if (typeof subagentType !== 'string') {
         return null;
@@ -546,10 +685,29 @@ function matchesVerificationReviewerPath(reviewerPath, verificationState) {
     const expected = verificationState?.critic_mode ?? 'architect';
     return reviewerPath === expected;
 }
-function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationState) {
+/**
+ * Reviewer-authored tool results in the scanned window, in transcript order.
+ *
+ * Approval and rejection both have to be attributed to the reviewer that the
+ * current verification request spawned — a stale verdict left anywhere else in
+ * the transcript must not decide the current story. Attribution lives here so
+ * the two callers cannot drift apart.
+ */
+function collectReviewerOutputs(transcriptPath, verificationState, maxBytes, prefilter) {
+    let content;
+    try {
+        content = readTranscriptTail(transcriptPath, maxBytes);
+    }
+    catch {
+        return [];
+    }
+    if (prefilter && !prefilter(content)) {
+        return [];
+    }
     const reviewerToolUses = new Map();
-    for (const line of readTranscriptTailLines(transcriptPath)) {
-        if (!line.trim()) {
+    const outputs = [];
+    for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
+        if (!line.trim() || !REVIEWER_LINE_HINTS.some((hint) => line.includes(hint))) {
             continue;
         }
         let entry;
@@ -559,11 +717,13 @@ function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationSta
         catch {
             continue;
         }
-        const content = entry.message?.content;
-        if (!Array.isArray(content)) {
+        const blocks = entry.message?.content;
+        if (!Array.isArray(blocks)) {
             continue;
         }
-        for (const block of content) {
+        const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+        const at = Number.isFinite(parsedAt) ? parsedAt : null;
+        for (const block of blocks) {
             if (block?.type === 'tool_use' && block.id && block.name) {
                 if (REVIEWER_TASK_TOOL_NAMES.has(block.name)) {
                     const reviewerPath = normalizeReviewerPath(block.input?.subagent_type);
@@ -586,13 +746,21 @@ function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationSta
             if (!reviewerToolUses.has(block.tool_use_id)) {
                 continue;
             }
-            const reviewerOutput = extractTranscriptText(block.content);
-            if (reviewerOutput && detectArchitectApproval(reviewerOutput, verificationState)) {
-                return true;
+            const text = extractTranscriptText(block.content);
+            if (text) {
+                outputs.push({ text, at });
             }
         }
     }
-    return false;
+    return outputs;
+}
+function checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationState, maxBytes = TRANSCRIPT_TAIL_BYTES) {
+    // Cheap prefilter: the approval tag has to appear in the scanned window.
+    // Skips JSON-parsing megabytes of transcript when no reviewer approved.
+    // detectArchitectApproval() matches the marker case-insensitively, so this
+    // filter has to as well or valid reviewer output would stay pending.
+    const outputs = collectReviewerOutputs(transcriptPath, verificationState, maxBytes, (content) => /verified_complete/i.test(content));
+    return outputs.some((output) => detectArchitectApproval(output.text, verificationState));
 }
 function estimateTranscriptContextPercent(transcriptPath) {
     if (!transcriptPath || !existsSync(transcriptPath)) {
@@ -647,17 +815,30 @@ function isAwaitingConfirmation(state) {
     return Date.now() - setAtMs < AWAITING_CONFIRMATION_TTL_MS;
 }
 /**
- * Check for architect approval in session transcript
+ * Check for architect approval in session transcript.
+ *
+ * `transcriptPath` comes from the Stop payload ([CC] writes
+ * `<CLAUDE_CONFIG_DIR>/projects/<slug>/<sessionId>.jsonl`). The legacy
+ * `sessions/<id>/messages.json` locations are kept as a fallback for hosts
+ * that still write them; nothing in OMC writes that file.
  */
-function checkArchitectApprovalInTranscript(sessionId, verificationState) {
+function checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath) {
     const claudeDir = getClaudeConfigDir();
-    const possiblePaths = [join(claudeDir, 'sessions', sessionId, 'messages.json')];
-    for (const transcriptPath of possiblePaths) {
-        if (!existsSync(transcriptPath)) {
+    const candidates = [
+        transcriptPath,
+        join(claudeDir, 'sessions', sessionId, 'messages.json'),
+    ].filter((candidate) => typeof candidate === 'string' && candidate.length > 0);
+    const seen = new Set();
+    for (const candidate of candidates) {
+        if (seen.has(candidate)) {
+            continue;
+        }
+        seen.add(candidate);
+        if (!existsSync(candidate)) {
             continue;
         }
         try {
-            if (checkReviewerAuthoredApprovalInMessages(transcriptPath, verificationState)) {
+            if (checkReviewerAuthoredApprovalInMessages(candidate, verificationState, TRANSCRIPT_APPROVAL_SCAN_BYTES)) {
                 return true;
             }
         }
@@ -668,36 +849,80 @@ function checkArchitectApprovalInTranscript(sessionId, verificationState) {
     return false;
 }
 /**
- * Check for architect rejection in session transcript
+ * Check for architect rejection in session transcript.
+ *
+ * A rejection is only accepted from the reviewer that the active verification
+ * request spawned, and only from a turn at or after that request was created.
+ * `detectArchitectRejection()` matches loose wording without any correlation,
+ * so reading raw transcript text would let a previous story's rejection mark
+ * the story now under review as incomplete.
  */
-function checkArchitectRejectionInTranscript(sessionId) {
+function checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath) {
     const claudeDir = getClaudeConfigDir();
     const possiblePaths = [
+        transcriptPath,
         join(claudeDir, 'sessions', sessionId, 'transcript.md'),
         join(claudeDir, 'sessions', sessionId, 'messages.json'),
         join(claudeDir, 'transcripts', `${sessionId}.md`)
-    ];
-    for (const transcriptPath of possiblePaths) {
-        if (existsSync(transcriptPath)) {
-            try {
-                const content = readTranscriptTail(transcriptPath);
-                const result = detectArchitectRejection(content);
+    ].filter((candidate) => typeof candidate === 'string' && candidate.length > 0);
+    const requestedAt = verificationState?.requested_at
+        ? Date.parse(verificationState.requested_at)
+        : NaN;
+    const sinceMs = Number.isFinite(requestedAt) ? requestedAt : null;
+    for (const candidate of possiblePaths) {
+        if (!existsSync(candidate)) {
+            continue;
+        }
+        try {
+            if (candidate.endsWith('.md')) {
+                // Plain-text transcripts carry no reviewer attribution. They are a
+                // legacy non-[CC] shape, so keep the original tail heuristic there
+                // rather than silently dropping rejection support for those hosts.
+                const result = detectArchitectRejection(readTranscriptTail(candidate));
+                if (result.rejected) {
+                    return result;
+                }
+                continue;
+            }
+            const outputs = collectReviewerOutputs(candidate, verificationState, TRANSCRIPT_APPROVAL_SCAN_BYTES, 
+            // Same pattern set the detector uses, so the prefilter cannot reject
+            // wording that detectArchitectRejection() would have accepted.
+            (content) => hasRejectionSignal(content));
+            for (const output of outputs) {
+                // An output with no timestamp cannot be placed relative to the request,
+                // so it is not treated as this request's verdict.
+                if (sinceMs !== null && (output.at === null || output.at < sinceMs)) {
+                    continue;
+                }
+                const result = detectArchitectRejection(output.text);
                 if (result.rejected) {
                     return result;
                 }
             }
-            catch {
-                continue;
-            }
+        }
+        catch {
+            continue;
         }
     }
     return { rejected: false, feedback: '' };
 }
 /**
+ * Bounded criteria excerpt for the ralph-verdict Jev shadow point: the story
+ * under review's acceptance criteria, or every PRD story's criteria for
+ * completion-scope verification. The resolver bounds the string before
+ * send/log.
+ */
+function verificationCriteriaExcerpt(workingDir, sessionId, story) {
+    const criteria = story?.acceptanceCriteria
+        ?? readPrd(workingDir, sessionId)?.userStories.flatMap(s => s.acceptanceCriteria)
+        ?? [];
+    return criteria.join('; ');
+}
+/**
  * Check Ralph Loop state and determine if it should continue
  * Now includes Architect verification for completion claims
  */
-async function checkRalphLoop(sessionId, directory, cancelInProgress) {
+async function checkRalphLoop(sessionId, directory, cancelInProgress, transcriptPath) {
     const workingDir = resolveToWorktreeRoot(directory);
     const state = readRalphState(workingDir, sessionId);
     const ralphStatePath = sessionId
@@ -732,25 +957,6 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
             mode: 'none'
         };
     }
-    // Self-heal linked ultrawork: if ralph is active and marked linked but ultrawork
-    // state is missing, recreate it so stop reinforcement cannot silently disappear.
-    if (state.linked_ultrawork) {
-        const ultraworkState = readUltraworkState(workingDir, sessionId);
-        if (!ultraworkState?.active) {
-            const now = new Date().toISOString();
-            const restoredState = {
-                active: true,
-                started_at: state.started_at || now,
-                original_prompt: state.prompt || 'Ralph loop task',
-                session_id: sessionId,
-                project_path: workingDir,
-                reinforcement_count: 0,
-                last_checked_at: now,
-                linked_to_ralph: true
-            };
-            writeUltraworkState(restoredState, workingDir, sessionId);
-        }
-    }
     // Check team pipeline state coordination
     // When team mode is active alongside ralph, respect team phase transitions
     const teamState = readTeamPipelineState(workingDir, sessionId);
@@ -760,7 +966,6 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
         if (teamPhase === 'complete') {
             clearRalphState(workingDir, sessionId);
             clearVerificationState(workingDir, sessionId);
-            deactivateUltrawork(workingDir, sessionId);
             return {
                 shouldBlock: false,
                 message: `[RALPH LOOP COMPLETE - TEAM] Team pipeline completed successfully. Ralph loop ending after ${state.iteration} iteration(s).`,
@@ -770,7 +975,6 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
         if (teamPhase === 'failed') {
             clearRalphState(workingDir, sessionId);
             clearVerificationState(workingDir, sessionId);
-            deactivateUltrawork(workingDir, sessionId);
             return {
                 shouldBlock: false,
                 message: `[RALPH LOOP STOPPED - TEAM FAILED] Team pipeline failed. Ralph loop ending after ${state.iteration} iteration(s).`,
@@ -780,7 +984,6 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
         if (teamPhase === 'cancelled') {
             clearRalphState(workingDir, sessionId);
             clearVerificationState(workingDir, sessionId);
-            deactivateUltrawork(workingDir, sessionId);
             return {
                 shouldBlock: false,
                 message: `[RALPH LOOP CANCELLED - TEAM] Team pipeline was cancelled. Ralph loop ending after ${state.iteration} iteration(s).`,
@@ -791,60 +994,167 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
     // Check for existing verification state (architect verification in progress)
     let verificationState = readVerificationState(workingDir, sessionId);
     if (verificationState?.pending) {
-        // Verification is in progress - check for architect's response
-        if (sessionId) {
-            // Check for architect approval
-            if (checkArchitectApprovalInTranscript(sessionId, verificationState)) {
-                if (verificationState.verification_scope === 'story' && verificationState.story_id) {
-                    markStoryArchitectVerified(workingDir, verificationState.story_id, undefined, sessionId);
-                    clearVerificationState(workingDir, sessionId);
-                    const refreshedState = readRalphState(workingDir, sessionId);
-                    if (refreshedState) {
-                        const refreshedPrd = getPrdCompletionStatus(workingDir, sessionId);
-                        refreshedState.current_story_id = refreshedPrd.nextStory?.id;
-                        writeRalphState(workingDir, refreshedState, sessionId);
-                    }
-                    verificationState = readVerificationState(workingDir, sessionId);
-                }
-                else {
-                    // Architect approved - truly complete
-                    // Also deactivate ultrawork if it was active alongside ralph
-                    clearVerificationState(workingDir, sessionId);
-                    clearRalphState(workingDir, sessionId);
-                    deactivateUltrawork(workingDir, sessionId);
-                    const criticLabel = verificationState.critic_mode === 'codex'
-                        ? 'Codex critic'
-                        : verificationState.critic_mode === 'critic'
-                            ? 'Critic'
-                            : 'Architect';
-                    return {
-                        shouldBlock: false,
-                        message: `[RALPH LOOP VERIFIED COMPLETE] ${criticLabel} verified task completion after ${state.iteration} iteration(s). Excellent work!`,
-                        mode: 'none'
-                    };
+        const prdStatus = getPrdCompletionStatus(workingDir, sessionId);
+        const verifiedStory = verificationState.verification_scope === 'story' && verificationState.story_id
+            ? getStory(workingDir, verificationState.story_id, sessionId)
+            : undefined;
+        const staleVerification = verificationState.verification_scope === 'story'
+            ? !verifiedStory?.passes || verifiedStory.architectVerified === true
+                || verifiedStory.governingCriteriaRevision !== verificationState.criteria_revision
+            : prdStatus.hasPrd && (!prdStatus.allComplete
+                || (() => {
+                    const prd = readPrd(workingDir, sessionId);
+                    return !prd || getPrdGoverningCriteriaRevision(prd) !== verificationState.criteria_revision;
+                })());
+        if (staleVerification) {
+            if (consumeVerificationRequest(workingDir, verificationState.request_id, sessionId)) {
+                const refreshedState = readRalphState(workingDir, sessionId);
+                if (refreshedState) {
+                    refreshedState.current_story_id = prdStatus.nextStory?.id;
+                    writeRalphState(workingDir, refreshedState, sessionId);
                 }
             }
-            // Check for architect rejection
-            const rejection = checkArchitectRejectionInTranscript(sessionId);
-            if (verificationState && rejection.rejected) {
-                if (verificationState.verification_scope === 'story' && verificationState.story_id) {
-                    markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
-                }
-                // Architect rejected - continue with feedback
-                recordArchitectFeedback(workingDir, false, rejection.feedback, sessionId);
-                const updatedVerification = readVerificationState(workingDir, sessionId);
-                verificationState = updatedVerification;
-                if (updatedVerification) {
-                    const continuationPrompt = getArchitectRejectionContinuationPrompt(updatedVerification);
-                    return {
-                        shouldBlock: true,
-                        message: continuationPrompt,
-                        mode: 'ralph',
-                        metadata: {
-                            iteration: state.iteration,
-                            maxIterations: state.max_iterations
+            verificationState = null;
+        }
+        if (verificationState?.pending) {
+            // Verification is in progress - check for architect's response
+            if (sessionId) {
+                // Check for architect approval
+                if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
+                    // Jev ralph-verdict shadow: the detected approval is the twin;
+                    // in active mode, use Jev's verdict instead.
+                    const verdict = await applyRalphVerdictShadow({
+                        verdict: true,
+                        prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
+                        claim: verificationState.completion_claim,
+                        criticMode: verificationState.critic_mode,
+                    });
+                    if (!verdict) {
+                        // Jev active-mode override: completion verdict is false, continue loop
+                        return {
+                            shouldBlock: true,
+                            message: '[jev-verdict] completion criteria not met; continuing iteration',
+                            mode: 'ralph',
+                        };
+                    }
+                    if (verificationState.verification_scope === 'story' && verificationState.story_id) {
+                        const consumed = consumeStoryArchitectApproval(workingDir, verificationState.story_id, verificationState.criteria_revision ?? '', sessionId, undefined, undefined, () => consumeVerificationRequest(workingDir, verificationState.request_id, sessionId));
+                        if (!consumed) {
+                            verificationState = null;
                         }
-                    };
+                        if (consumed) {
+                            const refreshedState = readRalphState(workingDir, sessionId);
+                            if (refreshedState) {
+                                const refreshedPrd = getPrdCompletionStatus(workingDir, sessionId);
+                                refreshedState.current_story_id = refreshedPrd.nextStory?.id;
+                                writeRalphState(workingDir, refreshedState, sessionId);
+                            }
+                        }
+                        verificationState = readVerificationState(workingDir, sessionId);
+                    }
+                    else {
+                        // Architect approved - truly complete
+                        const criticMode = verificationState.critic_mode;
+                        // Capture every terminal cleanup target before consuming the request.
+                        // A same-session replacement may be published immediately after the
+                        // request disappears; cleanup must remain bound to these generations.
+                        const snapshot = { ...verificationState };
+                        const verificationPath = resolveVerificationStatePath(workingDir, sessionId);
+                        const verificationCleanupSnapshot = captureStateFileGeneration(verificationPath);
+                        const ralphSnapshot = readRalphState(workingDir, sessionId);
+                        const ralphCleanupSnapshot = ralphSnapshot
+                            ? captureModeStateCleanup('ralph', workingDir, sessionId)
+                            : undefined;
+                        const consume = () => {
+                            const consumed = verificationCleanupSnapshot
+                                ? clearStateFileLockedIf(verificationPath, current => current.request_id === verificationState.request_id, undefined, verificationCleanupSnapshot.generation) === 'cleared'
+                                : false;
+                            if (consumed)
+                                forceTerminalCleanupReplacementForTest();
+                            return consumed;
+                        };
+                        const cleanup = () => {
+                            const locked = withStateFileMutationLock(verificationPath, () => {
+                                if (existsSync(verificationPath))
+                                    return false;
+                                const ralphCleared = !ralphSnapshot || !ralphCleanupSnapshot
+                                    ? !ralphSnapshot
+                                    : clearModeStateFile('ralph', workingDir, sessionId, ralphSnapshot, ralphCleanupSnapshot);
+                                return ralphCleared;
+                            }, true);
+                            if (locked.acquired && locked.value === true)
+                                return true;
+                            if (ralphSnapshot)
+                                restoreRalphStateIfAbsent(workingDir, ralphSnapshot, sessionId);
+                            restoreVerificationRequestIfAbsent(workingDir, snapshot, sessionId);
+                            return false;
+                        };
+                        const consumed = !prdStatus.hasPrd
+                            ? consume() && cleanup()
+                            : consumeCompletionArchitectApproval(workingDir, verificationState.criteria_revision ?? '', sessionId, consume, undefined, cleanup);
+                        if (!consumed) {
+                            verificationState = null;
+                        }
+                        if (!consumed) {
+                            return {
+                                shouldBlock: true,
+                                message: '[RALPH VERIFICATION INVALIDATED] The PRD changed while approval was being consumed. Re-run verification against the current criteria.',
+                                mode: 'ralph',
+                            };
+                        }
+                        const criticLabel = criticMode === 'codex'
+                            ? 'Codex critic'
+                            : criticMode === 'critic'
+                                ? 'Critic'
+                                : 'Architect';
+                        return {
+                            shouldBlock: false,
+                            message: `[RALPH LOOP VERIFIED COMPLETE] ${criticLabel} verified task completion after ${state.iteration} iteration(s). Excellent work!`,
+                            mode: 'none'
+                        };
+                    }
+                }
+                // Check for architect rejection. Without a pending request there is no
+                // verdict to apply, so skip the scan entirely.
+                const rejection = verificationState
+                    ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
+                    : { rejected: false, feedback: '' };
+                if (verificationState && rejection.rejected) {
+                    // Jev ralph-verdict shadow: the detected rejection is the twin;
+                    // in active mode, use Jev's verdict instead.
+                    const verdict = await applyRalphVerdictShadow({
+                        verdict: false,
+                        prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
+                        claim: verificationState.completion_claim,
+                        criticMode: verificationState.critic_mode,
+                    });
+                    if (verdict) {
+                        // Jev active-mode override: completion verdict is true, exit loop
+                        return {
+                            shouldBlock: false,
+                            message: '[jev-verdict] completion criteria met; exiting iteration',
+                            mode: 'none',
+                        };
+                    }
+                    if (verificationState.verification_scope === 'story' && verificationState.story_id) {
+                        markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
+                    }
+                    // Architect rejected - continue with feedback
+                    recordArchitectFeedback(workingDir, false, rejection.feedback, sessionId);
+                    const updatedVerification = readVerificationState(workingDir, sessionId);
+                    verificationState = updatedVerification;
+                    if (updatedVerification) {
+                        const continuationPrompt = getArchitectRejectionContinuationPrompt(updatedVerification);
+                        return {
+                            shouldBlock: true,
+                            message: continuationPrompt,
+                            mode: 'ralph',
+                            metadata: {
+                                iteration: state.iteration,
+                                maxIterations: state.max_iterations
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -931,7 +1241,7 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
         writeRalphState(workingDir, state, sessionId);
     }
     // Read tool error before generating message
-    const toolError = readLastToolError(workingDir);
+    const toolError = readLastToolError(workingDir, sessionId);
     const errorGuidance = getToolErrorRetryGuidance(toolError);
     // Increment and continue
     const newState = incrementRalphIteration(workingDir, sessionId);
@@ -942,7 +1252,7 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress) {
     const ralphContext = getRalphContext(workingDir, sessionId);
     const activePrdPath = prdStatus.hasPrd ? findPrdPath(workingDir, sessionId) : null;
     const prdInstruction = prdStatus.hasPrd
-        ? `2. Check ${activePrdPath ?? 'prd.json'} - verify the current story's acceptance criteria are met, then mark it passes: true. Are ALL stories complete?`
+        ? `2. Check ${activePrdPath ?? 'prd.json'} - verify the current story's acceptance criteria are met, then create a revision-bound completion claim: set passes to true and set completionCriteriaRevision to the story's current governingCriteriaRevision. If implementation proves an acceptance criterion empirically false, record an evidence-backed amendment (replace or supersede it, retaining the original verbatim in the story's criterionAmendments ledger with reason, evidence, authority, and timestamp) instead of silently deleting the criterion or claiming it passes. Are ALL stories complete?`
         : `2. Check your todo list - are ALL items marked complete?`;
     const continuationPrompt = `<ralph-continuation>
 ${errorGuidance ? errorGuidance + '\n' : ''}
@@ -954,7 +1264,7 @@ CRITICAL INSTRUCTIONS:
 1. Review your progress and the original task
 ${prdInstruction}
 3. Continue from where you left off
-4. When FULLY complete (after ${state.critic_mode === 'codex' ? 'Codex critic' : state.critic_mode === 'critic' ? 'Critic' : 'Architect'} verification), run \`/oh-my-claudecode:cancel\` to cleanly exit and clean up state files. If cancel fails, retry with \`/oh-my-claudecode:cancel --force\`.
+4. When FULLY complete (after ${state.critic_mode === 'codex' ? 'Codex critic' : state.critic_mode === 'critic' ? 'Critic' : 'Architect'} verification), run \`/oh-my-claudecode:cancel\` to cleanly exit and clean up state files. If cancel fails, report the failure and retry within the same session scope. Cancel all sessions only when the user explicitly requests \`--all\`.
 5. Do NOT stop until the task is truly done
 
 ${newState.prompt ? `Original task: ${truncatePromptForEcho(newState.prompt)}` : ''}
@@ -1010,6 +1320,150 @@ function writeStopBreaker(directory, name, count, sessionId) {
     catch {
         // Ignore write errors — fail-open
     }
+}
+// ---------------------------------------------------------------------------
+// Thinking-only streak guard (issue #3280)
+//
+// A persistent mode (ralph/autopilot/team/ralplan/…) re-injects a
+// continuation prompt on every Stop while the mode is active. If the agent
+// answers each continuation with only thinking blocks and never a tool_use,
+// no work happens but tokens keep burning. Bound that failure: count
+// consecutive thinking-only assistant turns and release the stop once the
+// streak hits a conservative threshold. Any tool_use turn resets the streak,
+// and every read/parse path fails open (keep enforcing) so a flaky transcript
+// never short-circuits a healthy persistent mode.
+// ---------------------------------------------------------------------------
+const THINKING_ONLY_STREAK_BREAKER = 'thinking-only-streak';
+const THINKING_ONLY_STREAK_MAX = 3;
+const THINKING_ONLY_STREAK_TTL_MS = 5 * 60 * 1000; // 5 min
+const THINKING_ONLY_STREAK_BAILOUT_MESSAGE = `[PERSISTENT MODE PAUSED - NO TOOL PROGRESS] The last ${THINKING_ONLY_STREAK_MAX} assistant turns ` +
+    'produced only thinking with no tool calls, so the persistent-mode stop guard is releasing this ' +
+    'stop to avoid an infinite loop. Resume manually with a concrete next action (run a tool/command) ' +
+    'or /cancel the active mode.';
+/**
+ * Does a user-role transcript record carry a tool_result block? A tool_result
+ * only exists because the assistant invoked a tool earlier in the same turn, so
+ * its presence proves the most recent assistant turn made tool progress.
+ */
+function userRecordHasToolResult(content) {
+    if (!Array.isArray(content))
+        return false;
+    return content.some((block) => block?.type === 'tool_result');
+}
+/**
+ * Classify the most recent assistant *turn* in a transcript as making tool
+ * progress, being thinking-only, or indeterminate. A turn spans every assistant
+ * record (and interleaved tool_result records) back to the preceding real user
+ * message, so a productive turn whose final record is plain text — tool_use
+ * earlier, trailing text before stop — still classifies as tool_use rather than
+ * leaking through as indeterminate.
+ *
+ * Reads only the bounded transcript tail (never the whole file) and treats any
+ * unreadable/ambiguous shape as indeterminate so callers fail open.
+ */
+function classifyLastAssistantTurn(transcriptPath) {
+    let lines;
+    try {
+        lines = readTranscriptTailLines(transcriptPath);
+    }
+    catch {
+        return 'indeterminate';
+    }
+    let sawAssistant = false;
+    let hasThinking = false;
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index]?.trim();
+        if (!line)
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(line);
+        }
+        catch {
+            // Skip non-JSON/truncated lines and keep scanning backward.
+            continue;
+        }
+        const role = parsed?.message?.role;
+        const isAssistant = parsed?.type === 'assistant' || role === 'assistant';
+        if (isAssistant) {
+            sawAssistant = true;
+            const content = parsed.message?.content;
+            if (Array.isArray(content)) {
+                for (const block of content) {
+                    const blockType = block?.type;
+                    if (blockType === 'tool_use') {
+                        // Any tool_use anywhere in the most recent turn is real progress.
+                        return 'tool_use';
+                    }
+                    if (blockType === 'thinking' || blockType === 'redacted_thinking') {
+                        hasThinking = true;
+                    }
+                }
+            }
+            // Non-array (string/missing) content carries no structured block; keep
+            // scanning the rest of the turn rather than bailing out early.
+            continue;
+        }
+        const isUser = parsed?.type === 'user' || role === 'user';
+        if (isUser) {
+            // A tool_result confirms the turn invoked a tool, so it made progress.
+            if (userRecordHasToolResult(parsed.message?.content)) {
+                return 'tool_use';
+            }
+            // A real user message marks the start of the most recent assistant turn.
+            break;
+        }
+        // Other record types (system/summary/…) are turn-neutral; keep scanning.
+    }
+    if (!sawAssistant)
+        return 'indeterminate';
+    return hasThinking ? 'thinking_only' : 'indeterminate';
+}
+/**
+ * Bound persistent-mode continuation loops that make no tool progress.
+ *
+ * Only acts when a mode would otherwise block the stop. A tool_use turn resets
+ * the streak; a thinking-only turn increments it and, once it reaches
+ * THINKING_ONLY_STREAK_MAX, releases the stop (and clears the counter) instead
+ * of re-injecting another continuation prompt. Indeterminate/unreadable
+ * transcripts leave the streak untouched and keep the original blocking result.
+ */
+function applyThinkingOnlyStreakGuard(result, workingDir, sessionId, stopContext) {
+    // Non-blocking results already let the session stop — no loop to bound.
+    if (!result.shouldBlock)
+        return result;
+    const transcriptPath = stopContext?.transcript_path ?? stopContext?.transcriptPath;
+    if (!transcriptPath || !existsSync(transcriptPath)) {
+        return result; // fail open: cannot classify without a transcript
+    }
+    let classification;
+    try {
+        classification = classifyLastAssistantTurn(transcriptPath);
+    }
+    catch {
+        return result; // fail open on any unexpected read/parse error
+    }
+    if (classification === 'tool_use') {
+        // Real progress — reset the streak and keep enforcing.
+        writeStopBreaker(workingDir, THINKING_ONLY_STREAK_BREAKER, 0, sessionId);
+        return result;
+    }
+    if (classification === 'indeterminate') {
+        // Cannot confirm a thinking-only stall — keep enforcing, leave streak as is.
+        return result;
+    }
+    const streak = readStopBreaker(workingDir, THINKING_ONLY_STREAK_BREAKER, sessionId, THINKING_ONLY_STREAK_TTL_MS) + 1;
+    if (streak >= THINKING_ONLY_STREAK_MAX) {
+        // Bail out: release the stop and clear the counter for a clean restart.
+        writeStopBreaker(workingDir, THINKING_ONLY_STREAK_BREAKER, 0, sessionId);
+        return {
+            shouldBlock: false,
+            message: THINKING_ONLY_STREAK_BAILOUT_MESSAGE,
+            mode: 'none',
+        };
+    }
+    writeStopBreaker(workingDir, THINKING_ONLY_STREAK_BREAKER, streak, sessionId);
+    return result;
 }
 // ---------------------------------------------------------------------------
 // Team Pipeline enforcement (standalone team mode)
@@ -1157,8 +1611,14 @@ async function checkAutoresearch(sessionId, directory, cancelInProgress) {
     // Autoresearch predates session-scoped state files. Preserve strict sessioned reads
     // first, then allow a narrow legacy/shared bridge only for matching or unbound state.
     if (!state && sessionId) {
-        const legacyState = readModeState('autoresearch', workingDir);
-        if (!legacyState?.session_id || legacyState.session_id === sessionId) {
+        const legacyEnvelope = readModeStateWithMeta('autoresearch', workingDir);
+        const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
+            ? (() => {
+                const { _meta: _, ...payload } = legacyEnvelope;
+                return payload;
+            })()
+            : null;
+        if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
             state = legacyState;
             stateSourceSessionId = undefined;
         }
@@ -1330,8 +1790,9 @@ async function checkRalplan(sessionId, directory, cancelInProgress) {
 
 [RALPLAN - CONSENSUS PLANNING | REINFORCEMENT ${breakerCount}/${RALPLAN_STOP_BLOCKER_MAX}]
 
-The ralplan consensus workflow is active. Continue the Planner/Architect/Critic loop.
-Do not stop until consensus is reached or the workflow completes.
+The ralplan consensus workflow is active. Continue the Planner/Architect/Critic planning loop only.
+Ralplan is read-only/planning mode: do not implement, invoke execution skills, edit source, commit, push, or open PRs from this continuation.
+When consensus is reached, stop at a pending-approval handoff and require explicit user approval before execution.
 When done, run \`/oh-my-claudecode:cancel\` to cleanly exit.
 
 </ralplan-continuation>
@@ -1343,133 +1804,24 @@ When done, run \`/oh-my-claudecode:cancel\` to cleanly exit.
     };
 }
 /**
- * Check Ultrawork state and determine if it should reinforce
- */
-async function checkUltrawork(sessionId, directory, _hasIncompleteTodos, cancelInProgress) {
-    const workingDir = resolveToWorktreeRoot(directory);
-    const state = readUltraworkState(workingDir, sessionId);
-    if (!state || !state.active || isStaleState(state)) {
-        return null;
-    }
-    // Session isolation. `readUltraworkState()` already enforces the lenient
-    // form ("only reject when BOTH sides have defined session_ids that
-    // differ"). The previous strict check rejected legitimate cases where
-    // one side was undefined — same root cause as the ralph counter bug.
-    if (state.session_id && sessionId && state.session_id !== sessionId) {
-        return null;
-    }
-    if (isAwaitingConfirmation(state)) {
-        return null;
-    }
-    // Uses cached cancel signal from checkPersistentModes to avoid TOCTOU re-reads.
-    if (cancelInProgress) {
-        return {
-            shouldBlock: false,
-            message: '',
-            mode: 'none'
-        };
-    }
-    // If all tracked work is complete, auto-deactivate ultrawork and allow exit.
-    // Issue #2419: otherwise the Stop hook can keep blocking even after task
-    // completion, leaving ultrawork active until manual /cancel or session-end.
-    if (!_hasIncompleteTodos) {
-        deactivateUltrawork(workingDir, sessionId);
-        return {
-            shouldBlock: false,
-            message: '[ULTRAWORK COMPLETE] No incomplete tasks remain. Ultrawork state cleared.',
-            mode: 'none'
-        };
-    }
-    // Enforce hard max iterations for ultrawork (mirrors ralph enforcement).
-    const hardMax = getHardMaxIterations();
-    if (hardMax > 0 && state.reinforcement_count >= hardMax) {
-        deactivateUltrawork(workingDir, sessionId);
-        return {
-            shouldBlock: true,
-            message: '[ULTRAWORK - HARD LIMIT] Reached hard max iterations (' + hardMax + '). Mode auto-disabled. Restart with /oh-my-claudecode:ultrawork if needed.',
-            mode: 'ultrawork',
-            metadata: { reinforcementCount: state.reinforcement_count }
-        };
-    }
-    // Reinforce ultrawork mode while incomplete work remains.
-    // This prevents false stops from bash errors or transient failures mid-task.
-    const newState = incrementReinforcement(workingDir, sessionId);
-    if (!newState) {
-        return null;
-    }
-    const message = getUltraworkPersistenceMessage(newState);
-    return {
-        shouldBlock: true,
-        message,
-        mode: 'ultrawork',
-        metadata: {
-            reinforcementCount: newState.reinforcement_count
-        }
-    };
-}
-/**
- * Check for incomplete todos (baseline enforcement)
- * Includes max-attempts counter to prevent infinite loops when agent is stuck
- */
-async function _checkTodoContinuation(sessionId, directory) {
-    const result = await checkIncompleteTodos(sessionId, directory);
-    if (result.count === 0) {
-        // Reset counter when todos are cleared
-        if (sessionId) {
-            resetTodoContinuationAttempts(sessionId);
-        }
-        return null;
-    }
-    // Track continuation attempts to prevent infinite loops
-    const attemptCount = sessionId ? trackTodoContinuationAttempt(sessionId) : 1;
-    // Use dynamic label based on source (Tasks vs todos)
-    const _sourceLabel = result.source === 'task' ? 'Tasks' : 'todos';
-    const sourceLabelLower = result.source === 'task' ? 'tasks' : 'todos';
-    if (attemptCount > MAX_TODO_CONTINUATION_ATTEMPTS) {
-        // Too many attempts - agent appears stuck, allow stop but warn
-        return {
-            shouldBlock: false,
-            message: `[TODO CONTINUATION LIMIT] Attempted ${MAX_TODO_CONTINUATION_ATTEMPTS} continuations without progress. ${result.count} ${sourceLabelLower} remain incomplete. Consider reviewing the stuck ${sourceLabelLower} or asking the user for guidance.`,
-            mode: 'none',
-            metadata: {
-                todoCount: result.count,
-                todoContinuationAttempts: attemptCount
-            }
-        };
-    }
-    const nextTodo = getNextPendingTodo(result);
-    const nextTaskInfo = nextTodo
-        ? `\n\nNext ${result.source === 'task' ? 'Task' : 'todo'}: "${nextTodo.content}" (${nextTodo.status})`
-        : '';
-    const attemptInfo = attemptCount > 1
-        ? `\n[Continuation attempt ${attemptCount}/${MAX_TODO_CONTINUATION_ATTEMPTS}]`
-        : '';
-    const message = `<todo-continuation>
-
-${TODO_CONTINUATION_PROMPT}
-
-[Status: ${result.count} of ${result.total} ${sourceLabelLower} remaining]${nextTaskInfo}${attemptInfo}
-
-</todo-continuation>
-
----
-
-`;
-    return {
-        shouldBlock: true,
-        message,
-        mode: 'todo-continuation',
-        metadata: {
-            todoCount: result.count,
-            todoContinuationAttempts: attemptCount
-        }
-    };
-}
-/**
- * Main persistent mode checker
- * Checks all persistent modes in priority order and returns appropriate action
+ * Main persistent mode checker.
+ * Resolves which mode (if any) should block, then applies the thinking-only
+ * streak guard so an active mode cannot loop forever re-injecting continuation
+ * prompts while the agent only emits thinking blocks and never tool_use (#3280).
  */
 export async function checkPersistentModes(sessionId, directory, stopContext // NEW: from todo-continuation types
+) {
+    const result = await resolvePersistentModeBlock(sessionId, directory, stopContext);
+    const guarded = applyThinkingOnlyStreakGuard(result, resolveToWorktreeRoot(directory), sessionId, stopContext);
+    // Jev loop-continuation shadow point: the guarded decision is the twin;
+    // the returned decision is byte-identical with and without a Jev key.
+    return applyLoopContinuationShadow({ result: guarded, sessionId });
+}
+/**
+ * Resolve which persistent mode (if any) should block this stop event.
+ * Checks all persistent modes in priority order and returns appropriate action.
+ */
+async function resolvePersistentModeBlock(sessionId, directory, stopContext // NEW: from todo-continuation types
 ) {
     const workingDir = resolveToWorktreeRoot(directory);
     // Hard bypass invariants: never enforce stop continuation under any of these
@@ -1505,8 +1857,8 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
         };
     }
     // Explicit /cancel paths must always bypass continuation re-enforcement.
-    // This prevents cancel races where stop-hook persistence can re-arm Ralph/Ultrawork
-    // (self-heal, max-iteration extension, reinforcement) during shutdown.
+    // This prevents cancel races where stop-hook persistence can re-arm Ralph
+    // (max-iteration extension or reinforcement) during shutdown.
     if (isExplicitCancelCommand(stopContext)) {
         return {
             shouldBlock: false,
@@ -1514,10 +1866,11 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
             mode: 'none'
         };
     }
-    // Session-scoped cancel signal from state_clear during /cancel flow.
-    // Cache once and pass to sub-functions to avoid TOCTOU re-reads (issue #1058).
-    const cancelInProgress = isSessionCancelInProgress(workingDir, sessionId);
-    if (cancelInProgress) {
+    // Session-scoped cancel signals are authenticated against the current
+    // autopilot generation while its mutation lock is held.
+    const cancelCheck = isSessionCancelInProgress(workingDir, sessionId);
+    const cancelInProgress = cancelCheck.nonAutopilotCancellation;
+    if (cancelCheck.autopilotCancellation) {
         return {
             shouldBlock: false,
             message: '',
@@ -1569,7 +1922,7 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
     }
     // Oversized tool outputs can cause Claude Code to end the current turn after
     // redirecting the payload to a `tool-results/*.txt` file pointer. That stop is
-    // not a real idle/stall signal: injecting a visible Ralph/Ultrawork/todo
+    // not a real idle/stall signal: injecting a visible Ralph/todo
     // continuation banner immediately after the redirect spams the transcript
     // while the agent is still mid-task. Suppress only a small consecutive window
     // of such redirects; if redirects keep repeating, fall through to the normal
@@ -1598,10 +1951,6 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
             mode: 'none'
         };
     }
-    // First, check for incomplete todos (we need this info for ultrawork)
-    // Note: stopContext already checked above, but pass it for consistency
-    const todoResult = await checkIncompleteTodos(sessionId, workingDir, stopContext);
-    const hasIncompleteTodos = todoResult.count > 0;
     // Consult the workflow ledger ONCE before direct mode-priority shortcuts.
     // `resolveAuthoritativeWorkflowSkill()` returns the root of the live chain
     // (autopilot in `autopilot → ralph`), so stop enforcement bubbles up to the
@@ -1633,14 +1982,18 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
     const autopilotPriorityFirst = workflowAuthority === 'autopilot';
     const runAutopilotPriority = async () => {
         if (tombstonedWorkflowModes.has('autopilot') ||
-            !isAutopilotActive(workingDir, sessionId)) {
+            !(cancelCheck.enforceableAutopilot || isAutopilotActive(workingDir, sessionId))) {
             return null;
         }
         const autopilotResult = await checkAutopilot(sessionId, workingDir);
-        if (!autopilotResult?.shouldBlock)
+        if (!autopilotResult)
+            return null;
+        const isNamedDiagnostic = autopilotResult.message === 'workflow_descriptor_integrity_failed' ||
+            autopilotResult.message.startsWith('[AUTOPILOT NAMED WORKFLOW UNSUPPORTED]');
+        if (!autopilotResult.shouldBlock && !isNamedDiagnostic)
             return null;
         return {
-            shouldBlock: true,
+            shouldBlock: autopilotResult.shouldBlock,
             message: autopilotResult.message,
             mode: 'autopilot',
             metadata: {
@@ -1660,8 +2013,22 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
         // cancel/state_clear has made the registry empty.
         if (tombstonedWorkflowModes.has('ralph') || !isModeActive('ralph', workingDir, sessionId))
             return null;
-        return checkRalphLoop(sessionId, workingDir, cancelInProgress);
+        return checkRalphLoop(sessionId, workingDir, cancelInProgress, stopContext?.transcript_path ?? stopContext?.transcriptPath);
     };
+    if (cancelInProgress) {
+        // Requested-at-only signals may cancel Ralph, never autopilot.
+        // Recheck autopilot after signal consumption so an active replacement wins.
+        const autopilotResult = await runAutopilotPriority();
+        // Terminal named diagnostics are not enforceable autopilot targets and
+        // must not alter the established generic-cancellation result contract.
+        if (autopilotResult?.shouldBlock)
+            return autopilotResult;
+        return {
+            shouldBlock: false,
+            message: '',
+            mode: 'none',
+        };
+    }
     if (autopilotPriorityFirst) {
         const autopilotResult = await runAutopilotPriority();
         if (autopilotResult)
@@ -1705,14 +2072,7 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
             return teamResult;
         }
     }
-    // Priority 2: Ultrawork Mode (performance mode with persistence)
-    if (!tombstonedWorkflowModes.has('ultrawork') && isModeActive('ultrawork', workingDir, sessionId)) {
-        const ultraworkResult = await checkUltrawork(sessionId, workingDir, hasIncompleteTodos, cancelInProgress);
-        if (ultraworkResult) {
-            return ultraworkResult;
-        }
-    }
-    // Priority 3: Skill Active State (issue #1033)
+    // Priority 2: Skill Active State (issue #1033)
     // Skills like code-review, plan, tdd, etc. write skill-active-state.json
     // when invoked via the Skill tool. This prevents premature stops mid-skill.
     try {
@@ -1722,7 +2082,7 @@ export async function checkPersistentModes(sessionId, directory, stopContext // 
             return {
                 shouldBlock: true,
                 message: skillResult.message,
-                mode: 'ultrawork', // Reuse ultrawork mode type for compatibility
+                mode: 'skill-active',
                 metadata: {
                     phase: `skill:${skillResult.skillName || 'unknown'}`,
                 }
@@ -1750,4 +2110,3 @@ export function createHookOutput(result) {
         message: result.message || undefined
     };
 }
-//# sourceMappingURL=index.js.map

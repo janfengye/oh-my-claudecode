@@ -20,7 +20,7 @@ const ENV_KEYS = [
   'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 ];
 
-let savedEnv: Record<string, string | undefined> = {};
+const savedEnv: Record<string, string | undefined> = {};
 
 beforeAll(() => {
   for (const key of ENV_KEYS) {
@@ -90,6 +90,108 @@ describe('stage-router resolveRoleAssignment', () => {
       expect(out.agent).toBe('codeReviewer');
     });
 
+    it('respects provider=grok and resolves to empty model (no Claude fallthrough) when omitted', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { 'code-reviewer': { provider: 'grok' } } },
+      };
+      const out = resolveRoleAssignment('code-reviewer', cfg);
+      expect(out.provider).toBe('grok');
+      // grok has no builtin default model and none configured → resolves to ''
+      // (NOT a Claude tier model id).
+      expect(out.model).toBe('');
+      expect(out.model).not.toBe(CLAUDE_FAMILY_DEFAULTS.OPUS);
+      expect(out.agent).toBe('codeReviewer');
+    });
+
+    it('respects provider=grok with explicit model passthrough', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { critic: { provider: 'grok', model: 'grok-4-fast' } } },
+      };
+      const out = resolveRoleAssignment('critic', cfg);
+      expect(out.provider).toBe('grok');
+      expect(out.model).toBe('grok-4-fast');
+      expect(out.agent).toBe('critic');
+    });
+
+    it('respects provider=cursor and resolves to empty model (cursor-agent owns model selection)', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { executor: { provider: 'cursor' } } },
+      };
+      const out = resolveRoleAssignment('executor', cfg);
+      expect(out.provider).toBe('cursor');
+      expect(out.model).toBe('');
+      expect(out.model).not.toBe(CLAUDE_FAMILY_DEFAULTS.OPUS);
+      expect(out.agent).toBe('executor');
+    });
+
+
+    it('accepts provider=cursor for reviewer/verdict roles (issue #3880)', () => {
+      // Cursor reviewers emit the verdict-file contract like every other
+      // non-Claude provider, so the role gate that used to throw here is gone.
+      for (const role of ['code-reviewer', 'critic', 'security-reviewer', 'test-engineer'] as const) {
+        const cfg: PluginConfig = {
+          team: { roleRouting: { [role]: { provider: 'cursor' } } },
+        };
+        expect(resolveRoleAssignment(role, cfg).provider).toBe('cursor');
+      }
+    });
+
+    it('grok resolves configured externalModels.defaults.grokModel when model omitted', () => {
+      const cfg: PluginConfig = {
+        externalModels: { defaults: { grokModel: 'grok-code-fast-1' } },
+        team: { roleRouting: { 'code-reviewer': { provider: 'grok' } } },
+      };
+      const out = resolveRoleAssignment('code-reviewer', cfg);
+      expect(out.provider).toBe('grok');
+      expect(out.model).toBe('grok-code-fast-1');
+    });
+
+    it('cursor resolves configured externalModels.defaults.cursorModel when model omitted', () => {
+      const cfg: PluginConfig = {
+        externalModels: { defaults: { cursorModel: 'cursor-grok-4.6-high' } },
+        team: { roleRouting: { 'code-reviewer': { provider: 'cursor' } } },
+      };
+      const out = resolveRoleAssignment('code-reviewer', cfg);
+      expect(out.provider).toBe('cursor');
+      expect(out.model).toBe('cursor-grok-4.6-high');
+    });
+
+    it('tier name on cursor provider falls back to configured cursorModel', () => {
+      // Previously a tier resolved to '' with no diagnostic, so a user asking
+      // for HIGH silently got whatever cursor-agent defaults to.
+      const cfg: PluginConfig = {
+        externalModels: { defaults: { cursorModel: 'cursor-grok-4.6-high' } },
+        team: { roleRouting: { executor: { provider: 'cursor', model: 'HIGH' } } },
+      };
+      expect(resolveRoleAssignment('executor', cfg).model).toBe('cursor-grok-4.6-high');
+    });
+
+    it('explicit cursor model id outranks the configured default', () => {
+      const cfg: PluginConfig = {
+        externalModels: { defaults: { cursorModel: 'composer-2.5' } },
+        team: { roleRouting: { executor: { provider: 'cursor', model: 'cursor-grok-4.6-xhigh' } } },
+      };
+      expect(resolveRoleAssignment('executor', cfg).model).toBe('cursor-grok-4.6-xhigh');
+    });
+
+    it('unconfigured cursor stays empty so cursor-agent picks its own model', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { executor: { provider: 'cursor' } } },
+      };
+      expect(resolveRoleAssignment('executor', cfg).model).toBe('');
+    });
+
+    it('tier name on grok provider falls back to provider default (tiers are claude-centric)', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { executor: { provider: 'grok', model: 'HIGH' } } },
+      };
+      const out = resolveRoleAssignment('executor', cfg);
+      expect(out.provider).toBe('grok');
+      // tier names are claude-centric → grok ignores them and uses its (empty) default
+      expect(out.model).toBe('');
+      expect(out.model).not.toBe(CLAUDE_FAMILY_DEFAULTS.OPUS);
+    });
+
     it('resolves tier name (HIGH) into Claude opus model for claude provider', () => {
       const cfg: PluginConfig = {
         team: { roleRouting: { executor: { provider: 'claude', model: 'HIGH' } } },
@@ -123,6 +225,31 @@ describe('stage-router resolveRoleAssignment', () => {
       };
       const out = resolveRoleAssignment('critic', cfg);
       expect(out.model).toBe('claude-opus-custom-id');
+    });
+
+    it('resolves reasoningEffort from spec', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { executor: { provider: 'claude', reasoningEffort: 'high' } } },
+      };
+      const out = resolveRoleAssignment('executor', cfg);
+      expect(out.reasoningEffort).toBe('high');
+    });
+
+    it('resolves reasoningEffort for external providers', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { critic: { provider: 'codex', reasoningEffort: 'ultra' } } },
+      };
+      const out = resolveRoleAssignment('critic', cfg);
+      expect(out.reasoningEffort).toBe('ultra');
+      expect(out.provider).toBe('codex');
+    });
+
+    it('does not include reasoningEffort when not specified', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { executor: { provider: 'claude' } } },
+      };
+      const out = resolveRoleAssignment('executor', cfg);
+      expect(out.reasoningEffort).toBeUndefined();
     });
   });
 

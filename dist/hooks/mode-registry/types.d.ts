@@ -3,7 +3,7 @@
  *
  * Defines the supported execution modes and their state file locations.
  */
-export type ExecutionMode = 'autopilot' | 'autoresearch' | 'team' | 'ralph' | 'ultrawork' | 'ultraqa' | 'deep-interview' | 'self-improve';
+export type ExecutionMode = 'autopilot' | 'autoresearch' | 'team' | 'ralph' | 'deep-interview' | 'self-improve';
 export interface ModeConfig {
     /** Display name for the mode */
     name: string;
@@ -28,4 +28,3 @@ export interface CanStartResult {
     blockedBy?: ExecutionMode;
     message?: string;
 }
-//# sourceMappingURL=types.d.ts.map

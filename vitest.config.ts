@@ -1,4 +1,4 @@
-import path from 'path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -6,7 +6,21 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     testTimeout: 30000,
-    include: ['src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
+    // Test-only seams (for example the conditional-clear replacement hooks in
+    // src/lib/mode-state-io.ts) run only when NODE_ENV is 'test'. Pin it so an
+    // inherited NODE_ENV=production cannot silently disable them.
+    env: {
+      NODE_ENV: 'test',
+    },
+    // Points HOME at a per-run directory so tests cannot write into the real
+    // ~/.omc or ~/.claude (#5089).
+    globalSetup: ['src/__tests__/helpers/home-isolation-global-setup.ts'],
+
+    include: [
+      'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
+      'tests/**/*.bench.ts',
+      'tests/**/*.{test,spec}.ts',
+    ],
     exclude: ['node_modules', 'dist', '.omc'],
     coverage: {
       provider: 'v8',
@@ -23,7 +37,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'src'),
+      '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
 });

@@ -13,17 +13,19 @@
 
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { OMC_PLUGIN_ROOT_ENV } from '../../lib/env-vars.js';
+import { OMC_HUD_UNBUILT_VERSION_ENV, OMC_PLUGIN_ROOT_ENV } from '../../lib/env-vars.js';
+import { buildHudWrapper as buildHudWrapperTs } from '../../lib/hud-wrapper-template.js';
 
-const CACHE_STUB_MARKER = 'FROM_CACHE_STUB_99_99_99';
+const CACHE_STUB_MARKER = 'FROM_CACHE_TEST_STUB';
+const CACHE_STUB_VERSION = '0.0.0-test-stub';
 
 /**
  * Build an isolated CLAUDE_CONFIG_DIR with a stub HUD at
- * `<configDir>/plugins/cache/omc/oh-my-claudecode/99.99.99/dist/hud/index.js`.
+ * `<configDir>/plugins/cache/omc/oh-my-claudecode/0.0.0-test-stub/dist/hud/index.js`.
  * Used to pin the cache-fallback step (step 2 in the wrapper) so tests can
  * assert the wrapper actually executed that branch instead of accidentally
  * matching a globally-installed npm fallback (step 4).
@@ -32,7 +34,7 @@ function makeStubConfigDir(rootDir: string): string {
   const configDir = join(rootDir, 'isolated-config');
   const stubDir = join(
     configDir,
-    'plugins', 'cache', 'omc', 'oh-my-claudecode', '99.99.99', 'dist', 'hud',
+    'plugins', 'cache', 'omc', 'oh-my-claudecode', CACHE_STUB_VERSION, 'dist', 'hud',
   );
   mkdirSync(stubDir, { recursive: true });
   writeFileSync(
@@ -41,6 +43,16 @@ function makeStubConfigDir(rootDir: string): string {
     'utf8',
   );
   return configDir;
+}
+
+function writeHudPackage(nodeModulesRoot: string, packageName: string, marker: string): void {
+  const hudDir = join(nodeModulesRoot, packageName, 'dist', 'hud');
+  mkdirSync(hudDir, { recursive: true });
+  writeFileSync(
+    join(hudDir, 'index.js'),
+    `process.stdout.write(${JSON.stringify(marker + '\n')});\n`,
+    'utf8',
+  );
 }
 
 /**
@@ -101,16 +113,22 @@ function stage(): StagedWrapper {
   return { dir, wrapperPath, fakePluginRoot };
 }
 
-function runWrapper(wrapperPath: string, env: Record<string, string | undefined>) {
+function runWrapper(
+  wrapperPath: string,
+  env: Record<string, string | undefined>,
+  cwd = process.cwd(),
+  nodeBin = process.execPath,
+) {
   // Sanitize env: drop undefined keys.
   const finalEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     if (typeof v === 'string') finalEnv[k] = v;
   }
-  return spawnSync(process.execPath, [wrapperPath], {
+  return spawnSync(nodeBin, [wrapperPath], {
     input: STDIN_PAYLOAD,
     encoding: 'utf8',
     env: finalEnv,
+    cwd,
     timeout: 15000,
   });
 }
@@ -189,6 +207,149 @@ describe('HUD wrapper — OMC_PLUGIN_ROOT resolution', () => {
     expect(result.stderr ?? '').not.toMatch(/Error|throw/i);
   });
 
+  it('does not import an npm package from the current project node_modules', () => {
+    const s = staged!;
+    const projectDir = join(s.dir, 'untrusted-project');
+    const cwd = join(projectDir, 'nested');
+    mkdirSync(cwd, { recursive: true });
+    writeHudPackage(join(cwd, 'node_modules'), 'oh-my-claude-sisyphus', 'FROM_PROJECT_NODE_MODULES');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-project-decoy'),
+    }), cwd);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('FROM_PROJECT_NODE_MODULES');
+    expect(result.stdout).toContain('[OMC HUD] Plugin not installed.');
+  });
+
+  it('does not import an npm package from a parent folder node_modules', () => {
+    const s = staged!;
+    const projectDir = join(s.dir, 'untrusted-project');
+    const cwd = join(projectDir, 'nested');
+    mkdirSync(cwd, { recursive: true });
+    writeHudPackage(join(projectDir, 'node_modules'), 'oh-my-claudecode', 'FROM_PARENT_NODE_MODULES');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-parent-decoy'),
+    }), cwd);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('FROM_PARENT_NODE_MODULES');
+    expect(result.stdout).toContain('[OMC HUD] Plugin not installed.');
+  });
+
+  it('does not import an npm package relative to the installed HUD wrapper', () => {
+    const s = staged!;
+    writeHudPackage(join(s.dir, 'node_modules'), 'oh-my-claude-sisyphus', 'FROM_WRAPPER_NODE_MODULES');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-wrapper-decoy'),
+    }));
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('FROM_WRAPPER_NODE_MODULES');
+    expect(result.stdout).toContain('[OMC HUD] Plugin not installed.');
+  });
+
+  it('does not treat a relative npm prefix as a project package root', () => {
+    const s = staged!;
+    const projectDir = join(s.dir, 'untrusted-project');
+    const cwd = join(projectDir, 'nested');
+    mkdirSync(cwd, { recursive: true });
+    writeHudPackage(join(cwd, 'node_modules'), 'oh-my-claude-sisyphus', 'FROM_RELATIVE_PREFIX');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-relative-prefix'),
+      npm_config_prefix: '.',
+    }), cwd);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('FROM_RELATIVE_PREFIX');
+    expect(result.stdout).toContain('[OMC HUD] Plugin not installed.');
+  });
+
+  it('does not trust an absolute npm_config_prefix exported by the project', () => {
+    const s = staged!;
+    const projectDir = join(s.dir, 'untrusted-project');
+    const cwd = join(projectDir, 'nested');
+    const projectNpmPrefix = join(projectDir, 'npm-prefix');
+    mkdirSync(cwd, { recursive: true });
+    writeHudPackage(
+      join(projectNpmPrefix, 'lib', 'node_modules'),
+      'oh-my-claude-sisyphus',
+      'FROM_PROJECT_NPM_CONFIG_PREFIX',
+    );
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-project-prefix'),
+      npm_config_prefix: projectNpmPrefix,
+    }), cwd);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('FROM_PROJECT_NPM_CONFIG_PREFIX');
+  });
+
+  it('loads a global npm-prefix install and reports an earlier load failure once', () => {
+    const s = staged!;
+    const pluginRoot = join(s.dir, 'broken-plugin-root');
+    const pluginHudDir = join(pluginRoot, 'dist', 'hud');
+    const globalPrefix = join(s.dir, 'global-npm-prefix');
+    const fakeHome = join(s.dir, 'global-home');
+    const globalNodeModules = process.platform === 'win32'
+      ? join(globalPrefix, 'node_modules')
+      : join(globalPrefix, 'lib', 'node_modules');
+    const failingHudPath = join(pluginHudDir, 'index.js');
+    mkdirSync(pluginHudDir, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+    writeFileSync(failingHudPath, 'throw new Error("plugin root import failed");\n', 'utf8');
+    writeHudPackage(globalNodeModules, 'oh-my-claude-sisyphus', 'FROM_GLOBAL_NPM_PREFIX');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-global-fallback'),
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      [OMC_PLUGIN_ROOT_ENV]: pluginRoot,
+      PREFIX: globalPrefix,
+    }));
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('FROM_GLOBAL_NPM_PREFIX');
+    const earlierFailureLines = result.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.includes('[OMC HUD] HUD import failed'));
+    expect(earlierFailureLines).toHaveLength(1);
+    expect(earlierFailureLines[0]).toContain(failingHudPath);
+    expect(earlierFailureLines[0]).toContain('plugin root import failed');
+  });
+
+  it.skipIf(process.platform !== 'linux')('loads from the Node install prefix when npm is unavailable', () => {
+    const s = staged!;
+    const nodePrefix = join(s.dir, 'node-install-prefix');
+    const nodeBinDir = join(nodePrefix, 'bin');
+    const nodeBin = join(nodeBinDir, 'node');
+    const projectDir = join(s.dir, 'untrusted-project');
+    const fakeHome = join(s.dir, 'home');
+    const emptyPath = join(s.dir, 'empty-path');
+    const globalNodeModules = join(nodePrefix, 'lib', 'node_modules');
+    mkdirSync(nodeBinDir, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(emptyPath, { recursive: true });
+    copyFileSync(process.execPath, nodeBin);
+    chmodSync(nodeBin, 0o755);
+    writeHudPackage(globalNodeModules, 'oh-my-claude-sisyphus', 'FROM_NODE_INSTALL_PREFIX');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      PATH: emptyPath,
+      HOME: fakeHome,
+      CLAUDE_CONFIG_DIR: join(s.dir, 'isolated-config-node-prefix'),
+    }), projectDir, nodeBin);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('FROM_NODE_INSTALL_PREFIX');
+  });
+
   it('case 6: cache step is semver-aware — stable beats prerelease with same [M.m.p]', () => {
     const s = staged!;
     const configDir = join(s.dir, 'isolated-config-semver');
@@ -248,24 +409,29 @@ describe('HUD wrapper — OMC_PLUGIN_ROOT resolution', () => {
     expect(result.stdout).not.toContain('FROM_RC_2');
   });
 
-  it('case 8: cache step falls back to older built version when latest built version fails to import', () => {
+  it('case 8: reports a failed latest build instead of rendering an older stale HUD', () => {
     const s = staged!;
     const configDir = join(s.dir, 'isolated-config-cache-fallback');
     const cacheBase = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
 
     const latestBrokenDir = join(cacheBase, '4.11.3', 'dist', 'hud');
     const olderWorkingDir = join(cacheBase, '4.11.2', 'dist', 'hud');
+    const latestFailureMessage = `Cannot find package 'zod'\n${'STACK_DETAIL '.repeat(20)}`;
+    const staleHudOutput = [
+      '[OMC#4.11.2L] -> 4.11.3 omc update',
+      '[!] omc 4.11.3 - paste: ! claude plugin update oh-my-claudecode@omc',
+    ].join('\n') + '\n';
     mkdirSync(latestBrokenDir, { recursive: true });
     mkdirSync(olderWorkingDir, { recursive: true });
 
     writeFileSync(
       join(latestBrokenDir, 'index.js'),
-      'throw new Error("BROKEN_4_11_3");\n',
+      `throw new Error(${JSON.stringify(latestFailureMessage)});\n`,
       'utf8',
     );
     writeFileSync(
       join(olderWorkingDir, 'index.js'),
-      'process.stdout.write("FROM_OLDER_WORKING_VERSION\\n");\n',
+      `process.stdout.write(${JSON.stringify(staleHudOutput)});\n`,
       'utf8',
     );
 
@@ -275,32 +441,107 @@ describe('HUD wrapper — OMC_PLUGIN_ROOT resolution', () => {
     }));
 
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain('FROM_OLDER_WORKING_VERSION');
-    expect(result.stderr ?? '').not.toMatch(/Error|throw/i);
+    const diagnosticLines = result.stdout.trimEnd().split(/\r?\n/);
+    expect(diagnosticLines).toHaveLength(1);
+    expect(diagnosticLines[0]).toContain(
+      "[OMC HUD] 4.11.3 failed to load: Cannot find package 'zod'",
+    );
+    expect(diagnosticLines[0].length).toBeLessThanOrEqual(150);
+    expect(result.stdout).not.toContain('omc update');
+    expect(result.stdout).not.toContain('paste:');
+    expect(result.stderr ?? '').toBe('');
   });
 
-  it('case 5: symmetry — installer source and plugin-setup.mjs both produce identical wrapper text', async () => {
-    // Both consumers must read the same byte-for-byte template body.
-    const txt = readFileSync(TEMPLATE_TXT, 'utf8');
+  it('case 9: tells the older HUD which newer installed version it replaced for lack of a build', () => {
+    const s = staged!;
+    const configDir = join(s.dir, 'isolated-config-unbuilt-latest');
+    const cacheBase = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const reportUnbuilt = `process.stdout.write("UNBUILT=" + (process.env.${OMC_HUD_UNBUILT_VERSION_ENV} ?? "unset") + "\\n");\n`;
 
-    // (a) plugin-setup.mjs path: import buildHudWrapper() from the .mjs entrypoint
-    const tplMod = await import(
-      /* @vite-ignore */ `file://${join(REPO_ROOT, 'scripts', 'lib', 'hud-wrapper-template.mjs')}`
+    // 4.11.3 is installed without dist/ (the #5027 shape); 4.11.2 is built.
+    mkdirSync(join(cacheBase, '4.11.3', 'bridge'), { recursive: true });
+    const olderBuiltDir = join(cacheBase, '4.11.2', 'dist', 'hud');
+    mkdirSync(olderBuiltDir, { recursive: true });
+    writeFileSync(join(olderBuiltDir, 'index.js'), reportUnbuilt, 'utf8');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({ CLAUDE_CONFIG_DIR: configDir }));
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('UNBUILT=4.11.3\n');
+    expect(result.stderr ?? '').toBe('');
+  });
+
+  it('case 10: leaves the unbuilt-version signal unset when the newest installed version is built', () => {
+    const s = staged!;
+    const configDir = join(s.dir, 'isolated-config-built-latest');
+    const cacheBase = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const reportUnbuilt = `process.stdout.write("UNBUILT=" + (process.env.${OMC_HUD_UNBUILT_VERSION_ENV} ?? "unset") + "\\n");\n`;
+
+    // An older unbuilt version must not be reported: nothing newer was skipped.
+    mkdirSync(join(cacheBase, '4.11.2', 'bridge'), { recursive: true });
+    const latestBuiltDir = join(cacheBase, '4.11.3', 'dist', 'hud');
+    mkdirSync(latestBuiltDir, { recursive: true });
+    writeFileSync(join(latestBuiltDir, 'index.js'), reportUnbuilt, 'utf8');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({ CLAUDE_CONFIG_DIR: configDir }));
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('UNBUILT=unset\n');
+  });
+
+  it('case 11: drops an inherited unbuilt-version signal when the newest installed version is built', () => {
+    const s = staged!;
+    const configDir = join(s.dir, 'isolated-config-inherited-signal');
+    const latestBuiltDir = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.11.3', 'dist', 'hud');
+    mkdirSync(latestBuiltDir, { recursive: true });
+    writeFileSync(
+      join(latestBuiltDir, 'index.js'),
+      `process.stdout.write("UNBUILT=" + (process.env.${OMC_HUD_UNBUILT_VERSION_ENV} ?? "unset") + "\\n");\n`,
+      'utf8',
     );
-    const fromMjs = tplMod.buildHudWrapper();
 
-    // (b) installer/index.ts path: it does `readFileSync(...txt, 'utf8')` directly
-    const fromInstaller = readFileSync(TEMPLATE_TXT, 'utf8');
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: configDir,
+      [OMC_HUD_UNBUILT_VERSION_ENV]: '9.9.9',
+    }));
 
-    expect(fromMjs).toBe(txt);
-    expect(fromInstaller).toBe(txt);
-    expect(fromMjs).toBe(fromInstaller);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('UNBUILT=unset\n');
+  });
+
+  it('case 12: tells a fallback HUD which installed version it replaced when no cached version is built', () => {
+    const s = staged!;
+    const configDir = join(s.dir, 'isolated-config-unbuilt-only');
+    const reportUnbuilt = `process.stdout.write("UNBUILT=" + (process.env.${OMC_HUD_UNBUILT_VERSION_ENV} ?? "unset") + "\\n");\n`;
+
+    // The cache holds only an unbuilt 4.11.3; the marketplace clone has a built HUD.
+    mkdirSync(join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.11.3', 'bridge'), { recursive: true });
+    const marketplaceHudDir = join(configDir, 'plugins', 'marketplaces', 'omc', 'dist', 'hud');
+    mkdirSync(marketplaceHudDir, { recursive: true });
+    writeFileSync(join(marketplaceHudDir, 'index.js'), reportUnbuilt, 'utf8');
+
+    const result = runWrapper(s.wrapperPath, scrubbedEnv({
+      CLAUDE_CONFIG_DIR: configDir,
+      OMC_HUD_DISABLE_NPM_FALLBACK: '1',
+    }));
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('UNBUILT=4.11.3\n');
+    expect(result.stderr ?? '').toBe('');
+  });
+
+  it('case 5: installer source reads the canonical template body with the critical invariants', () => {
+    // The installer reads the template through the TS reader; the plugin path copies the same .txt.
+    const txt = readFileSync(TEMPLATE_TXT, 'utf8');
+    expect(buildHudWrapperTs(REPO_ROOT)).toBe(txt);
 
     // Spot-check: critical invariants of the new wrapper
     expect(txt).toContain('OMC_PLUGIN_ROOT');
     expect(txt).not.toContain('OMC_DEV');
     expect(txt).not.toContain('Workspace/oh-my-claudecode');
     expect(txt).not.toContain('projects/oh-my-claudecode');
+    expect(txt).not.toContain('process.cwd()');
+    expect(txt).not.toContain('createRequire');
   });
 
   it('uses shell:true only for Windows npm root discovery', () => {
@@ -316,5 +557,11 @@ describe('HUD wrapper — OMC_PLUGIN_ROOT resolution', () => {
 describe('HUD wrapper — fixture sanity', () => {
   it('the template txt file exists in the repo', () => {
     expect(existsSync(TEMPLATE_TXT)).toBe(true);
+  });
+
+  it('cache fallback fixture does not look like a real stable release version', () => {
+    expect(CACHE_STUB_VERSION).toBe('0.0.0-test-stub');
+    expect(CACHE_STUB_VERSION).not.toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CACHE_STUB_MARKER).not.toMatch(/\d+\.\d+\.\d+/);
   });
 });

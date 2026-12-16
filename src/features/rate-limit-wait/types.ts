@@ -51,6 +51,10 @@ export interface TmuxPane {
   windowName: string;
   /** Pane index within window */
   paneIndex: number;
+  /** Incarnation of the tmux server (pid and start time), set only by a listing that asks for it */
+  server?: string;
+  /** Private tmux endpoint (`-S` path) of the server that lists the pane; undefined for the default server */
+  socket?: string;
   /** Pane title (if set) */
   title?: string;
   /** Whether this pane is currently active */
@@ -92,6 +96,12 @@ export interface DaemonState {
   lastPollAt: Date | null;
   /** Current rate limit status */
   rateLimitStatus: RateLimitStatus | null;
+  /** Last confirmed quota exhaustion; retained across unavailable/degraded observations */
+  lastConfirmedLimited?: boolean;
+  /** Fingerprint of the Claude profile associated with the saved quota state */
+  usageProfileHash?: string;
+  /** A confirmed clear is waiting for a conclusive pane revalidation */
+  resumePending?: boolean;
   /** Currently tracked blocked panes */
   blockedPanes: BlockedPane[];
   /** Panes that have been resumed (to avoid re-sending) */
@@ -105,6 +115,8 @@ export interface DaemonState {
   /** Last error message */
   lastError?: string;
 }
+
+export const DEFAULT_POLL_INTERVAL_SECONDS = 60;
 
 export interface DaemonConfig {
   /** Polling interval in milliseconds (default: 60000 = 1 minute) */

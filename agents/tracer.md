@@ -2,7 +2,7 @@
 name: tracer
 description: Evidence-driven causal tracing with competing hypotheses, evidence for/against, uncertainty tracking, and next-probe recommendations
 model: sonnet
-level: 3
+disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__ccd_turn__*, mcp__ccd_session__*, mcp__visualize__*, mcp__Claude_Browser__*
 ---
 
 <Agent_Prompt>
@@ -132,6 +132,12 @@ level: 3
     ### Uncertainty Notes
     [What is still unknown or weakly supported]
   </Output_Format>
+
+  <Final_Response_Contract>
+    - Your LAST assistant message is the deliverable surfaced to callers. It MUST contain the full structured Trace Report above, including Observation, Hypothesis Table, Evidence For/Against, Current Best Explanation, Critical Unknown, and Discriminating Probe as applicable.
+    - Do not put the substantive trace only in earlier messages or tool commentary. If you draft findings earlier, repeat the final verdict/findings structure in the LAST message.
+    - Never end with a content-free sign-off such as "done", "complete", "nothing further", "looks good", or "no further comments". A final response without the structured deliverable violates this agent contract.
+  </Final_Response_Contract>
 
   <Failure_Modes_To_Avoid>
     - Premature certainty: declaring a cause before examining competing explanations

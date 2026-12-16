@@ -2,6 +2,8 @@
 
 > OMC provides MCP tools for state management, code intelligence, and data analysis.
 
+The standalone MCP server exposes its tools by default, with one more when `OMC_TASK_LIST=1` is set. Groups named in `OMC_DISABLE_TOOLS` are hidden; see [Disabling Tool Groups](#disabling-tool-groups).
+
 Unlike skills that users invoke directly, tools are used internally by agents during task execution.
 
 ## Tool Categories
@@ -15,14 +17,17 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Session Search](#session-search) — Search previous session history
 - [Trace](#trace) — Agent flow trace analysis
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
+- [Wiki](#wiki) — Persistent project knowledge pages
+- [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
 
 ## State
 
-State tools manage the state of OMC execution modes (autopilot, ralph, ultrawork, etc.). Each mode records its current progress, active status, and configuration in state files.
+State tools manage the state of OMC execution modes (autopilot, ralph, team, ultragoal, and related workflows). Legacy/retired mode state such as `ultrawork` may remain only for cleanup and diagnostics; it is not invocable. Each mode records its current progress, active status, and configuration in state files.
 
 ### Storage Path
 
@@ -31,10 +36,14 @@ State tools manage the state of OMC execution modes (autopilot, ralph, ultrawork
 ├── sessions/{sessionId}/     # Session-scoped state
 │   ├── autopilot-state.json
 │   ├── ralph-state.json
-│   └── ultrawork-state.json
+│   ├── team-state.json
+│   ├── ultragoal-state.json
+│   └── ultrawork-state.json  # legacy/retired cleanup state; never invoke
 ├── autopilot-state.json      # Legacy fallback
 ├── ralph-state.json
-└── ultrawork-state.json
+├── team-state.json
+├── ultragoal-state.json
+└── ultrawork-state.json      # legacy/retired fallback state; never invoke
 ```
 
 When a session ID is provided, the session-scoped path is used; otherwise the legacy path is used as a fallback.
@@ -95,6 +104,14 @@ state_get_status(session_id="abc123")
 ```
 
 Includes the active mode name and whether dependent modes exist.
+
+#### `state_migrate_non_git`
+
+Copies session-owned JSON state from a legacy non-git `.omc` root into the canonical non-git state root. Source files are neither overwritten nor deleted.
+
+```
+state_migrate_non_git(session_id="abc123", workingDirectory="/path/to/project")
+```
 
 ### Environment Variables
 
@@ -441,7 +458,7 @@ lsp_servers()
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_LSP_TIMEOUT_MS` | `15000` | LSP request timeout in ms. Increase for large repos or slow servers. |
+| `OMC_LSP_TIMEOUT_MS` | `15000` | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow servers. |
 
 ### Troubleshooting
 
@@ -546,40 +563,28 @@ TypeScript, JavaScript, TSX, JSX, Python, Go, Rust, Java, C, C++, C#, Ruby, Swif
 
 ## Python REPL
 
-Python REPL is a Python execution environment where state persists across calls within a session. Used for data analysis, statistical computation, visualization, and prototyping.
+Python REPL is a sandboxed Python execution environment where state persists across calls within a session. Used for in-memory data analysis, statistical computation, and prototyping.
 
 ### Tool
 
 #### `python_repl`
 
-Executes Python code and returns the result.
+Executes Python code and returns the result. Execution is sandboxed: imports, file I/O, and dynamic code execution are blocked, so code must be self-contained using built-in functions and persistent variables.
 
 ```
-python_repl(code="import json; data = json.loads('{\"key\": \"value\"}'); print(data)")
+python_repl(code="data = [3, 1, 2]; print(sorted(data))")
 ```
 
 ### Features
 
-**Persistent state:** Variables, functions, and imports defined in one call remain available in subsequent calls.
+**Persistent state:** Variables and functions defined in one call remain available in subsequent calls.
 
 ```python
 # First call
-python_repl(code="import pandas as pd; df = pd.read_csv('data.csv')")
+python_repl(code="data = [3, 1, 4, 1, 5, 9, 2, 6]")
 
-# Second call (df is still available)
-python_repl(code="print(df.describe())")
-```
-
-**Data analysis:**
-
-```python
-python_repl(code="""
-import json
-with open('.omc/research/session-1/state.json') as f:
-    state = json.load(f)
-print(f"Stages: {len(state['stages'])}")
-print(f"Status: {state['status']}")
-""")
+# Second call (data is still available)
+python_repl(code="print(sum(data) / len(data))")
 ```
 
 **Computation and transformation:**
@@ -594,21 +599,14 @@ print(f"Estimated cost: ${cost:.4f}")
 """)
 ```
 
-**File processing:**
+**In-memory analysis:**
 
 ```python
 python_repl(code="""
-import os
-
-# Project file statistics
-extensions = {}
-for root, dirs, files in os.walk('src'):
-    for f in files:
-        ext = os.path.splitext(f)[1]
-        extensions[ext] = extensions.get(ext, 0) + 1
-
-for ext, count in sorted(extensions.items(), key=lambda x: -x[1]):
-    print(f"{ext}: {count} files")
+prices = [102.5, 98.3, 101.2, 99.8, 103.1]
+print(f"Mean: {sum(prices) / len(prices):.2f}")
+print(f"Max: {max(prices)}")
+print(f"Min: {min(prices)}")
 """)
 ```
 
@@ -616,10 +614,8 @@ for ext, count in sorted(extensions.items(), key=lambda x: -x[1]):
 
 | Use Case | Description |
 |----------|-------------|
-| Data analysis | Analyze CSV/JSON files, compute statistics |
+| In-memory data analysis | Compute statistics on data constructed in code |
 | Prototyping | Validate algorithms, test logic |
-| File processing | File transformation, batch processing |
-| Visualization | Generate charts with matplotlib or plotly |
 | Computation | Math calculations, cost estimation |
 
 ### Integration with scientist Agent
@@ -643,6 +639,10 @@ session_search(query="authentication refactor")
 ```
 
 Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON.
+
+### Related CLI: `omc session friction report`
+
+Use `omc session friction report --since 24h` for a local-only context-bloat and operator-friction report. The report summarizes metadata from local transcript/session/replay artifacts with counts, sizes, timestamps, and signal codes, and avoids raw prompt/session content by default. Use `--json` for local dashboards or audit scripts.
 
 ---
 
@@ -673,6 +673,8 @@ trace_summary()
 ## Shared Memory
 
 Cross-agent shared memory for team coordination. Enables agents to share data across team boundaries during coordinated workflows.
+
+The tools are registered only when `agents.sharedMemory.enabled` is not `false` in the OMC config file (`$CLAUDE_CONFIG_DIR/.omc-config.json`, or `~/.claude/.omc-config.json` when unset). The default is `true`. The setting is read when the MCP server starts.
 
 ### Tools
 
@@ -714,6 +716,87 @@ Removes all entries from shared memory.
 
 ```
 shared_memory_cleanup()
+```
+
+---
+
+## Wiki
+
+Persistent project knowledge pages, stored in the project's `.omc/wiki/` directory.
+
+### Tools
+
+#### `wiki_ingest`
+
+Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references.
+
+```
+wiki_ingest(title="auth-architecture", content="JWT with refresh tokens", tags=["auth"], category="architecture")
+```
+
+#### `wiki_query`
+
+Searches all wiki pages by keywords and tags. Returns matching pages with snippets; it does not synthesize answers and uses no vector embeddings.
+
+```
+wiki_query(query="refresh tokens", limit=10)
+```
+
+#### `wiki_lint`
+
+Runs health checks: orphan pages, stale content, broken cross-references, oversized pages, and structural contradictions.
+
+```
+wiki_lint()
+```
+
+#### `wiki_add`
+
+Adds a single wiki page directly. Simpler than `wiki_ingest`; it does not merge.
+
+```
+wiki_add(title="deploy-checklist", content="1. Run migrations", category="reference")
+```
+
+#### `wiki_list`
+
+Lists all wiki pages with their summaries, from the auto-maintained index.
+
+```
+wiki_list()
+```
+
+#### `wiki_read`
+
+Reads one wiki page by filename, with or without the `.md` extension.
+
+```
+wiki_read(page="auth-architecture")
+```
+
+#### `wiki_delete`
+
+Deletes one wiki page by filename.
+
+```
+wiki_delete(page="deploy-checklist")
+```
+
+---
+
+## Task List
+
+Task list of a subagent. Registered only when `OMC_TASK_LIST=1` is set when the MCP server starts.
+
+### Tool
+
+#### `task_list`
+
+Sends the whole list as `items`, or changes it with `advance`, `done`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why.
+
+```
+task_list(items=[{"content": "Write tests", "status": "in_progress", "note": "Covering the parser edge cases"}])
+task_list(done=[1], advance=true)
 ```
 
 ---
@@ -779,3 +862,31 @@ deepinit_manifest(action="check")
 ```
 
 Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable incremental AGENTS.md regeneration instead of full re-scans.
+
+---
+
+## Disabling Tool Groups
+
+Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
+
+```bash
+export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
+```
+
+| Group | Tools hidden |
+|-------|--------------|
+| `lsp` | all `lsp_*` tools |
+| `ast` | `ast_grep_search`, `ast_grep_replace` |
+| `python` or `python-repl` | `python_repl` |
+| `state` | all `state_*` tools |
+| `notepad` | all `notepad_*` tools |
+| `memory` or `project-memory` | all `project_memory_*` tools |
+| `trace` | `trace_timeline`, `trace_summary`, `session_search` |
+| `skills` | `load_omc_skills_local`, `load_omc_skills_global`, `list_omc_skills` |
+| `shared-memory` | all `shared_memory_*` tools |
+| `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
+| `wiki` | all `wiki_*` tools |
+| `task-list` | `task_list` |
+| `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+
+The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.

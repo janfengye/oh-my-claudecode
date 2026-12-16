@@ -1,7 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { join, resolve } from 'path';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { join } from 'path';
 import { describe, expect, it } from 'vitest';
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import {
   extractPullRequestNumbers,
@@ -12,9 +12,85 @@ import {
   generateChangelog,
   generateReleaseBody,
   getLatestTag,
+  rewriteMigrationLinks,
+  stampUnreleasedMigrationHeadings,
 } from '../lib/release-generation.js';
 
 describe('release generation', () => {
+  it('stamps Unreleased MIGRATION headings and their anchors with the release version', () => {
+    const migration = [
+      '- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)',
+      '- [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)',
+      '## Unreleased: Team Instance Ownership',
+      '## Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)',
+      '## v4.x → v5.0: Workflow Retirement',
+    ].join('\n');
+
+    const stamped = stampUnreleasedMigrationHeadings(migration, '5.1.0');
+
+    expect(stamped.content).toBe([
+      '- [v5.1.0: Team Instance Ownership](#v510-team-instance-ownership)',
+      '- [v5.1.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#v510-glossary-file-rename-contextmd--glossarymd)',
+      '## v5.1.0: Team Instance Ownership',
+      '## v5.1.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)',
+      '## v4.x → v5.0: Workflow Retirement',
+    ].join('\n'));
+    expect(stamped.anchors).toEqual([
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+      { from: 'unreleased-glossary-file-rename-contextmd--glossarymd', to: 'v510-glossary-file-rename-contextmd--glossarymd' },
+    ]);
+  });
+
+  it('preserves literal replacement tokens in migration titles without duplicating the body', () => {
+    const title = "Using $& and $' in replacements";
+    const migration = `## Unreleased: ${title}\nMigration steps.`;
+
+    expect(stampUnreleasedMigrationHeadings(migration, '5.1.0').content)
+      .toBe(`## v5.1.0: ${title}\nMigration steps.`);
+  });
+
+  it('stamps a heading whose title is a prefix of another heading without touching the other', () => {
+    const migration = [
+      '- [Unreleased: Team Instance](#unreleased-team-instance)',
+      '- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)',
+      '',
+      '## Unreleased: Team Instance',
+      'Body mentions Unreleased: Team Instance in prose.',
+      '',
+      '## Unreleased: Team Instance Ownership',
+      'See [the first](#unreleased-team-instance) and [the second](#unreleased-team-instance-ownership).',
+    ].join('\n');
+
+    const stamped = stampUnreleasedMigrationHeadings(migration, '5.1.0');
+
+    expect(stamped.content).toBe([
+      '- [v5.1.0: Team Instance](#v510-team-instance)',
+      '- [v5.1.0: Team Instance Ownership](#v510-team-instance-ownership)',
+      '',
+      '## v5.1.0: Team Instance',
+      'Body mentions Unreleased: Team Instance in prose.',
+      '',
+      '## v5.1.0: Team Instance Ownership',
+      'See [the first](#v510-team-instance) and [the second](#v510-team-instance-ownership).',
+    ].join('\n'));
+    expect(stamped.anchors).toEqual([
+      { from: 'unreleased-team-instance', to: 'v510-team-instance' },
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+    ]);
+  });
+
+  it('rewrites MIGRATION.md links in another file to the stamped anchors, exact matches only', () => {
+    const anchors = [
+      { from: 'unreleased-team-instance', to: 'v510-team-instance' },
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+    ];
+    const reference = 'a [x](MIGRATION.md#unreleased-team-instance-ownership) b [y](MIGRATION.md#unreleased-team-instance) c [z](HOOKS.md#unreleased-team-instance)';
+
+    expect(rewriteMigrationLinks(reference, anchors)).toBe(
+      'a [x](MIGRATION.md#v510-team-instance-ownership) b [y](MIGRATION.md#v510-team-instance) c [z](HOOKS.md#unreleased-team-instance)',
+    );
+  });
+
   it('extracts a deduped PR set from squash and merge subjects', () => {
     const prNumbers = extractPullRequestNumbers([
       'feat(hud): add configurable call count icon format (#2151)',
@@ -89,6 +165,24 @@ describe('release generation', () => {
     expect(changelog).not.toContain('1+ PRs merged');
   });
 
+  it('preserves literal shell substitution characters in refs and excluded tags', () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'release-literal-tag-'));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, stdio: 'pipe' });
+    try {
+      git('init');
+      git('config', 'user.name', 'Test');
+      git('config', 'user.email', 'test@example.com');
+      git('commit', '--allow-empty', '-m', 'first');
+      git('tag', 'v1.0.0');
+      git('commit', '--allow-empty', '-m', 'second');
+      const tag = 'v$(echo)';
+      git('tag', tag);
+      expect(getLatestTag({ cwd: repoDir, ref: tag })).toBe(tag);
+      expect(getLatestTag({ cwd: repoDir, excludeTag: tag })).toBe('v1.0.0');
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 
   it('excludes the current release tag when resolving the previous tag', () => {
     const repoDir = mkdtempSync(join(tmpdir(), 'release-tag-test-'));
@@ -123,20 +217,14 @@ describe('release generation', () => {
       'v4.10.1',
     );
 
+    expect(body).toContain('The npm CLI and the Claude Code marketplace/plugin are separate install tracks');
+    expect(body).toContain('if you have both installed, update both');
+    expect(body).toContain('CLI-dependent skill paths such as `ask` and CLI-backed `team` require the `omc` CLI');
     expect(body).toContain('npm install -g oh-my-claude-sisyphus@4.10.2');
+    expect(body).toContain('/plugin marketplace update omc');
     expect(body).toContain('https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v4.10.1...v4.10.2');
     expect(body).toContain('@blue-int @DdangJin @Yeachan-Heo');
     expect(body.match(/## Contributors/g)).toHaveLength(1);
   });
 
-  it('configures the workflow to use one custom release body source with github auth', () => {
-    const workflow = readFileSync(
-      resolve(process.cwd(), '.github/workflows/release.yml'),
-      'utf-8',
-    );
-
-    expect(workflow).toContain('body_path: release-notes.md');
-    expect(workflow).toContain('GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}');
-    expect(workflow).not.toContain('generate_release_notes: true');
-  });
 });

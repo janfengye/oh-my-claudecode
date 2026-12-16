@@ -10,8 +10,7 @@
  * to avoid false positives and allowlist bloat.
  */
 
-import { describe, it, expect, afterEach, beforeAll } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { describe, it, expect, afterEach } from 'vitest';
 import { readFileSync, readdirSync, existsSync } from 'fs';
 import { dirname, join, relative } from 'path';
 import { fileURLToPath } from 'url';
@@ -155,7 +154,6 @@ describe('Contract 2: no unguarded $HOME/.claude in shell/script files', () => {
   const EXTENSIONS = ['.mjs', '.cjs', '.sh'];
   const CONFIG_DIR_HELPERS = new Set([
     'scripts/lib/config-dir.mjs',
-    'scripts/lib/config-dir.cjs',
     'scripts/lib/config-dir.sh',
   ]);
 
@@ -199,58 +197,63 @@ describe('Contract 2: no unguarded $HOME/.claude in shell/script files', () => {
   });
 });
 
-// ── Contract 2b: setup jq writes must not truncate user config ────────────────
+// ── Contract 2b: setup node writes must not truncate user config ─────────────
 // Issue #2957 — `jq ... > "$CONFIG_FILE"` opens/truncates the config before
 // command-not-found can fail when jq is missing. Setup docs/scripts must fail
-// before destination redirection and write through temp files.
+// before destination redirection and write through temp files (node is the
+// JSON tool now).
 
-describe('Contract 2b: setup jq writes are guarded against truncation', () => {
+describe('Contract 2b: setup node writes are guarded against truncation', () => {
   const SETUP_MUTATION_FILES = [
     join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '02-configure.md'),
     join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '03-integrations.md'),
     join(REPO_ROOT, 'scripts', 'setup-progress.sh'),
   ];
 
-  const directJqRedirectViolations: { file: string; command: string }[] = [];
+  const liveNodeWriteViolations: { file: string; command: string }[] = [];
   const missingPreflightViolations: string[] = [];
 
   for (const file of SETUP_MUTATION_FILES) {
     const content = readFileSync(file, 'utf-8');
     const rel = relPath(file);
 
-    if (content.includes('jq') && !/command -v jq/.test(content)) {
+    if (content.includes('node') && !/command -v node/.test(content)) {
       missingPreflightViolations.push(rel);
     }
 
     const logicalCommands = content.replace(/\\\r?\n/g, ' ');
-    const directRedirectPattern =
-      /(?:echo|printf|cat|jq)\b[^;\n]*\bjq\b[^;\n]*>\s*(?:"\$(?:\{)?(?:CONFIG_FILE|SETTINGS_FILE)(?:\})?"|\$\{(?:CONFIG_FILE|SETTINGS_FILE)\})/g;
+    // A node call that takes the live config/settings file as its first file argument must take
+    // a temp file second: the script writes the temp file, then mv replaces the live one.
+    // Redirects are not checked: the only redirect into these files is a heredoc in the branch
+    // where the file does not exist yet, so it cannot truncate user data.
+    const nodeLiveWritePattern =
+      /\bnode\b[^\n]*"\$\{?(?:CONFIG_FILE|SETTINGS_FILE)\}?"[ \t]+"(?!\$\{?(?:TEMP_FILE|tmp_file)\}?")/g;
 
-    for (const match of logicalCommands.matchAll(directRedirectPattern)) {
-      directJqRedirectViolations.push({
+    for (const match of logicalCommands.matchAll(nodeLiveWritePattern)) {
+      liveNodeWriteViolations.push({
         file: rel,
         command: match[0].trim(),
       });
     }
   }
 
-  it('preflights jq before setup files use it for JSON mutation', () => {
+  it('preflights node before setup files use it for JSON mutation', () => {
     if (missingPreflightViolations.length > 0) {
       expect.fail(
-        `Setup files use jq without a command -v jq preflight:\n` +
+        `Setup files use node without a command -v node preflight:\n` +
           missingPreflightViolations.map(file => `  ${file}`).join('\n')
       );
     }
   });
 
-  it('does not redirect jq output directly to live setup config/settings files', () => {
-    if (directJqRedirectViolations.length > 0) {
+  it('never passes node a live setup config/settings file as its write target', () => {
+    if (liveNodeWriteViolations.length > 0) {
       expect.fail(
-        `Found destructive jq redirects that can truncate live setup files:\n` +
-          directJqRedirectViolations
+        `Found node calls that write live setup files directly:\n` +
+          liveNodeWriteViolations
             .map(v => `  ${v.file}: ${v.command}`)
             .join('\n') +
-          `\n\nWrite jq output to a temp file and mv it into place only after jq succeeds.`
+          `\n\nWrite node output to a temp file and mv it into place only after node succeeds.`
       );
     }
   });
@@ -428,26 +431,17 @@ describe('Contract 5: no hardcoded ~/.claude in LLM-consumed artifacts', () => {
   });
 });
 
-// ── Contract 9: hooks/hooks.json commands use $CLAUDE_PLUGIN_ROOT, no absolute paths ──
+// ── Contract 9: hooks/hooks.json commands use ${CLAUDE_PLUGIN_ROOT}, no absolute paths ──
 // Issue #2348 — plugin hook delivery must be portable
 
 describe('Contract 9: hooks/hooks.json portability', () => {
   const HOOKS_JSON_PATH = join(REPO_ROOT, 'hooks', 'hooks.json');
 
-  // Other test suites (e.g. hud-marketplace-resolution) call plugin-setup.mjs which
-  // rewrites hooks/hooks.json with an absolute node binary path. When vitest runs test
-  // files in parallel workers, that mutation can arrive before Contract 9 reads the
-  // file. Restore to the committed state before this suite runs so the check is always
-  // against the canonical source, not a side-effected copy.
-  beforeAll(() => {
-    try {
-      execFileSync('git', ['checkout', '--', 'hooks/hooks.json'], { cwd: REPO_ROOT, stdio: 'pipe' });
-    } catch {
-      // Non-fatal: if git is unavailable or hooks.json is already clean, proceed anyway.
-    }
-  });
+  // This suite checks the current worktree source manifest directly. Do not
+  // restore hooks/hooks.json from git here: hook portability hotfixes intentionally
+  // change that source file, and a checkout would hide the working-tree contract.
 
-  it('all hook commands reference $CLAUDE_PLUGIN_ROOT', () => {
+  it('all hook commands reference ${CLAUDE_PLUGIN_ROOT}', () => {
     if (!existsSync(HOOKS_JSON_PATH)) return;
 
     const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8'));
@@ -457,7 +451,35 @@ describe('Contract 9: hooks/hooks.json portability', () => {
       for (const hookGroup of eventHooks as Array<{ hooks: Array<{ type: string; command: string }> }>) {
         for (const hook of hookGroup.hooks) {
           if (hook.type !== 'command') continue;
-          if (!hook.command.includes('$CLAUDE_PLUGIN_ROOT')) {
+          const text = [hook.command, ...((hook as { args?: string[] }).args ?? [])].join(' ');
+          if (!text.includes('${CLAUDE_PLUGIN_ROOT}')) {
+            violations.push({ event: eventType, command: text });
+          }
+        }
+      }
+    }
+
+    if (violations.length > 0) {
+      const details = violations.map(v => `  ${v.event}: ${v.command}`).join('\n');
+      expect.fail(
+        `Found hook commands not using \${CLAUDE_PLUGIN_ROOT}:\n${details}\n\n` +
+        `All plugin hook commands must reference \${CLAUDE_PLUGIN_ROOT} for portability.`
+      );
+    }
+  });
+
+
+  it('source hook commands do not hardcode /bin/sh so native Windows can spawn them', () => {
+    if (!existsSync(HOOKS_JSON_PATH)) return;
+
+    const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8'));
+    const violations: { event: string; command: string }[] = [];
+
+    for (const [eventType, eventHooks] of Object.entries(hooksJson.hooks || {})) {
+      for (const hookGroup of eventHooks as Array<{ hooks: Array<{ type: string; command: string }> }>) {
+        for (const hook of hookGroup.hooks) {
+          if (hook.type !== 'command') continue;
+          if (hook.command.includes('/bin/sh')) {
             violations.push({ event: eventType, command: hook.command });
           }
         }
@@ -467,8 +489,40 @@ describe('Contract 9: hooks/hooks.json portability', () => {
     if (violations.length > 0) {
       const details = violations.map(v => `  ${v.event}: ${v.command}`).join('\n');
       expect.fail(
-        `Found hook commands not using $CLAUDE_PLUGIN_ROOT:\n${details}\n\n` +
-        `All plugin hook commands must reference $CLAUDE_PLUGIN_ROOT for portability.`
+        `Found hook commands hardcoding /bin/sh:\n${details}\n\n` +
+        `Source hook commands must not use shell bootstraps; use direct node run.cjs commands.`
+      );
+    }
+  });
+
+
+  it('source hook commands use direct node run.cjs without sh/find-node bootstraps', () => {
+    if (!existsSync(HOOKS_JSON_PATH)) return;
+
+    const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8'));
+    const violations: { event: string; command: string; reason: string }[] = [];
+
+    for (const [eventType, eventHooks] of Object.entries(hooksJson.hooks || {})) {
+      for (const hookGroup of eventHooks as Array<{ hooks: Array<{ type: string; command: string }> }>) {
+        for (const hook of hookGroup.hooks) {
+          if (hook.type !== 'command') continue;
+          const args = (hook as { args?: string[] }).args ?? [];
+          const text = [hook.command, ...args].join(' ');
+          if (hook.command !== 'node' || args[0] !== '${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs') {
+            violations.push({ event: eventType, command: text, reason: 'not direct node run.cjs' });
+          }
+          if (/^(?:"\/bin\/sh"|sh)\s/.test(hook.command) || text.includes('find-node.sh')) {
+            violations.push({ event: eventType, command: text, reason: 'uses sh/find-node bootstrap' });
+          }
+        }
+      }
+    }
+
+    if (violations.length > 0) {
+      const details = violations.map(v => `  ${v.event} (${v.reason}): ${v.command}`).join('\n');
+      expect.fail(
+        `Found non-Windows-safe source hook commands in hooks.json:\n${details}\n\n` +
+        `Source plugin manifest commands must be direct: node "\${CLAUDE_PLUGIN_ROOT}"/scripts/run.cjs ...`
       );
     }
   });
@@ -523,10 +577,17 @@ describe('Contract 10: installer manages stale OMC-created agents and skills', (
   });
 
   it('syncBundledSkillDefinitions overwrites existing OMC skills (force copy)', () => {
-    // The installer uses cpSync with { force: true } which overwrites stale versions
-    // Verify this by checking the source code pattern
+    // Existing real directories keep force-copy behavior, while unsafe collisions
+    // are rejected before the copy and marker write.
     const installerSource = readFileSync(join(REPO_ROOT, 'src', 'installer', 'index.ts'), 'utf-8');
-    expect(installerSource).toContain('cpSync(sourceDir, targetDir, { recursive: true, force: true })');
+    const targetCheck = installerSource.indexOf('targetStat = lstatSync(targetDir)');
+    const collisionGuard = installerSource.indexOf('targetStat.isSymbolicLink() || !targetStat.isDirectory()');
+    const forceCopy = installerSource.indexOf('cpSync(sourceDir, targetDir, { recursive: true, force: true })');
+    const markerWrite = installerSource.indexOf('markSkillAsOmcManaged(targetDir)');
+    expect(targetCheck).toBeGreaterThanOrEqual(0);
+    expect(collisionGuard).toBeGreaterThan(targetCheck);
+    expect(forceCopy).toBeGreaterThan(collisionGuard);
+    expect(markerWrite).toBeGreaterThan(collisionGuard);
   });
 
   it('install() overwrites existing agent files when force option is used', () => {
@@ -559,15 +620,87 @@ describe('Contract 10: installer manages stale OMC-created agents and skills', (
 });
 
 
-describe('OMC setup Ralph Ruby dependency guidance (issue #2969)', () => {
-  it('checks Ruby during setup with product-facing Ralph remediation', () => {
+describe('OMC setup Ralph runtime prerequisites guidance (issue #3996)', () => {
+  it('checks Node and a writable config dir instead of the retired Ruby probe', () => {
     const phasePath = join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '02-configure.md');
     const content = readFileSync(phasePath, 'utf-8');
 
-    expect(content).toContain('Step 2.0: Check Ralph Ruby Dependency');
-    expect(content).toContain('command -v ruby');
-    expect(content).toContain('Ralph workflows require Ruby');
-    expect(content).toContain('sudo apt update && sudo apt install ruby-full');
-    expect(content).toContain('restart Claude Code');
+    expect(content).toContain('Step 2.0: Check Ralph Runtime Prerequisites');
+    expect(content).toContain('node --version');
+    // The Ruby check was a false positive (issue #3996): OMC has never used Ruby.
+    expect(content).not.toMatch(/\bruby\b/i);
+    expect(content).not.toContain('ruby-full');
+    expect(content).not.toContain('brew install ruby');
+  });
+});
+
+// ── Contract 11: SessionEnd hooks carry async:true (issue #3240) ─────────────
+// On Windows shutdown, synchronous SessionEnd hooks are killed before completion,
+// producing "Hook cancelled". async:true lets the runtime fire-and-forget them.
+
+describe('Contract 11: SessionEnd hooks are async (issue #3240)', () => {
+  const HOOKS_JSON_PATH = join(REPO_ROOT, 'hooks', 'hooks.json');
+
+  it('every SessionEnd hook entry has async:true', () => {
+    if (!existsSync(HOOKS_JSON_PATH)) return;
+
+    const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8')) as {
+      hooks: Record<string, Array<{ hooks: Array<{ type: string; async?: boolean }> }>>;
+    };
+
+    const sessionEndGroups = hooksJson.hooks?.['SessionEnd'] ?? [];
+    expect(sessionEndGroups.length).toBeGreaterThan(0);
+
+    const violations: { command: string }[] = [];
+    for (const group of sessionEndGroups) {
+      for (const hook of group.hooks ?? []) {
+        if (hook.type === 'command' && hook.async !== true) {
+          violations.push({ command: (hook as { command?: string }).command ?? '(unknown)' });
+        }
+      }
+    }
+
+    if (violations.length > 0) {
+      const details = violations.map(v => `  ${v.command}`).join('\n');
+      expect.fail(
+        `SessionEnd hook entries missing async:true (issue #3240 regression):\n${details}\n\n` +
+        `On Windows shutdown, synchronous SessionEnd hooks are killed before completion. ` +
+        `Add "async": true to every SessionEnd command hook.`,
+      );
+    }
+  });
+
+  it('keeps the SessionEnd script on the direct asynchronous run.cjs path', () => {
+    if (!existsSync(HOOKS_JSON_PATH)) return;
+
+    const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8')) as {
+      hooks: Record<string, Array<{ hooks: Array<{ type: string; command?: string; async?: boolean }> }>>;
+    };
+    const texts = (hooksJson.hooks.SessionEnd ?? [])
+      .flatMap(group => group.hooks)
+      .filter(hook => hook.type === 'command')
+      .map(hook => [hook.command, ...((hook as { args?: string[] }).args ?? [])].join(' '));
+    expect(texts).toContain('node ${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs ${CLAUDE_PLUGIN_ROOT}/scripts/session-end.mjs');
+    expect(texts).toHaveLength(1);
+  });
+
+  it('non-SessionEnd hooks do not unconditionally carry async:true', () => {
+    if (!existsSync(HOOKS_JSON_PATH)) return;
+
+    const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8')) as {
+      hooks: Record<string, Array<{ hooks: Array<{ type: string; async?: boolean }> }>>;
+    };
+
+    // Only SessionEnd should have async:true; verify at least one event type that
+    // is expected to be synchronous (Stop) is not accidentally marked async.
+    const stopGroups = hooksJson.hooks?.['Stop'] ?? [];
+    expect(stopGroups.length).toBeGreaterThan(0);
+    for (const group of stopGroups) {
+      for (const hook of group.hooks ?? []) {
+        if (hook.type === 'command') {
+          expect((hook as { async?: boolean }).async).not.toBe(true);
+        }
+      }
+    }
   });
 });
