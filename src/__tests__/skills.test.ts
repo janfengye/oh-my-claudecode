@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (86 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (88 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 88 entries: 86 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(88);
+      // 90 entries: 88 canonical skills + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(90);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -124,6 +124,7 @@ describe('Builtin Skills', () => {
       // Surface after the 5.0.0 retirement, including debug/remember/verify
       // which were ungated in 5.0.0.
       const expectedSkills = [
+        'accounts',
         'agent-doc-discipline',
         'ai-slop-cleaner',
         'architect',
@@ -200,6 +201,7 @@ describe('Builtin Skills', () => {
         'show-me-your-work',
         'skill',
         'skillify',
+        'task-list',
         'tdd',
         'teach',
         'team',
@@ -957,7 +959,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(86);
+      expect(names).toHaveLength(88);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -999,7 +1001,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(88);
+      expect(names).toHaveLength(90);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
