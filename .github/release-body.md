@@ -1,22 +1,28 @@
-# oh-my-claudecode v5.20.0: block a subagent's, refuse questions during
+# oh-my-claudecode v5.22.0: content rules behind, opt-in LSP apply,
 
 ## Release Notes
 
-Release with **2 new features** across **2 merged PRs**.
+Release with **2 new features**, **3 bug fixes** across **5 merged PRs**.
 
 ### Highlights
 
-- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
-- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
+- **feat(hooks): content rules behind OMC_CONTENT_RULES** (#5621)
+- **feat(tools): opt-in LSP apply, tool error trace and binary analysis tools** (#5698)
 
 ### New Features
 
-- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
-- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
+- **feat(hooks): content rules behind OMC_CONTENT_RULES** (#5621)
+- **feat(tools): opt-in LSP apply, tool error trace and binary analysis tools** (#5698)
+
+### Bug Fixes
+
+- **fix(jev): mask a secret value on the line after its name and key prefixes behind an underscore** (#5648)
+- **fix(git-guard): block omc checkpoint rollback --force and omc undo** (#5649)
+- **fix(ralph-gate): keep ultragoal out of the ralplan redirect and keep inline-code anchors** (#5678)
 
 ### Stats
 
-- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **5 PRs merged** | **2 new features** | **3 bug fixes** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -25,7 +31,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.20.0
+npm install -g oh-my-claude-sisyphus@5.22.0
 ```
 
 **Claude Code plugin:**
@@ -34,7 +40,7 @@ npm install -g oh-my-claude-sisyphus@5.20.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.19.0...v5.20.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.21.0...v5.22.0
 
 ## Contributors
 

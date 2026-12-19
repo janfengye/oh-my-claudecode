@@ -50,6 +50,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ARTIFACT_CF_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_BUCKET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_ENDPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PUBLIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_REGION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_VERCEL_API",
+      "class": "public"
+    },
+    {
       "name": "OMC_ASK_ADVISOR_SCRIPT",
       "class": "public"
     },
@@ -68,6 +96,10 @@
     {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
     },
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
@@ -163,6 +195,30 @@
     },
     {
       "name": "OMC_FACTORY_HMAC_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
     },
     {
@@ -323,6 +379,10 @@
     },
     {
       "name": "OMC_LOCK_DEBUG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_APPLY",
       "class": "internal"
     },
     {
@@ -891,6 +951,10 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {

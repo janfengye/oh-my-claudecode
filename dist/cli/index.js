@@ -25,6 +25,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
@@ -33,6 +34,7 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { teleportCommand, teleportListCommand, teleportRemoveCommand } from './commands/teleport.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
@@ -1179,6 +1181,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
     .hook('preAction', (thisCommand) => {
@@ -1220,6 +1223,18 @@ Examples:
     process.exit(exitCode);
 });
 doctorCmd
+    .command('binary')
+    .description('Check the Ghidra install, the JDK and pyghidra that the binary tools need (runs no analysis)')
+    .option('--json', 'Output as JSON')
+    .addHelpText('after', `
+Examples:
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra
+  $ omc doctor binary --json                    Output the checks as JSON`)
+    .action(async (_options, command) => {
+    const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+});
+doctorCmd
     .command('jev')
     .description('Diagnose the Jev configuration: API key, endpoint and model (sends one probe request when Jev is enabled)')
     .option('--json', 'Output as JSON')
@@ -1246,6 +1261,16 @@ Examples:
     .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+});
+const planCmd = program
+    .command('plan')
+    .description('Plan attestation: record the approved text of a plan file');
+planCmd
+    .command('attest <file>')
+    .description('Attest the current text of a plan file (a local record, not a human approval)')
+    .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
+    .action((file, options) => {
+    planAttestCommand(file, options);
 });
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);

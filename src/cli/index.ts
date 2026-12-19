@@ -50,7 +50,9 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -58,7 +60,9 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
   teleportListCommand,
@@ -1287,6 +1291,30 @@ capabilitiesCmd
   });
 
 /**
+ * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
+ */
+const tmpCmd = program
+  .command('tmp')
+  .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
+
+const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
+for (const action of tmpActions) {
+  tmpCmd
+    .command(action)
+    .description(`${action} tracked temp files`)
+    .action(() => {
+      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+    });
+}
+
+tmpCmd
+  .command('forget <path>')
+  .description('Stop tracking a file without deleting it')
+  .action((filePath: string) => {
+    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -1300,6 +1328,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -1344,6 +1373,19 @@ Examples:
   });
 
 doctorCmd
+  .command('binary')
+  .description('Check the Ghidra install, the JDK and pyghidra that the binary tools need (runs no analysis)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra
+  $ omc doctor binary --json                    Output the checks as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
   .command('jev')
   .description('Diagnose the Jev configuration: API key, endpoint and model (sends one probe request when Jev is enabled)')
   .option('--json', 'Output as JSON')
@@ -1372,6 +1414,18 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+const planCmd = program
+  .command('plan')
+  .description('Plan attestation: record the approved text of a plan file');
+
+planCmd
+  .command('attest <file>')
+  .description('Attest the current text of a plan file (a local record, not a human approval)')
+  .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
+  .action((file: string, options: { checkboxOnly?: boolean }) => {
+    planAttestCommand(file, options);
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
@@ -1666,6 +1720,18 @@ program
   .addHelpText('after', `\n${ALIAS_RETIREMENT_HELP}`)
   .action(async (args: string[]) => {
     await aliasRetirementCommand(args ?? []);
+  });
+
+program
+  .command('toolprune')
+  .description('Propose and apply deny rules for tools this project never uses (OMC_TOOLPRUNE)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'toolprune subcommand arguments')
+  .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
+  .action((args: string[]) => {
+    process.exitCode = toolpruneCommand(args ?? []);
   });
 
 /**
