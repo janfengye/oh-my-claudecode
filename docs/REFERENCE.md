@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (97 Total)](#skills-97-total)
+- [Skills (100 Total)](#skills-100-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -150,10 +150,17 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_GROK_DEFAULT_MODEL`         | _(provider default)_ | Default model for Grok Build CLI workers                                                                                                                                                                                                                                |
 | `OMC_LSP_TIMEOUT_MS`       | `15000`              | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow language servers                                                                                                                                                                                            |
 | `OMC_MIGRATE_LEGACY_STATE` | _(unset)_            | Set to `1` to enable one-shot legacy→session-scoped state migration on next read. See [Legacy state migration](#legacy-state-migration-omc_migrate_legacy_state) below.                                                                                                      |
+| `OMC_MISSION_BOARD_SERVE` | _(unset)_ | Set to `1` to allow `omc mission-board --serve`, which serves the live mission board over HTTP (`/`, `/snapshot`, `/events`; GET and HEAD only). Binds `127.0.0.1` by default; any other `--host` needs `--token`, and a request must send it as `Authorization: Bearer` or as the `token` query parameter. Unset, the command refuses to serve. |
+| `OMC_DESKTOP` | _(unset)_ | Set to `1` to register `desktop_observe` and `desktop_act` (Linux X11 through AT-SPI; needs python3-gi, gir1.2-atspi-2.0 and xdotool for `click` and `key`). `desktop_act` clicks, types and sends keys on the desktop. Unset, the tools are not registered. See [TOOLS.md](TOOLS.md#desktop). |
+| `OMC_SUBAGENT_QUESTIONS` | _(unset)_ | Set to `1` to let a subagent ask its parent a question: the first line of its report `NEED: question \| option \| option` makes the parent ask the user and resume the agent with SendMessage. Unset, the hook output is unchanged. |
+| `OMC_MCP_PAYLOAD_FILTER` | _(unset)_ | Set to `1` to filter the payloads of one MCP server run as `omc mcp-filter -- <server command>`, against the terms in `mcp-payload-filter.json` (or the file named by `--config`). Both the switch and a non-empty term list are needed; otherwise the traffic is forwarded unchanged. Protocol keys (for example `tools`, `inputSchema`, `jsonrpc`) are never rewritten; a term inside an MCP word is reported on stderr at start. A line that no term changes is forwarded byte for byte; in a line that a term changes, numbers beyond 2^53 may lose digits. |
+| `OMC_RTK_CHECK` | _(unset)_ | Set to `1` to run `omc rtk-check <command...> [--json]`, a dry run of RTK's rewrite of a command (`rtk rewrite`) that never runs the command. Exit 0 on a verdict, 1 when RTK fails or is not installed, 2 when the switch is off. `rtk rewrite` may record a tee-read entry in RTK's own state. |
 | `OMC_DISABLE_MULTIREPO`    | _(unset)_            | Set to `1` to disable workspace-marker resolution and fall back to git-root + cwd resolution order. `OMC_STATE_DIR` is still honoured. See [Rollback / disable multi-repo](#rollback--disable-multi-repo-omc_disable_multirepo) below.                                       |
 | `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
+| `OMC_TERM_SESSION`         | _(unset)_            | Session name used by `omc term run` when `--name` is absent (set by `omc term init`). See [Shell Sessions](#shell-sessions-omc-term) |
+| `OMC_TERM_CONTEXT_WINDOW`  | `200000`             | Context window size in tokens for the `omc term` prompt segment |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` always disables it (immediate exit, wins over everything). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected.      |
 | `OMC_PRESERVE_DIRTY`       | _(unset)_            | `1` copies a dirty worktree into `<git common dir>/omc-preserve/` before a destructive git command (`reset --hard`, `clean`, `checkout .`, `restore .`, `branch -D` keeps the branch tips) and before `omc teleport remove --force` and team worktree cleanup. The copy keeps tracked changes as a stash commit under `refs/omc/preserve/`, plus the untracked and ignored files. `require` also refuses the destructive step when the copy is incomplete. Snapshots older than 14 days are pruned. Off by default. |
@@ -1029,7 +1036,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (97 Total)
+## Skills (100 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1055,6 +1062,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
 | `blast-radius`            | Map what a change could break beyond the diff; prove safety by running code     | `/oh-my-claudecode:blast-radius`            |
 | `blue-green-deploy`       | Two-colour deploy procedure: read-only preflight, operator-run swap and rollback | `/oh-my-claudecode:blue-green-deploy`       |
+| `bot-webhook-ui`          | Local page with one confirmed action to a bot webhook; manual only              | `/oh-my-claudecode:bot-webhook-ui`          |
 | `bro`                     | Restate the last message in plain language, keeping every fact                  | `/oh-my-claudecode:bro`                     |
 | `cancel`                  | Unified cancellation for active modes                                          | `/oh-my-claudecode:cancel`                  |
 | `cancel-ralph`            | Deprecated compatibility alias for `cancel`                                   | `/oh-my-claudecode:cancel-ralph`            |
@@ -1065,6 +1073,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `create-verification-skill` | Generate the project's own verify skill: commands discovered by execution, with a feature map | `/oh-my-claudecode:create-verification-skill` |
 | `maintain-formal-verification-skill` | Re-sync an existing formal verification skill after the covered code changed | `/oh-my-claudecode:maintain-formal-verification-skill` |
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
+| `data-analysis`           | Analyze CSV, Parquet, or JSON with DuckDB SQL and Polars through Bash; compute before loading, report query, rows, and time | `/oh-my-claudecode:data-analysis`           |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |
 | `deepinit`                | Generate hierarchical AGENTS.md documentation                                  | `/oh-my-claudecode:deepinit`                |
@@ -1112,6 +1121,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
+| `repo-health`             | Manual report-only review of a repository metrics series: trend, competing hypotheses with gh evidence, maintainer workload, blocking actor | `/oh-my-claudecode:repo-health`             |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
@@ -1488,6 +1498,14 @@ stopomc
 
 > **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs`, which is registered for every tool and saves a list call only while `OMC_TASK_LIST=1` is set (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
 
+### Research Ledger Tool (opt-in)
+
+| Tool              | Status                           | Description |
+| ----------------- | -------------------------------- | ----------- |
+| `research_ledger` | ✅ Implemented (off by default) | Claim and evidence ledger of a research run: `claim`, `evidence`, `evaluate` and `status` give each claim a verdict (`accepted`, `rejected` or `uncertain`). |
+
+> **Note**: `research_ledger` is registered only when the opt-in `research` group is enabled with `OMC_ENABLE_TOOLS=research` when the MCP server starts. See [MCP Tools](./TOOLS.md#research-ledger) for the operations, verdict rules, limits and ledger path; `OMC_DISABLE_TOOLS=research` hides the tool again.
+
 ### Mermaid Tool (opt-in)
 
 | Tool             | Status                          | Description                                                                                         |
@@ -1497,6 +1515,19 @@ stopomc
 > **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
 
 ---
+
+## Shell Sessions (`omc term`)
+
+Named Claude Code sessions from your shell. `omc term run -- <text>` sends the text with `claude -p` and prints the answer. The first run for a `--name` starts a session in the current directory; later runs resume it in that directory. If that directory no longer exists, the run stops with an error: remove the name's entry from `sessions.json` in the `term` folder of the OMC state directory to start a new conversation. `--include-history` also sends the recent shell commands, which go to the model provider. It reads the active shell's history file (`$HISTFILE` when set, otherwise `~/.bash_history`, `~/.zsh_history`, or fish's `fish_history`); bash and zsh history that is still only in shell memory is not visible until flushed. The generated `@omc`/`@o` init functions export `HISTFILE` (unless already set, including to an empty value) and run `history -a` (bash) or `fc -W` (zsh) before sending; the `--default` command-not-found handler does not flush from its subshell, so enable `PROMPT_COMMAND='history -a'` in bash if you rely on it.
+
+```bash
+eval "$(omc term init bash --name rev)"   # defines @omc and @o, exports OMC_TERM_SESSION
+@omc why did that fail
+```
+
+`omc term init <shell> --default` also answers commands the shell cannot resolve. It installs the shell's command-not-found handler (`command_not_found_handle` in bash, `command_not_found_handler` in zsh, `fish_command_not_found` in fish). It replaces a handler that is already defined there; it does not chain to it. Every unresolved command line, with its arguments, is sent to the model provider, and the handler prints a notice for each one. When `omc` is not on PATH, the handler prints `command not found` and returns 127 without sending anything.
+
+`omc term info` prints the segment of the last run: dots for the context used (one per 20 percent of `OMC_TERM_CONTEXT_WINDOW`) and the model name, or without usage the session name and cost. The init code defines `omc_term_seg`, which prints the same segment. Add it to your prompt, for example `PS1='$(omc_term_seg) '"$PS1"` in bash (zsh needs `setopt PROMPT_SUBST` first), or call `omc_term_seg` from `fish_prompt`. `init` prints code for bash, zsh and fish; PowerShell and nu are not supported yet.
 
 ## Performance Monitoring
 
@@ -1518,6 +1549,7 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 
 ```bash
 omc hud                              # Render the current HUD statusline
+OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 tail -20 .omc/state/agent-replay-*.jsonl
