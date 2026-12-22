@@ -434,6 +434,17 @@ Opt-in masking for the strings that `redactTokens` produces (notification and re
 |----------|---------|-------------|
 | `OMC_REDACT_KEY_SHAPES` | (unset) | `1` enables the key-shape masking above. Any other value leaves it off. |
 
+#### Time envelope (`scripts/keyword-detector.mjs`)
+
+Opt-in line of local time for every user turn. Set `OMC_TIME_ENVELOPE=1` and the `UserPromptSubmit` hook adds one line to `hookSpecificOutput.additionalContext`, the text the model sees, for example `[time] Wed 2026-12-16 23:45:10 CET (Europe/Berlin)`. From the second prompt of a session on, the line ends with the time since the previous prompt of that session: `+30s`, `+4m`, `+2h`, `+3d` (days from 48 hours on). The last prompt time of each session is kept in `<state root>/state/time-envelope/<session_id>.json`; a session id that is not a plain name (letters, digits, `_` and `-`) gets no suffix and no state. A state file that cannot be read or written leaves the line without the suffix; the hook still runs. The line is added to the context of the current turn only; earlier messages are not changed.
+
+`OMC_USER_TIMEZONE` names the IANA zone for the line (for example `Europe/Berlin`). Without it, or when the name is not a zone, the host zone is used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TIME_ENVELOPE` | (unset) | `1` adds the time line to every user turn. Any other value leaves it off. |
+| `OMC_USER_TIMEZONE` | (unset) | IANA zone name for the time line. Read only while `OMC_TIME_ENVELOPE=1`. |
+
 ---
 
 ## Core Hooks
@@ -771,6 +782,25 @@ With `OMC_CONTENT_RULES=1` a rule with `condition` is never a path rule: the pat
 The rules are found from the working directory up to the git root (outside git, up to the nearest project marker), and in the user rule directories. A project rule's globs are relative to the directory that holds its rule folder, so a rule in the repository root matches the same files from a sub-package session.
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
+
+#### Session Guard (`pre-tool-enforcer.mjs`, `session-guard-cli.mjs`)
+
+Opt-in guard for one Claude Code session, set with the `guard` skill (`/oh-my-claudecode:guard`), which runs `scripts/session-guard-cli.mjs`. With `OMC_SESSION_GUARD=1` and a state for the session, the hook applies two rules:
+
+- Freeze. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target the kernel does not reach inside the frozen directory is denied. Links are followed the way the kernel follows them, and a path that cannot be resolved is denied. The reason names the frozen directory.
+- Careful mode. A `Bash` call that runs a destructive command gets `ask`, and the user decides. The commands: `rm` with a recursive flag; `git push` with `--force`, `--force-with-lease` or a short option cluster that holds `f` (`-f`, `-uf`); `git reset --hard`; `git clean` with `-f`; and SQL `DROP TABLE|DATABASE|SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE` in the same statement (statements are split at `;`), in the arguments or here-document of `psql`, `mysql`, `mariadb` or `sqlite3`. The same commands are checked inside a `sh -c` or `bash -c` text and inside a command substitution, and after the reserved words that lead a command (`do`, `then`, `else`, `{`, `!`, and the others of the shell's list), so a loop or a conditional does not hide them. A command the tokenizer cannot read, or whose name holds an expansion (`$RM -rf x`), gets `ask` too. Other Bash text, such as `echo "rm -rf x"`, is not a command.
+
+The state is `<state dir>/guard/<session id>.json` with `careful`, `freeze` and `since`, where the state dir is `<OMC_STATE_DIR or ~/.omc>/state`: the same folder whatever the working directory, so a `cd` into another repository keeps the state. The session id is `CLAUDE_CODE_SESSION_ID`, the `session_id` of the hook input. A call of another session, or a session without a state, is not judged.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_SESSION_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. It is read from the environment that starts Claude Code, so it is set before the session starts. |
+
+The CLI (`scripts/session-guard-cli.mjs`, run as `node scripts/session-guard-cli.mjs <command>`): `guard <dir>` turns on careful mode and freezes `<dir>` (a bare `<dir>` is the same); `careful`; `freeze <dir>`; `unfreeze` (lifts the freeze, keeps careful mode); `off`; `status`. It prints the resolved directory. When `OMC_SESSION_GUARD` is not `1` in its environment, it prints a `WARNING:` line, because the hook enforces nothing then. Without `CLAUDE_CODE_SESSION_ID`, or with a missing directory, it exits 2 and leaves the state as it was.
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and in a background subagent. Not run yet; it needs a logged-in Claude Code session. `scripts/session-guard-probe.sh` starts that session. Until the outcome is recorded, `ask` is the variant in both places. If the probe shows no prompt in a background subagent, the variant changes to `deny` there.
+
+Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` comes after the other PreToolUse guards of this hook that can refuse a call (planner, role Bash, content rules, shell checks), so their deny wins; a call they allow gets the `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory. Not read by the careful mode: SQL that reaches a client through a pipe or a file (`echo 'DROP TABLE t' | psql`, `psql -f x.sql`, `psql < x.sql`), a command run by `eval`, and a command run by `find -exec` or `find -delete`. A statement that reaches `psql` through a heredoc is read; one that comes from another command's output is not.
 
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
