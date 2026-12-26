@@ -1,104 +1,15 @@
 ---
 name: ccg
-description: Claude-Codex-Gemini tri-model orchestration via /ask codex + /ask gemini, then Claude synthesizes results
-level: 5
+description: Removed in 5.0.0. Points to ask and team and forwards the task there; runs no workflow of its own.
+disable-model-invocation: true
 ---
 
-# CCG - Claude-Codex-Gemini Tri-Model Orchestration
+# ccg (removed in 5.0.0)
 
-CCG routes through the canonical `/ask` skill (`/ask codex` + `/ask gemini`), then Claude synthesizes both outputs into one answer.
+`ccg` was removed in 5.0.0 and is not an alias. It keeps no state and sets no mode.
 
-Use this when you want parallel external perspectives without launching tmux team workers.
+Migration: ask or team, i.e. `/oh-my-claudecode:ask` for each advisor CLI, then `/oh-my-claudecode:team` to combine the answers
 
-## When to Use
+Tell the user that `ccg` was removed and that `/oh-my-claudecode:ask` plus `/oh-my-claudecode:team` replace it. Then carry out the task below with those two workflows.
 
-- Backend/analysis + frontend/UI work in one request
-- Code review from multiple perspectives (architecture + design/UX)
-- Cross-validation where Codex and Gemini may disagree
-- Fast advisor-style parallel input without team runtime orchestration
-
-## Requirements
-
-- **Codex CLI**: `npm install -g @openai/codex` (or `@openai/codex`)
-- **Gemini CLI**: `npm install -g @google/gemini-cli`
-- `omc ask` command available
-- If either CLI is unavailable, continue with whichever provider is available and note the limitation
-
-## How It Works
-
-```text
-1. Claude decomposes the request into two advisor prompts:
-   - Codex prompt (analysis/architecture/backend)
-   - Gemini prompt (UX/design/docs/alternatives)
-
-2. Claude runs via CLI (skill nesting not supported):
-   - `omc ask codex "<codex prompt>"`
-   - `omc ask gemini "<gemini prompt>"`
-
-3. Artifacts are written under `.omc/artifacts/ask/`
-
-4. Claude synthesizes both outputs into one final response
-```
-
-## Execution Protocol
-
-When invoked, Claude MUST follow this workflow:
-
-### 1. Decompose Request
-Split the user request into:
-
-- **Codex prompt:** architecture, correctness, backend, risks, test strategy
-- **Gemini prompt:** UX/content clarity, alternatives, edge-case usability, docs polish
-- **Synthesis plan:** how to reconcile conflicts
-
-### 2. Invoke advisors via CLI
-
-> **Note:** Skill nesting (invoking a skill from within an active skill) is not supported in Claude Code. Always use the direct CLI path via Bash tool.
-
-Run both advisors:
-
-```bash
-omc ask codex "<codex prompt>"
-omc ask gemini "<gemini prompt>"
-```
-
-### 3. Collect artifacts
-
-Read latest ask artifacts from:
-
-```text
-.omc/artifacts/ask/codex-*.md
-.omc/artifacts/ask/gemini-*.md
-```
-
-### 4. Synthesize
-
-Return one unified answer with:
-
-- Agreed recommendations
-- Conflicting recommendations (explicitly called out)
-- Chosen final direction + rationale
-- Action checklist
-
-## Fallbacks
-
-If one provider is unavailable:
-
-- Continue with available provider + Claude synthesis
-- Clearly note missing perspective and risk
-
-If both unavailable:
-
-- Fall back to Claude-only answer and state CCG external advisors were unavailable
-
-## Invocation
-
-```bash
-/oh-my-claudecode:ccg <task description>
-```
-
-Example:
-
-```bash
-/oh-my-claudecode:ccg Review this PR - architecture/security via Codex and UX/readability via Gemini
-```
+Task: {{ARGUMENTS}}
