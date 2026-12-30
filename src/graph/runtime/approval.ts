@@ -81,7 +81,22 @@ export function createStdinApprovalGate(
         }
       });
     }
+    // Node 24 throws ERR_USE_AFTER_CLOSE when resume() or pause() runs on a
+    // closed interface, so neither may be called after the close event.
+    if (!streamClosed) {
+      readlineInterface.resume();
+    }
     return readlineInterface;
+  }
+
+  /**
+   * Pauses the interface after each answer, so a paused stdin does not keep the process alive. The interface is kept
+   * rather than closed: closing it drops a last line that has no newline yet (`printf 'y\ny'`) before the next prompt.
+   */
+  function releaseInterface(): void {
+    if (!streamClosed) {
+      readlineInterface?.pause();
+    }
   }
 
   /** Resolves with the next line, or null when the stream hit EOF/closed. */
@@ -104,18 +119,22 @@ export function createStdinApprovalGate(
       process.stdout.write(
         `\n[approval] ${request.node_id}: ${request.prompt_text}\nApprove? [y/n] `,
       );
-      let answer = await readLine();
-      if (answer !== null) {
-        const parsed = parseAnswer(answer);
-        if (parsed !== null) {
-          return parsed;
+      try {
+        let answer = await readLine();
+        if (answer !== null) {
+          const parsed = parseAnswer(answer);
+          if (parsed !== null) {
+            return parsed;
+          }
+          // Unrecognized answer: re-prompt once, then default to denied.
+          process.stdout.write("Approve? [y/n] ");
+          answer = await readLine();
         }
-        // Unrecognized answer: re-prompt once, then default to denied.
-        process.stdout.write("Approve? [y/n] ");
-        answer = await readLine();
+        const retryParsed = answer === null ? null : parseAnswer(answer);
+        return retryParsed === "approved" ? "approved" : "denied";
+      } finally {
+        releaseInterface();
       }
-      const retryParsed = answer === null ? null : parseAnswer(answer);
-      return retryParsed === "approved" ? "approved" : "denied";
     },
   };
 }
