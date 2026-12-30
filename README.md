@@ -20,6 +20,9 @@ English | [한국어](README.ko.md) | [中文](README.zh.md) | [日本語](READM
 > **Liked OmC but found it a bit overkill? Try [gajae-code](https://github.com/Yeachan-Heo/gajae-code).**
 > Keeps Claude OAuth as-is while being faster, cheaper, simpler, and more powerful — with an SDK-based integration path built for OpenClaw, Hermes, Grokbot, and similar agent runtimes.
 
+> **Use OMC together with [gajae-way](https://github.com/Yeachan-Heo/gajae-way).**
+> Keep OMC in your terminal and put gajae-way in your team's Slack, Discord, or Telegram. gajae-way runs on Antigravity CLI or gajae-code today; Claude Code support is planned.
+
 **Multi-agent orchestration for Claude Code. Zero learning curve.**
 
 _Don't learn Claude Code. Just use OMC._
